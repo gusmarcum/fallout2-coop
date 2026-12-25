@@ -1097,7 +1097,7 @@ void critterKill(Object* critter, AnimationType anim, bool refreshRect)
 // The single HP is load-bearing: critterIsDead reports dead on DAM_DEAD OR
 // current-HP <= 0, so clearing the flag without giving back a hit point would
 // leave the critter dead by the second test.
-bool critterRevive(Object* critter)
+bool critterRevive(Object* critter, Object* reviver)
 {
     if (ProtoId(critter).objectType() != OBJ_TYPE_CRITTER) {
         return false;
@@ -1137,6 +1137,11 @@ bool critterRevive(Object* critter)
     // render gotcha), and refreshes. fid = -1 lets it choose STAND vs FIRE_DANCE. The
     // fid / position / flag / HP changes all stream to viewers via the object-delta +
     // actor-HP channels regardless of the (server-noop) local refresh.
+    // Reserve the patient's presentation before the final standing state is sent.
+    // The reviver is only a dependency; the patient owns the animation and busy mark.
+    if (serverDedicatedActive() && presRecordEnabled() && !presRecordActive()) {
+        _dude_standup(critter, reviver != nullptr ? reviver->netId : 0);
+    }
     _dude_stand(critter, critter->rotation, FrmId::Empty());
 
     // A player's own light, which the kill switched off (critterKill). Nothing else
@@ -1922,7 +1927,7 @@ void _dude_stand(Object* obj, Rotation rotation, const FrmId& frmId)
 }
 
 // 0x418574
-void _dude_standup(Object* a1)
+void _dude_standup(Object* a1, int waitForNetId)
 {
     // ►► RECORD THE STAND-UP, or nobody sees it. This registers a real animation
     // (ANIM_BACK_TO_STANDING / ANIM_PRONE_TO_STANDING), but on the dedicated server the
@@ -1962,7 +1967,8 @@ void _dude_standup(Object* a1)
         // saw fall on its back got up as if from its front. The server keeps the fall
         // (GitHub issue 39); the getting up ends it.
         if (serverDedicatedActive()) {
-            if (combatKnockdownFall(a1) == ANIM_FALL_BACK) {
+            // A dead player who is revived lies in the art of the death (critterRevive).
+            if (combatKnockdownFall(a1) == ANIM_FALL_BACK || currentAnim == ANIM_FALL_BACK_SF) {
                 anim = ANIM_BACK_TO_STANDING;
             }
             combatForgetKnockdownFall(a1);
@@ -1973,7 +1979,7 @@ void _dude_standup(Object* a1)
 
         if (recording) {
             presRecordSectionEnd();
-            presenter()->presSeq(presRecordData(), presRecordSize(), presRecordOpCount(), a1->netId);
+            presenter()->presSeq(presRecordData(), presRecordSize(), presRecordOpCount(), a1->netId, waitForNetId);
         }
     }
 

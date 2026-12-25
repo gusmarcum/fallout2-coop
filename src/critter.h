@@ -96,7 +96,7 @@ int critterHealByHours(Object* obj, int hours);
 void critterKill(Object* critter, AnimationType anim, bool refreshRect);
 // Minimal inverse of critterKill: revive a dead critter at 1 HP, standing and
 // blocking again. No-op (returns false) if the critter is not actually dead.
-bool critterRevive(Object* critter);
+bool critterRevive(Object* critter, Object* reviver = nullptr);
 int critterGetExp(Object* critter);
 bool critterIsActive(Object* critter);
 bool critterIsDead(Object* critter);

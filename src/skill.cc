@@ -1123,7 +1123,7 @@ int skillUse(Object* obj, Object* target, Skill skill, int skillBonus)
                     ? Roll::Failure
                     : skillRoll(obj, skill, skillOrCritSuccessBonus, &hpToHeal);
                 if ((roll == Roll::Success || roll == Roll::CriticalSuccess)
-                    && critterRevive(target)) {
+                    && critterRevive(target, obj)) {
                     skillUpdateLastUse(SKILL_FIRST_AID, obj);
                     successCount = 1;
                     char line[128];
@@ -1252,7 +1252,7 @@ int skillUse(Object* obj, Object* target, Skill skill, int skillBonus)
                     roll = randomRoll(skillValue, skillOrCritSuccessBonus, &hpToHeal);
                 }
                 if ((roll == Roll::Success || roll == Roll::CriticalSuccess)
-                    && critterRevive(target)) {
+                    && critterRevive(target, obj)) {
                     skillUpdateLastUse(SKILL_DOCTOR, obj);
                     successCount = 1;
                     char line[128];
