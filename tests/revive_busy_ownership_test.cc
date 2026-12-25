@@ -18,9 +18,9 @@ int debugPrint(const char*, ...) { return 0; }
 // Unused engine entry points retained by the Windows linker. Fail if reached.
 int gHexGridSize = 0;
 bool critterIsDead(Object*) { std::abort(); }
-int tileGetTileInDirection(int, int, int) { std::abort(); }
+int tileGetTileInDirection(int, Rotation, int) { std::abort(); }
 int tileDistanceBetween(int, int) { std::abort(); }
-Object* _obj_blocking_at(Object*, int, int) { std::abort(); }
+Object* _obj_blocking_at(Object*, int, MapElevation) { std::abort(); }
 bool serverDedicatedActive() { std::abort(); }
 Object* scriptGetSelf(Program*) { std::abort(); }
 int scriptGetSid(Program*) { std::abort(); }

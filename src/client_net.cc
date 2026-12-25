@@ -4171,7 +4171,7 @@ private:
                     reserveSeqRef(ref);
                     clientCombatAnimArmMoveHold(lookup(ref)); // hold the MOVER only (not the target)
                     Object* target = lookup(targetRef);
-                    if (target != nullptr && FID_TYPE(target->fid) == OBJ_TYPE_ITEM
+                    if (target != nullptr && ProtoId(target).objectType() == OBJ_TYPE_ITEM
                         && target->owner == nullptr && target->tile >= 0
                         && std::find(_seqPickupTargetIds.begin(), _seqPickupTargetIds.end(), targetRef) == _seqPickupTargetIds.end()) {
                         _seqPickupTargetIds.push_back(targetRef);

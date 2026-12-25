@@ -121,9 +121,10 @@ WindowManagerErr windowManagerInit(VideoSystemInitProc* videoSystemInitProc, Vid
     GNW95_mutex = INVALID_HANDLE_VALUE;
 #endif
 
-if (_GNW95_already_running && getenv("F2_ALLOW_MULTIPLE_INSTANCES") == nullptr) {
-    return WINDOW_MANAGER_ERR_ALREADY_RUNNING;
-}
+    // F2_ALLOW_MULTIPLE_INSTANCES: two players on one PC, or a test with several clients.
+    if (_GNW95_already_running && getenv("F2_ALLOW_MULTIPLE_INSTANCES") == nullptr) {
+        return WINDOW_MANAGER_ERR_ALREADY_RUNNING;
+    }
 
 #ifdef _WIN32
     if (_GNW95_title_mutex == INVALID_HANDLE_VALUE) {
