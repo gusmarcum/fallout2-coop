@@ -4,6 +4,43 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
+## v2.0.1 (2026-12-24)
+
+Pull requests from [szokevarangy](https://github.com/szokevarangy), written for v1.4.3 and
+brought over to the new engine. Saves from v1.4.2, v1.4.3 and v2.0.0 load unchanged.
+
+### Changed
+
+- **The world keeps moving behind an open screen ([#77](https://github.com/gusmarcum/fallout2-coop/pull/77)).** The other players and
+  the townspeople stood still for you while you were in your inventory, Pip-Boy or character
+  sheet.
+- **Preferences shows the difficulty of the server you are on ([#78](https://github.com/gusmarcum/fallout2-coop/pull/78)).** The two
+  difficulty knobs showed your own setting, which does nothing in co-op. They show the
+  server's now and do not turn. Your own setting is left alone.
+
+### Fixed
+
+- **An addiction belongs to the player who has it ([#93](https://github.com/gusmarcum/fallout2-coop/pull/93), [#92](https://github.com/gusmarcum/fallout2-coop/pull/92)).** When the
+  second player got addicted, the game took the host for addicted as well, and curing one
+  cured the other on paper. It is each player's own now, also for a mod's scripts, on the
+  character sheet and across a save.
+- **A drug goes on working when the party leaves the map ([#88](https://github.com/gusmarcum/fallout2-coop/pull/88)).** For everybody but
+  the host it ended at the map's edge.
+- **The "do you want to quit" box stays up in a fight ([#84](https://github.com/gusmarcum/fallout2-coop/pull/84)).** It was closed again
+  before you could see it.
+- **A container opens when you get to it ([#87](https://github.com/gusmarcum/fallout2-coop/pull/87)).** In a fight its window opened while
+  you were still standing where you clicked.
+- **What an enemy picks up in a fight stays on the ground until they have bent down for it
+  ([#83](https://github.com/gusmarcum/fallout2-coop/pull/83)).** It vanished as they set off. One who is killed while picking something up
+  falls over for everybody.
+- **A revived player gets up after the helper has finished ([#100](https://github.com/gusmarcum/fallout2-coop/pull/100))**, and can not be
+  made to do something else halfway up.
+
+### For testing
+
+- With `F2_ALLOW_MULTIPLE_INSTANCES` set, more than one client runs on the same Windows
+  computer ([#64](https://github.com/gusmarcum/fallout2-coop/pull/64)).
+
 ## v2.0.0 (2026-12-24)
 
 The engine underneath is now the current
