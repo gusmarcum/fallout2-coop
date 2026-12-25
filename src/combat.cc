@@ -6714,6 +6714,9 @@ static void _set_new_results(Object* critter, Dam flags)
             queueRemoveEventsByType(critter, EVENT_TYPE_KNOCKOUT);
             queueRemoveEventsByType(critter, EVENT_TYPE_POISON);
             queueRemoveEventsByType(critter, EVENT_TYPE_SCRIPT);
+            // A critical can kill outright and leave hit points over; the counter of the
+            // one who lies there went on showing them (bugs/136).
+            critter->data.critter.hp = std::min(critter->data.critter.hp, 0);
         } else {
             queueRemoveEvents(critter);
         }

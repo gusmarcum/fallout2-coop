@@ -473,6 +473,34 @@ def prove_rest():
     shutdown()
 
 
+def prove_deadrest():
+    # bugs/136: the healing of a rest or of a trip went to the dead as well.
+    boot("arvillag.map")
+    host, second = two_players()
+
+    def hp(slot):
+        out = re.findall(r"hp (-?\d+) -> (-?\d+)", admin("rest 1 %d" % slot, 0.3))
+        return int(out[-1][1]) if out else None
+
+    for dead, client, who in ((1, host, "second"), (0, second, "first")):
+        full = hp(dead)
+        admin("kill %d" % dead, 1.0)
+        gone = hp(dead)
+        for _ in range(3):  # a player's own rests, whose minutes add up; the operator's start over
+            client.send("rest 180", 2.0)
+        lying = hp(dead)
+        admin("revive %d" % dead, 1.5)
+        up = hp(dead)
+        for _ in range(3):
+            client.send("rest 180", 2.0)
+        later = hp(dead)
+        fixed("hours after the %s player died they still have no hit points" % who, gone == 0 and lying == 0,
+              "%s, dead %s, hours later %s" % (full, gone, lying))
+        check("a revive gives them one, and from then on a rest heals them", up == 1 and (later or 0) > 1,
+              "%s, hours later %s" % (up, later))
+    shutdown()
+
+
 def sheet(slot):
     return admin("sheet %d" % slot, 0.3)
 
@@ -6063,7 +6091,7 @@ modes = {"slavesale": prove_slavesale, "floorlight": prove_floorlight, "chestclo
          "twofloors": prove_twofloors, "stealalone": prove_stealalone, "stealends": prove_stealends,
          "stealcaught": prove_stealcaught, "boxring": prove_boxring, "boxear": prove_boxear,
          "boxdeath": prove_boxdeath,
-         "timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest,
+         "timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest, "deadrest": prove_deadrest,
          "cancel": prove_cancel, "create": prove_create, "reach": prove_reach, "retry": prove_retry,
          "lvlsfx": prove_lvlsfx, "ownline": prove_ownline, "joinfreeze": prove_joinfreeze,
          "entryring": prove_entryring, "sneakrun": prove_sneakrun, "hostplace": prove_hostplace, "placewalk": prove_placewalk, "companions": prove_companions, "dogs": prove_dogs, "rocks": prove_rocks, "armoroff": prove_armoroff,

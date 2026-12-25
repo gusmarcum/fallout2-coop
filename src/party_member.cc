@@ -1201,6 +1201,10 @@ int _partyMemberRestingHeal(int hours)
 
     for (int index = 0; index < gPartyMembersLength; index++) {
         PartyMemberListItem* partyMember = &(gPartyMembers[index]);
+        // Co-op: the first player can be dead while the others travel on.
+        if (playerActorIs(partyMember->object) && critterIsDead(partyMember->object)) {
+            continue;
+        }
         if (ProtoId(partyMember->object).objectType() == OBJ_TYPE_CRITTER) {
             int healingRate = critterGetStat(partyMember->object, STAT_HEALING_RATE);
             critterAdjustHitPoints(partyMember->object, healingTicks * healingRate);
@@ -1214,7 +1218,7 @@ int _partyMemberRestingHeal(int hours)
     // the behaviour and goldens are unchanged.
     for (int slot = 1; slot < playerActorCount(); slot++) {
         Object* actor = playerActorAt(slot);
-        if (actor != nullptr && ProtoId(actor).objectType() == OBJ_TYPE_CRITTER) {
+        if (actor != nullptr && ProtoId(actor).objectType() == OBJ_TYPE_CRITTER && !critterIsDead(actor)) {
             int healingRate = critterGetStat(actor, STAT_HEALING_RATE);
             critterAdjustHitPoints(actor, healingTicks * healingRate);
         }

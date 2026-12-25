@@ -170,6 +170,8 @@ Everybody has to update. Saves from 1.4.2 and later load.
 - **Dying on drugs no longer changes your character for good.** A player who was revived kept the
   gain or the loss of the drug for ever. It is now taken off at death. Characters already changed
   by this stay as they are.
+- **A dead player's hit points stay at zero.** They went up while the others travelled or rested, and
+  a critical that killed outright left the old number on the counter.
 - **Dying in a fight no longer stops what wears off in time.** Withdrawal and radiation sickness
   could stay on a revived player for good.
 - **Ghost works for every player.** It was judged by the light where the first player stood, and a

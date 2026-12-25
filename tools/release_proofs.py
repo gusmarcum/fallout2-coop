@@ -61,7 +61,7 @@ SCREEN = ["firstjoin", "heldturn", "hp", "chat", "chatfight", "saybox", "talksay
         "hpcount2", "combatheal", "bonusdots", "invitebox", "deadlight", "bonuswalk", "reviewbox",
         "mapview", "lostbox", "lostmap", "lostbarter", "otherrelease", "automapkeep", "elevator",
         "waitword", "otherdata", "otherfiles", "badworld", "rpuboxes", "movies"]
-WIRE = ["hostaway", "ghostlight", "placewalk", "slavesale", "timer", "templexp", "rest", "cancel",
+WIRE = ["hostaway", "ghostlight", "placewalk", "slavesale", "timer", "templexp", "rest", "deadrest", "cancel",
         "create", "reach", "retry", "lvlsfx", "ownline", "joinfreeze", "entryring", "sneakrun",
         "hostplace", "companions", "dogs", "rocks", "orders", "armoroff", "bess", "bunload",
         "gestures", "pronekill", "trap", "orderspages", "healcap", "deadentry", "vaultsuit",
