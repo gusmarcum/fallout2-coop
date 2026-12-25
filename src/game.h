@@ -108,6 +108,7 @@ public:
     enum Flags : unsigned int {
         kNone = 0x0,
         kWorldmap = 0x1,
+        kQuitConfirmation = 0x2,
         kDialog = 0x4,
         kOptions = 0x8,
         kSaveGame = 0x10,
