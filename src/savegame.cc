@@ -10,6 +10,7 @@
 #include "automap.h"
 #include "combat.h"
 #include "combat_ai.h"
+#include "ce_save_game.h"
 #include "critter.h"
 #include "db.h"
 #include "debug.h"
@@ -39,6 +40,8 @@
 #include "random.h"
 #include "scripts.h"
 #include "settings.h"
+#include "sfall_callbacks.h"
+#include "sfall_ext.h"
 #include "sfall_global_scripts.h"
 #include "sfall_global_vars.h"
 #include "skill.h"
@@ -47,6 +50,9 @@
 #include "trait.h"
 #include "version.h"
 #include "worldmap.h"
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
 
 namespace fallout {
 
@@ -167,7 +173,7 @@ static int slotProtoRenameAll(int dirIndex, const char* fromExt, const char* toE
     snprintf(pattern, sizeof(pattern), "%s\\%s%.2d\\%s\\*.%s", "SAVEGAME", "SLOT", _slot_cursor + 1, kSlotProtoDirs[dirIndex], fromExt);
 
     char** fileList;
-    int fileListLength = fileNameListInit(pattern, &fileList, 0, 0);
+    int fileListLength = fileNameListInit(pattern, &fileList);
     if (fileListLength == -1) {
         return -1;
     }
@@ -242,12 +248,13 @@ static int savegameEnsureAutomapDb()
 }
 static bool _automap_db_flag = false;
 static bool _loadingGame = false;
+static int _loadingMapId = -1;
 // kSaveSlotSpace, not 10: indices 10.. (directories SLOT11..) are the
 // dedicated-server AUTOSAVE ROTATION window (server_admin.cc). They sit past
 // everything the vanilla client's save/load screens enumerate (SLOT01..10),
 // which is precisely what makes a periodic unattended save unable to clobber a
 // real one. See savegame.h for why it is a window and not a single slot.
-static LoadSaveSlotData _LSData[kSaveSlotSpace];
+static LoadSaveSlotData _LSData[kSaveSlotHeaderCount];
 static unsigned char* _snapshotBuf = nullptr;
 static char _gmpath[COMPAT_MAX_PATH];
 static char _str[COMPAT_MAX_PATH];
@@ -291,6 +298,18 @@ void savegameResetErrorCode()
 {
     _ls_error_code = 0;
 }
+
+// Moved here from loadsave.cc with its only caller. The browser build's save
+// files live in an IndexedDB-backed filesystem that has to be synced explicitly
+// or the write is lost on reload, so the sync belongs with the writer, not with
+// the slot-picker screen it used to sit next to.
+#if defined(__EMSCRIPTEN__)
+// clang-format off
+EM_ASYNC_JS(void, do_save_idbfs_loadsave, (), {
+    await new Promise((resolve, reject) => FS.syncfs(err => err ? reject(err) : resolve()))
+});
+// clang-format on
+#endif
 
 // 0x47D88C
 int lsgPerformSaveGame()
@@ -341,7 +360,7 @@ int lsgPerformSaveGame()
     long pos = fileTell(_flptr);
     if (lsgSaveHeaderInSlot(_flptr, _slot_cursor) == -1) {
         debugPrint("\nLOADSAVE: ** Error writing save game header! **\n");
-        debugPrint("LOADSAVE: Save file header size written: %d bytes.\n", fileTell(_flptr) - pos);
+        debugPrint("LOADSAVE: Save file header size written: %ld bytes.\n", fileTell(_flptr) - pos);
         fileClose(_flptr);
         _RestoreSave();
         snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
@@ -365,7 +384,7 @@ int lsgPerformSaveGame()
             return -1;
         }
 
-        debugPrint("LOADSAVE: Save function #%d data size written: %d bytes.\n", index, fileTell(_flptr) - pos);
+        debugPrint("LOADSAVE: Save function #%d data size written: %ld bytes.\n", index, fileTell(_flptr) - pos);
     }
 
     debugPrint("LOADSAVE: Total save data written: %ld bytes.\n", fileTell(_flptr));
@@ -393,65 +412,40 @@ int lsgPerformSaveGame()
 
     _flptr = fileOpen(_gmpath, "wb");
     if (_flptr != nullptr) {
-        do {
-            if (!sfall_gl_vars_save(_flptr)) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving global vars **\n");
-                break;
-            }
-
-            // TODO: For now fill remaining sections with zeros to that Sfall
-            // can successfully read our global vars and skip the rest.
-
-            int nextObjectId = 0;
-            if (fileWrite(&nextObjectId, sizeof(nextObjectId), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving next object id **\n");
-                break;
-            }
-
-            int addedYears = 0;
-            if (fileWrite(&addedYears, sizeof(addedYears), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving added years **\n");
-                break;
-            }
-
-            int fakeTraitsCount = 0;
-            if (fileWrite(&fakeTraitsCount, sizeof(fakeTraitsCount), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving fake traits **\n");
-                break;
-            }
-
-            int fakePerksCount = 0;
-            if (fileWrite(&fakePerksCount, sizeof(fakePerksCount), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving fake perks **\n");
-                break;
-            }
-
-            int fakeSelectablePerksCount = 0;
-            if (fileWrite(&fakeSelectablePerksCount, sizeof(fakeSelectablePerksCount), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving fake selectable perks **\n");
-                break;
-            }
-
-            int arraysCountOld = 0;
-            if (fileWrite(&arraysCountOld, sizeof(arraysCountOld), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving arrays (old fmt) **\n");
-                break;
-            }
-
-            int arraysCountNew = 0;
-            if (fileWrite(&arraysCountNew, sizeof(arraysCountNew), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving arrays (new fmt) **\n");
-                break;
-            }
-
-            int drugPidsCount = 0;
-            if (fileWrite(&drugPidsCount, sizeof(drugPidsCount), 1, _flptr) != 1) {
-                debugPrint("LOADSAVE (SFALL): ** Error saving drug pids **\n");
-                break;
-            }
-        } while (0);
-
+        bool saved = sfallSaveGameData(_flptr);
         fileClose(_flptr);
+        if (!saved) {
+            return -1;
+        }
+    }
+
+    char ceSavePath[COMPAT_MAX_PATH];
+    snprintf(ceSavePath, sizeof(ceSavePath), "%s\\SAVEGAME\\SLOT%.2d\\ce.sav", _patches, _slot_cursor + 1);
+    if (!ceSaveGameData(ceSavePath)) {
+        debugPrint("LOADSAVE (CE): ** Error saving %s **\n", ceSavePath);
+        _RestoreSave();
+        backgroundSoundResume();
+        return -1;
+    }
+
+    // Commit the rest and stat sections together, after the other save files.
+    char sfallDbPath[COMPAT_MAX_PATH];
+    char sfallDbTempPath[COMPAT_MAX_PATH];
+    snprintf(sfallDbPath, sizeof(sfallDbPath), "%s\\SAVEGAME\\SLOT%.2d\\sfalldb.sav", _patches, _slot_cursor + 1);
+    snprintf(sfallDbTempPath, sizeof(sfallDbTempPath), "%s\\SAVEGAME\\SLOT%.2d\\sfalldb.tmp", _patches, _slot_cursor + 1);
+    snprintf(_gmpath, sizeof(_gmpath), "SAVEGAME\\SLOT%.2d\\sfalldb.tmp", _slot_cursor + 1);
+    File* overridesStream = fileOpen(_gmpath, "wb");
+    bool overridesSaved = false;
+    if (overridesStream != nullptr) {
+        overridesSaved = wmRestOverridesSave(overridesStream) && critterSavePersistentStats(overridesStream);
+        overridesSaved = fileClose(overridesStream) == 0 && overridesSaved;
+    }
+    if (!overridesSaved || compat_rename(sfallDbTempPath, sfallDbPath) != 0) {
+        compat_remove(sfallDbTempPath);
+        debugPrint("LOADSAVE (SFALL): ** Error saving rest or critter stat overrides **\n");
+        _RestoreSave();
+        backgroundSoundResume();
+        return -1;
     }
 
     snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
@@ -462,6 +456,16 @@ int lsgPerformSaveGame()
 
     // The "game saved" notification is raised by the caller: it reads the
     // slot-picker screen's message list, which a headless writer never loads.
+    //
+    // The IndexedDB flush is NOT part of that, and stays here. Upstream added it
+    // next to the notification, so the carve-out reads as one deleted block and
+    // takes both away with it; but syncing the browser's filesystem is what makes
+    // the bytes this function just wrote survive a reload, and it belongs with the
+    // write rather than with the screen that announces it. Every caller would
+    // otherwise have to remember it, and upstream's own two callers do not.
+#if defined(__EMSCRIPTEN__)
+    do_save_idbfs_loadsave();
+#endif
 
     backgroundSoundResume();
 
@@ -474,9 +478,31 @@ bool _isLoadingGame()
     return _loadingGame;
 }
 
+// Moved here with lsgLoadGameInSlot, which is the only writer. Leaving the
+// variable behind in loadsave.cc would have left two statics of this name: the
+// one the load path sets, and the one mapIdBeingLoaded() reads. Nothing fails to
+// link when that happens, game.cc just compares the map being loaded against a
+// number that is always -1.
+int mapIdBeingLoaded()
+{
+    return _loadingMapId;
+}
+
 // 0x47DC68
 int lsgLoadGameInSlot(int slot)
 {
+    // Upstream's bound, sized to OUR array. Upstream added this check against
+    // saveLoadTotalSlots, which is 100 for their paged slot screen; _LSData here
+    // is kSaveSlotSpace entries because our extra slots are the server's autosave
+    // rotation, not pages. The merge took upstream's line cleanly, since our side
+    // had no check at all to conflict with, and the result read as a bounds check
+    // while admitting slots 16..99 into a 16-element array. command.cc reaches
+    // this with a console argument, so the index is externally chosen.
+    if (slot < 0 || slot >= kSaveSlotHeaderCount) {
+        return -1;
+    }
+    assert(slot == _slot_cursor);
+
     _loadingGame = true;
 
     if (isInCombat()) {
@@ -485,11 +511,11 @@ int lsgLoadGameInSlot(int slot)
         gameMouseSetCursor(MOUSE_CURSOR_WAIT_PLANET);
     }
 
+    // SFALL: Call "before start" event
+    sfallOnBeforeGameStart();
+
     snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
     strcat(_gmpath, "SAVE.DAT");
-
-    LoadSaveSlotData* ptr = &(_LSData[slot]);
-    debugPrint("\nLOADSAVE: Load name: %s\n", ptr->description);
 
     _flptr = fileOpen(_gmpath, "rb");
     if (_flptr == nullptr) {
@@ -512,7 +538,11 @@ int lsgLoadGameInSlot(int slot)
         return -1;
     }
 
-    debugPrint("LOADSAVE: Load file header size read: %d bytes.\n", fileTell(_flptr) - pos);
+    LoadSaveSlotData* ptr = &(_LSData[slot]);
+    _loadingMapId = _LSData[slot].map;
+    debugPrint("\nLOADSAVE: Load name: %s\n", ptr->description);
+
+    debugPrint("LOADSAVE: Load file header size read: %ld bytes.\n", fileTell(_flptr) - pos);
 
     for (int index = 0; index < LOAD_SAVE_HANDLER_COUNT; index += 1) {
         long pos = fileTell(_flptr);
@@ -522,15 +552,18 @@ int lsgLoadGameInSlot(int slot)
             fprintf(stderr, "LOADSAVE: slot %d FAILED in load handler #%d at byte %ld of '%s'\n",
                 slot + 1, index, pos, _gmpath);
             int v12 = fileTell(_flptr);
-            debugPrint("LOADSAVE: Load function #%d data size read: %d bytes.\n", index, fileTell(_flptr) - pos);
+            debugPrint("LOADSAVE: Load function #%d data size read: %ld bytes.\n", index, fileTell(_flptr) - pos);
             fileClose(_flptr);
             gameReset();
             _loadingGame = false;
+            _loadingMapId = -1;
             return -1;
         }
 
-        debugPrint("LOADSAVE: Load function #%d data size read: %d bytes.\n", index, fileTell(_flptr) - pos);
+        debugPrint("LOADSAVE: Load function #%d data size read: %ld bytes.\n", index, fileTell(_flptr) - pos);
     }
+
+    _loadingMapId = -1;
 
     debugPrint("LOADSAVE: Total load data read: %ld bytes.\n", fileTell(_flptr));
 
@@ -557,17 +590,20 @@ int lsgLoadGameInSlot(int slot)
 
     _flptr = fileOpen(_gmpath, "rb");
     if (_flptr != nullptr) {
-        do {
-            if (!sfall_gl_vars_load(_flptr)) {
-                debugPrint("LOADSAVE (SFALL): ** Error loading global vars **\n");
-                break;
-            }
-
-            // TODO: For now silently ignore remaining sections.
-        } while (0);
-
+        bool loaded = sfallLoadGameData(_flptr);
         fileClose(_flptr);
+        if (!loaded) {
+            return -1;
+        }
     }
+
+    // SFALL: The drug pids of the loaded drug effects (from sfallgv.sav, else
+    // found by the effects).
+    drugEffectEventsRestorePids();
+
+    char ceSavePath[COMPAT_MAX_PATH];
+    snprintf(ceSavePath, sizeof(ceSavePath), "%s\\SAVEGAME\\SLOT%.2d\\ce.sav", _patches, _slot_cursor + 1);
+    ceLoadGameData(ceSavePath);
 
     snprintf(_str, sizeof(_str), "%s\\", "MAPS");
     MapDirErase(_str, "BAK");
@@ -580,6 +616,9 @@ int lsgLoadGameInSlot(int slot)
 
     // SFALL: Start global scripts.
     sfall_gl_scr_exec_start_proc();
+    // SFALL: Call "after start" event
+    sfallOnAfterGameStarted();
+    gGameLoaded = true;
 
     return 0;
 }
@@ -592,7 +631,7 @@ int lsgSaveHeaderInSlot(File* stream, int slot)
     LoadSaveSlotData* ptr = &(_LSData[slot]);
     strncpy(ptr->signature, LOAD_SAVE_SIGNATURE, 24);
 
-    if (fileWrite(ptr->signature, 1, 24, stream) == -1) {
+    if (fileWrite(ptr->signature, 1, 24, stream) != 24) {
         return -1;
     }
 
@@ -662,12 +701,12 @@ int lsgSaveHeaderInSlot(File* stream, int slot)
     }
 
     ptr->elevation = gElevation;
-    if (fileWriteInt16(stream, ptr->elevation) == -1) {
+    if (fileWriteInt16Enum<MapElevation>(stream, ptr->elevation) == -1) {
         return -1;
     }
 
     ptr->map = mapGetCurrentMap();
-    if (fileWriteInt16(stream, ptr->map) == -1) {
+    if (fileWriteInt16Enum<Map>(stream, ptr->map) == -1) {
         return -1;
     }
 
@@ -777,11 +816,11 @@ int lsgLoadHeaderInSlot(File* stream, int slot)
         return -1;
     }
 
-    if (fileReadInt16(stream, &(ptr->elevation)) == -1) {
+    if (fileReadInt16Enum<MapElevation>(stream, &(ptr->elevation)) == -1) {
         return -1;
     }
 
-    if (fileReadInt16(stream, &(ptr->map)) == -1) {
+    if (fileReadInt16Enum<Map>(stream, &(ptr->map)) == -1) {
         return -1;
     }
 
@@ -812,6 +851,30 @@ static int _DummyFunc(File* stream)
 static int _PrepLoad(File* stream)
 {
     gameReset();
+
+    // Restore after reset and before _SlotMap2Game executes map scripts, so
+    // they see the saved overrides and their changes are not overwritten.
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\SAVEGAME\\SLOT%.2d\\ce.sav", _patches, _slot_cursor + 1);
+    const auto counterFormat = ceSaveObjectIdCounterFormat(path);
+    snprintf(path, sizeof(path), "SAVEGAME\\SLOT%.2d\\sfallgv.sav", _slot_cursor + 1);
+    File* globalsStream = fileOpen(path, "rb");
+    if (globalsStream != nullptr) {
+        sfallReserveSavedObjectIds(globalsStream, counterFormat);
+        fileClose(globalsStream);
+    }
+
+    snprintf(path, sizeof(path), "SAVEGAME\\SLOT%.2d\\sfalldb.sav", _slot_cursor + 1);
+    File* restStream = fileOpen(path, "rb");
+    if (restStream != nullptr) {
+        bool loaded = wmRestOverridesLoad(restStream) && critterLoadPersistentStats(restStream);
+        fileClose(restStream);
+        if (!loaded) {
+            debugPrint("LOADSAVE (SFALL): ** Error loading rest or critter stat overrides **\n");
+            return -1;
+        }
+    }
+
     gameMouseSetCursor(MOUSE_CURSOR_WAIT_PLANET);
     gMapHeader.name[0] = '\0';
     gameTimeSetTime(_LSData[_slot_cursor].gameTime);
@@ -852,17 +915,17 @@ static int _GameMap2Slot(File* stream)
     mapStateGuardRestoreMissing();
 
     for (int index = 1; index < gPartyMemberDescriptionsLength; index += 1) {
-        int pid = gPartyMemberPids[index];
-        if (pid == -2) {
+        const ProtoId protoId = gPartyMemberProtoIds[index];
+        if (!protoId.valid()) {
             continue;
         }
 
         char path[COMPAT_MAX_PATH];
-        if (_proto_list_str(pid, path) != 0) {
+        if (_proto_list_str(protoId, path) != 0) {
             continue;
         }
 
-        const char* critterItemPath = (pid >> 24) == OBJ_TYPE_CRITTER
+        const char* critterItemPath = protoId.objectType() == OBJ_TYPE_CRITTER
             ? PROTO_DIR_NAME "\\" CRITTERS_DIR_NAME
             : PROTO_DIR_NAME "\\" ITEMS_DIR_NAME;
         snprintf(_str0, sizeof(_str0), "%s\\%s\\%s", _patches, critterItemPath, path);
@@ -875,7 +938,7 @@ static int _GameMap2Slot(File* stream)
     snprintf(_str0, sizeof(_str0), "%s\\*.%s", "MAPS", "SAV");
 
     char** fileNameList;
-    int fileNameListLength = fileNameListInit(_str0, &fileNameList, 0, 0);
+    int fileNameListLength = fileNameListInit(_str0, &fileNameList);
     if (fileNameListLength == -1) {
         return -1;
     }
@@ -904,7 +967,7 @@ static int _GameMap2Slot(File* stream)
 
     for (int index = 0; index < fileNameListLength; index += 1) {
         char* string = fileNameList[index];
-        if (fileWrite(string, strlen(string) + 1, 1, stream) == -1) {
+        if (fileWrite(string, strlen(string) + 1, 1, stream) != 1) {
             fileNameListFree(&fileNameList, 0);
             return -1;
         }
@@ -992,11 +1055,11 @@ static int _SlotMap2Game(File* stream)
     compat_remove(_str0);
 
     for (int index = 1; index < gPartyMemberDescriptionsLength; index += 1) {
-        int pid = gPartyMemberPids[index];
-        if (pid != -2) {
+        const ProtoId protoId = gPartyMemberProtoIds[index];
+        if (protoId.valid()) {
             char protoPath[COMPAT_MAX_PATH];
-            if (_proto_list_str(pid, protoPath) == 0) {
-                const char* basePath = PID_TYPE(pid) == OBJ_TYPE_CRITTER
+            if (_proto_list_str(protoId, protoPath) == 0) {
+                const char* basePath = protoId.objectType() == OBJ_TYPE_CRITTER
                     ? PROTO_DIR_NAME "\\" CRITTERS_DIR_NAME
                     : PROTO_DIR_NAME "\\" ITEMS_DIR_NAME;
                 snprintf(_str0, sizeof(_str0), "%s\\%s\\%s", _patches, basePath, protoPath);
@@ -1187,7 +1250,7 @@ int MapDirErase(const char* relativePath, const char* extension)
     snprintf(path, sizeof(path), "%s*.%s", relativePath, extension);
 
     char** fileList;
-    int fileListLength = fileNameListInit(path, &fileList, 0, 0);
+    int fileListLength = fileNameListInit(path, &fileList);
     while (--fileListLength >= 0) {
         snprintf(path, sizeof(path), "%s\\%s%s", _patches, relativePath, fileList[fileListLength]);
         compat_remove(path);
@@ -1221,7 +1284,7 @@ static int _SaveBackup()
     snprintf(_str0, sizeof(_str0), "%s*.%s", _gmpath, "SAV");
 
     char** fileList;
-    int fileListLength = fileNameListInit(_str0, &fileList, 0, 0);
+    int fileListLength = fileNameListInit(_str0, &fileList);
     if (fileListLength == -1) {
         return -1;
     }
@@ -1297,7 +1360,7 @@ static int _RestoreSave()
     snprintf(_str0, sizeof(_str0), "%s*.%s", _gmpath, "BAK");
 
     char** fileList;
-    int fileListLength = fileNameListInit(_str0, &fileList, 0, 0);
+    int fileListLength = fileNameListInit(_str0, &fileList);
     if (fileListLength == -1) {
         return -1;
     }
@@ -1390,7 +1453,7 @@ int savegameEraseSlot()
     snprintf(_str0, sizeof(_str0), "%s*.%s", _gmpath, "SAV");
 
     char** fileList;
-    int fileListLength = fileNameListInit(_str0, &fileList, 0, 0);
+    int fileListLength = fileNameListInit(_str0, &fileList);
     if (fileListLength == -1) {
         return -1;
     }

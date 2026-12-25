@@ -1,5 +1,6 @@
 #include "main.h"
 
+#include <algorithm>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,7 @@
 #include "color.h"
 #include "combat_intent.h"
 #include "command.h"
+#include "content_config.h"
 #include "credits.h"
 #include "critter.h"
 #include "display_monitor.h" // death / revive prompts
@@ -49,6 +51,7 @@
 #include "game_mouse.h"
 #include "game_movie.h"
 #include "game_sound.h"
+#include "game_speed.h"
 #include "input.h"
 #include "input_replay.h"
 #include "interface.h" // weapon-slot hit-mode cycle / hand swap (viewer attack UX)
@@ -70,14 +73,16 @@
 #include "proto.h"
 #include "proto_instance.h"
 #include "random.h"
-#include "stat.h"
+#include "scheduler.h"
 #include "scripts.h"
 #include "server_loop.h"
 #include "settings.h"
 #include "sim_clock.h"
 #include "skill.h"
 #include "sfall_config.h"
+#include "sfall_callbacks.h"
 #include "sfall_global_scripts.h"
+#include "stat.h"
 #include "state_dump.h"
 #include "svga.h"
 #include "text_font.h"
@@ -92,16 +97,19 @@
 
 namespace fallout {
 
-#define DEATH_WINDOW_WIDTH 640
-#define DEATH_WINDOW_HEIGHT 480
-
 static bool falloutInit(int argc, char** argv);
 static int main_reset_system();
 static void main_exit_system();
 static int _main_load_new(char* fname);
 static int main_loadgame_new();
 static void main_unload_new();
+static void mainParseCommandLineArguments(int argc, char** argv);
+static bool mainTryParseDevLoadGameSlot(const char* value, int* slotPtr);
+static void mainHandleDevEndgameRequests();
+static void mainRequestDevEndgameIfNeeded();
+static void mainRunDevEndgameMovieIfNeeded();
 static void mainLoop();
+static void mainRunGameLoopAndCleanup();
 static void showDeath();
 static int mainHeadlessProbe();
 static int mainClientViewer(const char* connectSpec);
@@ -139,17 +147,21 @@ static unsigned int gViewerWipeSinceMs = 0;
 // before the slide show takes the screen.
 static unsigned int gViewerEndgameSinceMs = 0;
 
-// 0x5194C8
+// 0x5194C8 mainMap
 static char _mainMap[] = "artemple.map";
 
-// 0x5194D8
+// 0x5194D8 main_game_paused
 static int _main_game_paused = 0;
 
-// 0x5194E8
+// 0x5194E8 main_show_death_scene
 static bool _main_show_death_scene = false;
 
-// 0x614838
+// 0x614838 main_death_voiceover_done
 static bool _main_death_voiceover_done;
+
+static int commandLineDevLoadGameSlot = -1;
+static bool commandLineDevEndgame = false;
+static bool commandLineDevEndgameMovie = false;
 
 // 0x48099C
 int falloutMain(int argc, char** argv)
@@ -161,6 +173,8 @@ int falloutMain(int argc, char** argv)
     if (!falloutInit(argc, argv)) {
         return 1;
     }
+
+    mainParseCommandLineArguments(argc, argv);
 
     // Phase 0 headless probe (REWRITE_PLAN.md): boot straight into a map,
     // tick the simulation, dump canonical state, exit. Bypasses movies,
@@ -184,45 +198,57 @@ int falloutMain(int argc, char** argv)
     }
 
     // SFALL: Allow to skip intro movies
-    int skipOpeningMovies;
-    configGetInt(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_SKIP_OPENING_MOVIES_KEY, &skipOpeningMovies);
+    int skipOpeningMovies = settings.ui.skip_opening_movies;
     if (skipOpeningMovies < 1) {
-        gameMoviePlay(MOVIE_IPLOGO, GAME_MOVIE_FADE_IN);
-        gameMoviePlay(MOVIE_INTRO, 0);
-        gameMoviePlay(MOVIE_CREDITS, 0);
+        gameMoviePlay(MOVIE_IPLOGO, GameMovieFlags::FadeIn);
+        gameMoviePlay(MOVIE_INTRO, GameMovieFlags::None);
+        gameMoviePlay(MOVIE_CREDITS, GameMovieFlags::None);
+    } else {
+        // If the splash is shown but opening movies are skipped, fade it out
+        // before the main menu starts its normal fade-in.
+        paletteFadeTo(gPaletteBlack);
     }
 
     if (mainMenuWindowInit() == 0) {
         bool done = false;
         while (!done) {
             keyboardReset();
-            _gsound_background_play_level_music("07desert", 11);
-            mainMenuWindowUnhide(1);
+            if (!backgoundSoundIsPlaying()) {
+                _gsound_background_play_level_music(gameSoundGetMusicOverride("main_menu_music", "07desert"), GameSoundReadLimitMode::LimitBefore);
+            }
+            mainMenuWindowUnhide(true);
 
             mouseShowCursor();
-            int mainMenuRc = mainMenuWindowHandleEvents();
+            int devLoadGameSlot = commandLineDevLoadGameSlot;
+            MainMenuOption mainMenuRc;
+            if (devLoadGameSlot != -1) {
+                commandLineDevLoadGameSlot = -1;
+                mainMenuRc = MainMenuOption::LoadGame;
+            } else {
+                mainMenuRc = mainMenuWindowHandleEvents();
+            }
             mouseHideCursor();
 
             switch (mainMenuRc) {
-            case MAIN_MENU_INTRO:
+            case MainMenuOption::Intro:
                 mainMenuWindowHide(true);
-                gameMoviePlay(MOVIE_INTRO, GAME_MOVIE_STOP_MUSIC);
-                gameMoviePlay(MOVIE_CREDITS, 0);
+                gameMoviePlay(MOVIE_INTRO, GameMovieFlags::StopMusic);
+                gameMoviePlay(MOVIE_CREDITS, GameMovieFlags::None);
                 break;
-            case MAIN_MENU_NEW_GAME:
-                mainMenuWindowHide(true);
-                mainMenuWindowFree();
+            case MainMenuOption::NewGame: {
+                mainMenuBeginSubscreen();
                 if (characterSelectorOpen() == 2) {
-                    gameMoviePlay(MOVIE_ELDER, GAME_MOVIE_STOP_MUSIC);
+                    mainMenuFinishSubscreen();
+
+                    gameMoviePlay(MOVIE_ELDER, GameMovieFlags::StopMusic);
                     randomSeedPrerandom(-1);
+
+                    // SFALL: Call "before start" event
+                    sfallOnBeforeGameStart();
 
                     // SFALL: Override starting map.
                     char* mapName = nullptr;
-                    if (configGetString(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_STARTING_MAP_KEY, &mapName)) {
-                        if (*mapName == '\0') {
-                            mapName = nullptr;
-                        }
-                    }
+                    configGetString(&gContentConfig, CONTENT_CONFIG_START_SECTION, "map", &mapName, nullptr);
 
                     char* mapNameCopy = compat_strdup(mapName != nullptr ? mapName : _mainMap);
                     _main_load_new(mapNameCopy);
@@ -230,92 +256,77 @@ int falloutMain(int argc, char** argv)
 
                     // SFALL: AfterNewGameStartHook.
                     sfall_gl_scr_exec_start_proc();
+                    // SFALL: Call "after loading" event
+                    sfallOnAfterNewGame();
+                    sfallOnAfterGameStarted();
+                    gGameLoaded = true;
 
-                    mainLoop();
-                    paletteFadeTo(gPaletteWhite);
-
-                    // NOTE: Uninline.
-                    main_unload_new();
-
-                    // NOTE: Uninline.
-                    main_reset_system();
-
-                    if (_main_show_death_scene != 0) {
-                        showDeath();
-                        _main_show_death_scene = 0;
-                    }
-                }
-
-                mainMenuWindowInit();
-
-                break;
-            case MAIN_MENU_LOAD_GAME:
-                if (1) {
-                    int win = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), _colorTable[0], WINDOW_MODAL | WINDOW_MOVE_ON_TOP);
-                    mainMenuWindowHide(true);
-                    mainMenuWindowFree();
-
-                    // NOTE: Uninline.
-                    main_loadgame_new();
-
-                    colorPaletteLoad("color.pal");
-                    paletteFadeTo(_cmap);
-                    int loadGameRc = lsgLoadGame(LOAD_SAVE_MODE_FROM_MAIN_MENU);
-                    if (loadGameRc == -1) {
-                        debugPrint("\n ** Error running LoadGame()! **\n");
-                    } else if (loadGameRc != 0) {
-                        windowDestroy(win);
-                        win = -1;
-                        mainLoop();
-                    }
-                    paletteFadeTo(gPaletteWhite);
-                    if (win != -1) {
-                        windowDestroy(win);
-                    }
-
-                    // NOTE: Uninline.
-                    main_unload_new();
-
-                    // NOTE: Uninline.
-                    main_reset_system();
-
-                    if (_main_show_death_scene != 0) {
-                        showDeath();
-                        _main_show_death_scene = 0;
-                    }
+                    mainRunGameLoopAndCleanup();
                     mainMenuWindowInit();
+                } else {
+                    mainMenuCancelSubscreen();
                 }
                 break;
-            case MAIN_MENU_TIMEOUT:
+            }
+            case MainMenuOption::LoadGame: {
+                mainMenuBeginSubscreen();
+
+                // NOTE: Uninline.
+                main_loadgame_new();
+
+                if (devLoadGameSlot != -1) {
+                    lsgDevSetLoadGameSlot(devLoadGameSlot);
+                }
+                int loadGameRc = lsgLoadGame(LoadSaveMode::FromMainMenu);
+                if (loadGameRc == -1) {
+                    debugPrint("\n ** Error running LoadGame()! **\n");
+                }
+
+                if (loadGameRc > 0) {
+                    mainMenuFinishSubscreen();
+                    mainRunGameLoopAndCleanup();
+                    mainMenuWindowInit();
+                } else {
+                    main_unload_new();
+                    mainMenuCancelSubscreen();
+                    if (loadGameRc < 0) {
+                        main_reset_system();
+                    }
+                }
+                break;
+            }
+            case MainMenuOption::Timeout:
                 debugPrint("Main menu timed-out\n");
                 // FALLTHROUGH
-            case MAIN_MENU_SCREENSAVER:
+            case MainMenuOption::ScreenSaver:
                 mainMenuWindowHide(true);
-                gameMoviePlay(MOVIE_INTRO, GAME_MOVIE_PAUSE_MUSIC);
+                gameMoviePlay(MOVIE_INTRO, GameMovieFlags::PauseMusic);
                 break;
-            case MAIN_MENU_OPTIONS:
-                mainMenuWindowHide(true);
+            case MainMenuOption::Options: {
+                mainMenuBeginSubscreen();
                 doPreferences(true);
+                mainMenuCancelSubscreen();
                 break;
-            case MAIN_MENU_CREDITS:
+            }
+            case MainMenuOption::Credits:
                 mainMenuWindowHide(true);
-                creditsOpen("credits.txt", -1, false);
+                creditsOpen("credits.txt", InterfaceFrameId::Invalid, false);
                 break;
-            case MAIN_MENU_QUOTES:
+            case MainMenuOption::Quotes:
                 // NOTE: There is a strange cmp at 0x480C50. Both operands are
                 // zero, set before the loop and do not modify afterwards. For
                 // clarity this condition is omitted.
                 mainMenuWindowHide(true);
-                creditsOpen("quotes.txt", -1, true);
+                creditsOpen("quotes.txt", InterfaceFrameId::Invalid, true);
                 break;
-            case MAIN_MENU_EXIT:
-            case -1:
+            case MainMenuOption::Exit:
+            case MainMenuOption::Invalid:
                 done = true;
                 mainMenuWindowHide(true);
                 mainMenuWindowFree();
                 backgroundSoundDelete();
                 break;
-            case MAIN_MENU_SELFRUN:
+            case MainMenuOption::SelfRun:
                 break;
             }
         }
@@ -332,11 +343,83 @@ int falloutMain(int argc, char** argv)
 // 0x480CC0
 static bool falloutInit(int argc, char** argv)
 {
-    if (gameInitWithOptions("FALLOUT II", false, 0, 0, argc, argv) == -1) {
+    // set flag to 1 to initialize _screen_buffer for WINDOW_TRANSPARENT
+    if (gameInitWithOptions("FALLOUT II", false, 0, WINDOW_MANAGER_INIT_FLAG_BUFFERED, argc, argv) == -1) {
         return false;
     }
 
     return true;
+}
+
+static void mainParseCommandLineArguments(int argc, char** argv)
+{
+    const char* devLoadGamePrefix = "--dev-load-game=";
+    size_t devLoadGamePrefixLength = strlen(devLoadGamePrefix);
+
+    for (int arg = 1; arg < argc; arg += 1) {
+        if (strncmp(argv[arg], devLoadGamePrefix, devLoadGamePrefixLength) == 0) {
+            int slot;
+            if (mainTryParseDevLoadGameSlot(argv[arg] + devLoadGamePrefixLength, &slot)) {
+                commandLineDevLoadGameSlot = slot;
+            } else {
+                debugPrint("MAIN: invalid --dev-load-game value '%s'\n", argv[arg] + devLoadGamePrefixLength);
+            }
+        } else if (strcmp(argv[arg], "--dev-endgame") == 0) {
+            commandLineDevEndgame = true;
+        } else if (strcmp(argv[arg], "--dev-endgame-movie") == 0) {
+            commandLineDevEndgameMovie = true;
+        }
+    }
+}
+
+static bool mainTryParseDevLoadGameSlot(const char* value, int* slotPtr)
+{
+    if (value == nullptr || slotPtr == nullptr) {
+        return false;
+    }
+
+    char* end = nullptr;
+    long slotNumber = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || slotNumber < 1 || slotNumber > lsgGetTotalSlotCount()) {
+        return false;
+    }
+
+    *slotPtr = static_cast<int>(slotNumber - 1);
+    return true;
+}
+
+static void mainHandleDevEndgameRequests()
+{
+    if (commandLineDevEndgame && commandLineDevEndgameMovie) {
+        commandLineDevEndgame = false;
+        commandLineDevEndgameMovie = false;
+        endgamePlaySlideshow();
+        endgamePlayMovie();
+        return;
+    }
+
+    mainRequestDevEndgameIfNeeded();
+    mainRunDevEndgameMovieIfNeeded();
+}
+
+static void mainRequestDevEndgameIfNeeded()
+{
+    if (!commandLineDevEndgame) {
+        return;
+    }
+
+    commandLineDevEndgame = false;
+    scriptsRequestEndgame();
+}
+
+static void mainRunDevEndgameMovieIfNeeded()
+{
+    if (!commandLineDevEndgameMovie) {
+        return;
+    }
+
+    commandLineDevEndgameMovie = false;
+    endgamePlayMovie();
 }
 
 // NOTE: Inlined.
@@ -362,21 +445,35 @@ static void main_exit_system()
 // 0x480D4C
 static int _main_load_new(char* mapFileName)
 {
-    _game_user_wants_to_quit = 0;
+    gameSpeedReset();
+    _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
     _main_show_death_scene = 0;
     gDude->flags &= ~OBJECT_FLAT;
     objectShow(gDude, nullptr);
     mouseHideCursor();
 
-    int win = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), _colorTable[0], WINDOW_MODAL | WINDOW_MOVE_ON_TOP);
+    int win = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), COLOR_BLACK, WINDOW_MODAL | WINDOW_MOVE_ON_TOP);
     windowRefresh(win);
 
     colorPaletteLoad("color.pal");
     paletteFadeTo(_cmap);
-    _map_init();
+    mapInit();
     gameMouseSetCursor(MOUSE_CURSOR_NONE);
     mouseShowCursor();
     mapLoadByName(mapFileName);
+
+    // SFALL: Fix the starting position of the player's marker on the world map
+    // when starting a new game with a custom starting map.
+    City areaIdx;
+    if (wmMatchAreaContainingMapIdx(gMapHeader.index, &areaIdx) == 0) {
+        if (wmStartWorldPosIsConfigured()) {
+            wmSetPartyCurArea(areaIdx);
+            wmClearPartyWalking();
+        } else {
+            wmTeleportToArea(areaIdx);
+        }
+    }
+
     wmMapMusicStart();
     paletteFadeTo(gPaletteWhite);
     windowDestroy(win);
@@ -390,7 +487,7 @@ static int _main_load_new(char* mapFileName)
 // 0x480DF8
 static int main_loadgame_new()
 {
-    _game_user_wants_to_quit = 0;
+    _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
     _main_show_death_scene = 0;
 
     gDude->flags &= ~OBJECT_FLAT;
@@ -398,7 +495,7 @@ static int main_loadgame_new()
     objectShow(gDude, nullptr);
     mouseHideCursor();
 
-    _map_init();
+    mapInit();
 
     gameMouseSetCursor(MOUSE_CURSOR_NONE);
     mouseShowCursor();
@@ -410,7 +507,7 @@ static int main_loadgame_new()
 static void main_unload_new()
 {
     objectHide(gDude, nullptr);
-    _map_exit();
+    mapExit();
 }
 
 // 0x480E48
@@ -425,9 +522,7 @@ static void mainLoop()
 
     scriptsEnable();
 
-    while (_game_user_wants_to_quit == 0) {
-        sharedFpsLimiter.mark();
-
+    while (_game_user_wants_to_quit == GAME_QUIT_REQUEST_NONE) {
         int keyCode = inputGetInput();
 
         // SFALL: MainLoopHook.
@@ -451,17 +546,35 @@ static void mainLoop()
         if ((gDude->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0) {
             endgameSetupDeathEnding(ENDGAME_DEATH_ENDING_REASON_DEATH);
             _main_show_death_scene = 1;
-            _game_user_wants_to_quit = 2;
+            _game_user_wants_to_quit = GAME_QUIT_REQUEST_MAIN_MENU;
         }
 
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        renderFpsCounter();
+        scheduler.finishUpdate();
     }
 
     scriptsDisable();
 
     if (cursorWasHidden) {
         mouseHideCursor();
+    }
+}
+
+static void mainRunGameLoopAndCleanup()
+{
+    mainHandleDevEndgameRequests();
+    mainLoop();
+    paletteFadeTo(gPaletteWhite);
+
+    // NOTE: Uninline.
+    main_unload_new();
+
+    // NOTE: Uninline.
+    main_reset_system();
+
+    if (_main_show_death_scene != 0) {
+        showDeath();
+        _main_show_death_scene = 0;
     }
 }
 
@@ -526,7 +639,7 @@ static int mainHeadlessProbe()
     if (getenv("F2_PROBE_LISTMAPS") != nullptr) {
         char mapName16[32];
         for (int mapIdx = 0; mapIdx < wmMapMaxCount(); mapIdx++) {
-            if (wmMapIdxToName(mapIdx, mapName16, sizeof(mapName16)) == 0) {
+            if (wmMapIdxToName(static_cast<Map>(mapIdx), mapName16, sizeof(mapName16)) == 0) {
                 debugPrint("headless-probe: map %d = %s\n", mapIdx, mapName16);
             }
         }
@@ -861,7 +974,7 @@ static void viewerPollPendingLoot(ClientConnection& conn)
 // must not be allowed to quit this client out from under a live session: the quit
 // flag is saved across the sequence and restored, so answering either way returns
 // to the game. Leaving the server is the player's own decision, not the ending's.
-static void viewerPlayEndgame(ClientConnection& conn)
+static void viewerPlayEndgame(ClientConnection& conn, int parts)
 {
     debugPrint("client-viewer: endgame — playing the ending\n");
 
@@ -871,16 +984,20 @@ static void viewerPlayEndgame(ClientConnection& conn)
         unsigned char* isoBuffer = windowGetBuffer(gIsoWindow);
         if (isoBuffer != nullptr) {
             int isoWidth = windowGetWidth(gIsoWindow);
-            bufferFill(isoBuffer, isoWidth, windowGetHeight(gIsoWindow), isoWidth, 0);
+            bufferFill(isoBuffer, isoWidth, windowGetHeight(gIsoWindow), isoWidth, COLOR_BLACK);
             windowRefresh(gIsoWindow);
         }
     }
 
-    int quitBefore = _game_user_wants_to_quit;
+    GameQuitRequest quitBefore = _game_user_wants_to_quit;
 
     paletteFadeTo(gPaletteBlack);
-    endgamePlaySlideshow();
-    endgamePlayMovie();
+    if ((parts & ENDGAME_PART_SLIDES) != 0) {
+        endgamePlaySlideshow();
+    }
+    if ((parts & ENDGAME_PART_CREDITS) != 0) {
+        endgamePlayMovie();
+    }
 
     // endgamePlayMovie ends on endgameEndingHandleContinuePlaying, which sets the
     // terminal quit on "No". We are a client in a running world; honour neither
@@ -898,6 +1015,8 @@ static void viewerPlayEndgame(ClientConnection& conn)
     tileWindowRefresh();
     paletteFadeTo(_cmap);
     conn.clearFadeBlack();
+    // Where the story goes on after this, the server waits until everybody has seen it.
+    clientViewerMovieAck();
     debugPrint("client-viewer: endgame — done, world still standing\n");
 }
 
@@ -919,7 +1038,7 @@ static void viewerPlayPartyWipe(ClientConnection& conn)
         unsigned char* isoBuffer = windowGetBuffer(gIsoWindow);
         if (isoBuffer != nullptr) {
             int isoWidth = windowGetWidth(gIsoWindow);
-            bufferFill(isoBuffer, isoWidth, windowGetHeight(gIsoWindow), isoWidth, 0);
+            bufferFill(isoBuffer, isoWidth, windowGetHeight(gIsoWindow), isoWidth, COLOR_BLACK);
             windowRefresh(gIsoWindow);
         }
     }
@@ -937,14 +1056,12 @@ static void viewerPlayPartyWipe(ClientConnection& conn)
     unsigned int started = getTicks();
     bool alive = true;
     while (conn.loadCount() == loadsBefore && getTicksSince(started) < kViewerWipeReloadMaxMs) {
-        sharedFpsLimiter.mark();
         if (!conn.pump()) {
             alive = false;
             break;
         }
         inputGetInput(); // keeps the window serviced; no modal is up, so nothing acts on keys
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
     debugPrint("client-viewer: party wipe — %s after %u ms\n",
         conn.loadCount() != loadsBefore ? "restored world received" : alive ? "no reload yet, fading in anyway" : "server gone",
@@ -964,7 +1081,7 @@ static void viewerSendActionMenuVerb(ClientConnection& conn, int menuItem, Objec
     switch (menuItem) {
     case GAME_MOUSE_ACTION_MENU_ITEM_USE:
         // Vanilla USE forks on target type: scenery=use, item=pickup-or-loot, critter=loot.
-        switch (FID_TYPE(target->fid)) {
+        switch (objectTypeFromFid(target->fid)) {
         case OBJ_TYPE_SCENERY:
             snprintf(cmd, sizeof(cmd), "use %d", target->netId);
             conn.sendLine(cmd);
@@ -1065,13 +1182,13 @@ static void viewerSendPrimaryVerb(ClientConnection& conn, Object* target)
     if (getenv("F2_TRACE_EVENTS") != nullptr) {
         fprintf(stderr, "[primary] net=%d pid=%d(type=%d) fid=0x%X(fidType=%d)"
                         " itemType=%d canUse=%d canUseOn=%d\n",
-            target->netId, target->pid, PID_TYPE(target->pid), target->fid,
-            FID_TYPE(target->fid),
-            PID_TYPE(target->pid) == OBJ_TYPE_ITEM ? itemGetType(target) : -1,
+            target->netId, target->pid, objectTypeFromPid(target->pid), target->fid,
+            objectTypeFromFid(target->fid),
+            objectTypeFromPid(target->pid) == OBJ_TYPE_ITEM ? itemGetType(target) : -1,
             _obj_action_can_use(target) ? 1 : 0,
-            _proto_action_can_use_on(target->pid) ? 1 : 0);
+            _proto_action_can_use_on(ProtoId(target)) ? 1 : 0);
     }
-    switch (FID_TYPE(target->fid)) {
+    switch (objectTypeFromFid(target->fid)) {
     case OBJ_TYPE_ITEM:
         // Container → loot (walk-then-open); any other item → ground pickup.
         if (itemGetType(target) == ITEM_TYPE_CONTAINER) {
@@ -1135,7 +1252,7 @@ static void viewerSendPrimaryVerb(ClientConnection& conn, Object* target)
 // Number key → skill target mode (or -1). Mirrors game_ui.cc:349-404; SNEAK (key 1)
 // is intentionally absent — it is a self-toggle with no target and goes out as the
 // `sneak` verb at the key site, not through a target mode.
-static int viewerSkillModeForKey(int keyCode)
+static GameMouseMode viewerSkillModeForKey(int keyCode)
 {
     switch (keyCode) {
     case KEY_2: case KEY_AT: return GAME_MOUSE_MODE_USE_LOCKPICK;
@@ -1145,14 +1262,14 @@ static int viewerSkillModeForKey(int keyCode)
     case KEY_6: case KEY_CARET: return GAME_MOUSE_MODE_USE_DOCTOR;
     case KEY_7: case KEY_AMPERSAND: return GAME_MOUSE_MODE_USE_SCIENCE;
     case KEY_8: case KEY_ASTERISK: return GAME_MOUSE_MODE_USE_REPAIR;
-    default: return -1;
+    default: return GAME_MOUSE_MODE_INVALID;
     }
 }
 
 // Skilldex result code → skill target mode (or -1 for cancel/error/sneak). Mirrors
 // game_ui.cc:274-304; SNEAK returns -1 and is handled at the call site (self-toggle,
 // sent as the `sneak` verb).
-static int viewerSkillModeForSkilldexRc(int rc)
+static GameMouseMode viewerSkillModeForSkilldexRc(int rc)
 {
     switch (rc) {
     case SKILLDEX_RC_LOCKPICK: return GAME_MOUSE_MODE_USE_LOCKPICK;
@@ -1167,7 +1284,7 @@ static int viewerSkillModeForSkilldexRc(int rc)
     case SKILLDEX_RC_DOCTOR: return GAME_MOUSE_MODE_USE_DOCTOR;
     case SKILLDEX_RC_SCIENCE: return GAME_MOUSE_MODE_USE_SCIENCE;
     case SKILLDEX_RC_REPAIR: return GAME_MOUSE_MODE_USE_REPAIR;
-    default: return -1; // SKILLDEX_RC_SNEAK (deferred), _ERROR, cancel
+    default: return GAME_MOUSE_MODE_INVALID; // SKILLDEX_RC_SNEAK (deferred), _ERROR, cancel
     }
 }
 
@@ -1189,7 +1306,7 @@ static int viewerSkillForMode(int mode)
 }
 
 // Enter a local skill target-mode cursor (pure UI); the click handler fires the verb.
-static void viewerEnterSkillMode(int mode)
+static void viewerEnterSkillMode(GameMouseMode mode)
 {
     gameMouseSetCursor(MOUSE_CURSOR_USE_CROSSHAIR);
     gameMouseSetMode(mode);
@@ -1223,7 +1340,7 @@ static bool viewerKeepRunning()
         fprintf(stderr, "[viewer] consumed a stray in-band quit signal (=1); NOT exiting. "
                         "Something outside the viewer's own loops raised it — see object.cc's "
                         "exit-grid guard for the shape of this bug.\n");
-        _game_user_wants_to_quit = 0;
+        _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
     }
     return _game_user_wants_to_quit == 0;
 }
@@ -1239,11 +1356,11 @@ static bool viewerHandSwitchAnimates(int newHand)
         return true; // no mirror to ask: keep the old wait
     }
     Object* held = newHand == HAND_RIGHT ? critterGetItem2(gDude) : critterGetItem1(gDude);
-    int newCode = (held != nullptr && itemGetType(held) == ITEM_TYPE_WEAPON)
+    WeaponAnimation newCode = (held != nullptr && itemGetType(held) == ITEM_TYPE_WEAPON)
         ? weaponGetAnimationCode(held)
-        : 0;
-    int oldCode = (gDude->fid & 0xF000) >> 12;
-    return oldCode != 0 || newCode != 0;
+        : WeaponAnimation::None;
+    WeaponAnimation oldCode = FrmId(gDude).weaponAnimation();
+    return oldCode != WeaponAnimation::None || newCode != WeaponAnimation::None;
 }
 
 // The worldmap trip ended in a map load (the server said so with the end event).
@@ -1261,7 +1378,7 @@ static void viewerHoldForNewWorld(ClientConnection& conn)
         unsigned char* isoBuffer = windowGetBuffer(gIsoWindow);
         if (isoBuffer != nullptr) {
             int isoWidth = windowGetWidth(gIsoWindow);
-            bufferFill(isoBuffer, isoWidth, windowGetHeight(gIsoWindow), isoWidth, 0);
+            bufferFill(isoBuffer, isoWidth, windowGetHeight(gIsoWindow), isoWidth, COLOR_FIRST);
             windowRefresh(gIsoWindow);
         }
     }
@@ -1271,14 +1388,12 @@ static void viewerHoldForNewWorld(ClientConnection& conn)
     unsigned int started = getTicks();
     bool alive = true;
     while (conn.loadCount() == loadsBefore && getTicksSince(started) < kViewerMapChangeHoldMaxMs) {
-        sharedFpsLimiter.mark();
         if (!conn.pump()) {
             alive = false;
             break;
         }
         inputGetInput(); // keeps the window serviced; no modal is up, so nothing acts on keys
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
     debugPrint("client-viewer: worldmap trip ends in a map load; held on black %u ms (%s)\n",
         getTicksSince(started),
@@ -1419,17 +1534,17 @@ static int mainClientViewer(const char* connectSpec)
                 // displayed-out — the round trip is exact.
                 int special[7];
                 for (int i = 0; i < 7; i++) {
-                    special[i] = critterGetStat(gDude, STAT_STRENGTH + i);
+                    special[i] = critterGetStat(gDude, static_cast<Stat>(STAT_STRENGTH + i));
                 }
 
-                int tagged[NUM_TAGGED_SKILLS];
+                Skill tagged[NUM_TAGGED_SKILLS];
                 for (int i = 0; i < NUM_TAGGED_SKILLS; i++) {
-                    tagged[i] = -1;
+                    tagged[i] = SKILL_INVALID;
                 }
                 skillsGetTagged(tagged, NUM_TAGGED_SKILLS);
 
-                int trait1 = -1;
-                int trait2 = -1;
+                Trait trait1 = TRAIT_INVALID;
+                Trait trait2 = TRAIT_INVALID;
                 traitsGetSelected(&trait1, &trait2);
 
                 // Sex and age ride at the end, after the traits (GitHub issue 14:
@@ -1467,7 +1582,7 @@ static int mainClientViewer(const char* connectSpec)
 
     colorPaletteLoad("color.pal");
     paletteFadeTo(_cmap);
-    _map_init();
+    mapInit();
     gameMouseSetCursor(MOUSE_CURSOR_NONE);
     mouseShowCursor();
 
@@ -1483,7 +1598,6 @@ static int mainClientViewer(const char* connectSpec)
     // Block (while keeping the window alive) until the join snapshot has been
     // received and loaded — the world becomes present via the decoder's mapLoad.
     while (conn.blobLoaded() == false) {
-        sharedFpsLimiter.mark();
         if (!conn.pump()) {
             debugPrint("client-viewer: stream error before snapshot\n");
             conn.close();
@@ -1498,8 +1612,7 @@ static int mainClientViewer(const char* connectSpec)
             main_unload_new();
             return 0;
         }
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
 
     debugPrint("client-viewer: snapshot loaded, entering viewer loop\n");
@@ -1522,7 +1635,7 @@ static int mainClientViewer(const char* connectSpec)
     tickersRemove(_object_animate);
     tickersRemove(_dude_fidget);
     // STEP 6 (controllable client): ENABLE the mouse in a pinned MOVE mode rather
-    // than disabling it. The gameMouseRefresh ticker (registered by _map_init) then
+    // than disabling it. The gameMouseRefresh ticker (registered by mapInit) then
     // renders the hex + bouncing cursor, which mutate ONLY the OBJECT_NO_SAVE cursor
     // objects the netId walk skips — presentation-safe. We never call
     // _gmouse_handle_event, so a click never drives _dude_move/_dude_run on the
@@ -1634,7 +1747,7 @@ static int mainClientViewer(const char* connectSpec)
         programWindowSetTitle(titleBuf);
     }
 
-    _game_user_wants_to_quit = 0;
+    _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
     int puppetLoadCount = conn.loadCount();
 
     // ►► TELL THE SERVER WHICH HAND THIS BAR STARTS ON. The active hand is kept per
@@ -1681,7 +1794,6 @@ static int mainClientViewer(const char* connectSpec)
     bool sayWasInCombat = false;
 
     while (viewerKeepRunning()) {
-        sharedFpsLimiter.mark();
 
         // ►► RECONCILE DIALOG WINDOWS TO THE LATCHED WIRE STATE (viewer-modal I2/I6).
         // The wire decoder only latches "conversation live / node payload / trade
@@ -2041,8 +2153,8 @@ static int mainClientViewer(const char* connectSpec)
             // action arms the crosshair + enters combat. Match that split here rather
             // than always doing the attack path (which was forcing a combat-enter on a
             // reload, and never reloading — owner-reported).
-            int leftAction = INTERFACE_ITEM_ACTION_DEFAULT;
-            int rightAction = INTERFACE_ITEM_ACTION_DEFAULT;
+            InterfaceItemAction leftAction = INTERFACE_ITEM_ACTION_DEFAULT;
+            InterfaceItemAction rightAction = INTERFACE_ITEM_ACTION_DEFAULT;
             interfaceGetItemActions(&leftAction, &rightAction);
             int curHand = interfaceGetCurrentHand();
             int action = curHand == HAND_LEFT ? leftAction : rightAction;
@@ -2074,13 +2186,13 @@ static int mainClientViewer(const char* connectSpec)
                 // USE crosshair. Pure local cursor state — the click that follows
                 // resolves the target and sends `useitemon`, the same split every skill
                 // cursor uses.
-                if (_proto_action_can_use_on(handItem->pid)) {
+                if (_proto_action_can_use_on(ProtoId(handItem))) {
                     gameMouseSetCursor(MOUSE_CURSOR_USE_CROSSHAIR);
                     gameMouseSetMode(GAME_MOUSE_MODE_USE_CROSSHAIR);
                 } else if (_obj_action_can_use(handItem)) {
                     // Self-use (a stimpak in hand): the whole point of the hand slot is
                     // not having to open the pack mid-fight. The server owns the consume
-                    // + heal, so send the verb and skip vanilla's local _obj_use_item;
+                    // + heal, so send the verb and skip vanilla's local objectUseItem;
                     // in combat the server queues it for our own turn and charges the AP.
                     char cmd[32];
                     snprintf(cmd, sizeof(cmd), "useitem %d", handItem->pid);
@@ -2104,7 +2216,7 @@ static int mainClientViewer(const char* connectSpec)
                 // (the server refuses the rest, and a refused reload leaves the slot be).
                 bool reloads = true;
                 if (conn.inCombat()) {
-                    int reloadHitMode = curHand == HAND_LEFT
+                    HitMode reloadHitMode = curHand == HAND_LEFT
                         ? HIT_MODE_LEFT_WEAPON_RELOAD
                         : HIT_MODE_RIGHT_WEAPON_RELOAD;
                     reloads = conn.myTurn() && gDude != nullptr
@@ -2231,11 +2343,11 @@ static int mainClientViewer(const char* connectSpec)
                 MessageListItem messageListItem;
                 char title[128];
                 strcpy(title, getmsg(&gMiscMessageList, &messageListItem, 7));
-                showDialogBox(title, nullptr, 0, 192, 116, _colorTable[32328], nullptr, _colorTable[32328], 0);
+                showDialogBox(title, nullptr, 0, 192, 116, _colorTable[32328], nullptr, _colorTable[32328], DialogBoxOptions::None);
             } else {
                 soundPlayFile("ib1p1xx1");
                 pipboyOpen(keyCode == KEY_UPPERCASE_Z || keyCode == KEY_LOWERCASE_Z
-                    ? PIPBOY_OPEN_INTENT_REST : PIPBOY_OPEN_INTENT_UNSPECIFIED);
+                    ? PipboyOpenIntent::Rest : PipboyOpenIntent::Unspecified);
                 // Uniform with 'I'/'C'/'S': reap deferred frees, let the main loop drain a
                 // blob that buffered while the screen blocked.
                 clientViewerFlushDeferredItemFrees();
@@ -2255,13 +2367,13 @@ static int mainClientViewer(const char* connectSpec)
             int rc = skilldexOpen();
             debugPrint("skilldex: closed after %u ms by %s\n", getTicksSince(skilldexOpenedAt),
                 clientViewerTakeForcedScreenClose() ? "the game" : "the player");
-            int mode = viewerSkillModeForSkilldexRc(rc);
+            GameMouseMode mode = viewerSkillModeForSkilldexRc(rc);
             // The ticker may have applied dude-inv deltas while the modal blocked — reap
             // deferred frees + let the main loop drain a deferred blob (uniform with 'I').
             clientViewerFlushDeferredItemFrees();
             if (rc == SKILLDEX_RC_SNEAK) {
                 conn.sendLine("sneak");
-            } else if (mode != -1) {
+            } else if (mode != GAME_MOUSE_MODE_INVALID) {
                 viewerEnterSkillMode(mode);
             }
         } else if (keyCode == KEY_1 || keyCode == KEY_EXCLAMATION) {
@@ -2270,7 +2382,7 @@ static int mainClientViewer(const char* connectSpec)
             // flips the flag on OUR sheet row and streams it back — the indicator bar
             // is repainted from the row that arrives, never optimistically here.
             conn.sendLine("sneak");
-        } else if (viewerSkillModeForKey(keyCode) != -1) {
+        } else if (viewerSkillModeForKey(keyCode) != GAME_MOUSE_MODE_INVALID) {
             // Number keys 2-8 → skill target mode directly (vanilla game_ui.cc:349).
             viewerEnterSkillMode(viewerSkillModeForKey(keyCode));
         }
@@ -2280,7 +2392,7 @@ static int mainClientViewer(const char* connectSpec)
         // mutates the sim); each button is interpreted here into an upstream verb, and the
         // authoritative result returns on the wire like any other.
         if (keyCode == -2) {
-            int mouseEvent = mouseGetEvent();
+            MouseButtonEvent mouseEvent = mouseGetEvent();
             int mx = 0;
             int my = 0;
             mouseGetPosition(&mx, &my);
@@ -2293,7 +2405,7 @@ static int mainClientViewer(const char* connectSpec)
             // verbs are AP-gated and deferred). Out of combat: MOVE↔ARROW (ARROW
             // unlocks the vanilla action menu + primary-action hover icon; CROSSHAIR
             // is combat-only).
-            if ((mouseEvent & MOUSE_EVENT_RIGHT_BUTTON_DOWN) != 0) {
+            if ((mouseEvent & MouseButtonEvent::RightButtonDown) != MouseButtonEvent::None) {
                 if (viewerSkillForMode(mode) != -1) {
                     // Right-click cancels an active skill target mode → back to MOVE
                     // (vanilla drops the skill cursor on a non-target action).
@@ -2312,7 +2424,7 @@ static int mainClientViewer(const char* connectSpec)
                             : GAME_MOUSE_MODE_ARROW);
                 }
             } else if (mode == GAME_MOUSE_MODE_ARROW
-                && (mouseEvent & MOUSE_EVENT_LEFT_BUTTON_DOWN_REPEAT) == MOUSE_EVENT_LEFT_BUTTON_DOWN_REPEAT
+                && (mouseEvent & MouseButtonEvent::LeftButtonDownRepeat) == MouseButtonEvent::LeftButtonDownRepeat
                 && windowGetAtPoint(mx, my) == gIsoWindow
                 && !oocBusy) { // feature A: eat world input while an action animation is owed
                 // ARROW-mode left-HOLD → the vanilla action menu. Build + run it
@@ -2323,14 +2435,14 @@ static int mainClientViewer(const char* connectSpec)
                 // vanilla AP. (Before Stage 4 only LOOK landed and the rest were
                 // dropped at the wire.) The run loop owns its own input/render spin;
                 // conn.pump() catches up on release. netId 0 = unsynced → ignore.
-                Object* targetObj = gameMouseGetObjectUnderCursor(-1, true, gElevation);
+                Object* targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_INVALID, true, gElevation);
                 if (targetObj != nullptr && targetObj->netId > 0) {
-                    int actionMenuItems[6];
+                    GameMouseActionMenuItem actionMenuItems[GAME_MOUSE_ACTION_MENU_ITEM_COUNT - 1];
                     int count = gameMouseBuildActionMenu(targetObj, actionMenuItems);
                     int selectedItem = gameMouseRunActionMenu(mx, my, actionMenuItems, count);
                     viewerSendActionMenuVerb(conn, selectedItem, targetObj);
                 }
-            } else if ((mouseEvent & MOUSE_EVENT_LEFT_BUTTON_UP) != 0
+            } else if ((mouseEvent & MouseButtonEvent::LeftButtonUp) != MouseButtonEvent::None
                 && windowGetAtPoint(mx, my) == gIsoWindow
                 && !oocBusy) { // feature A: eat world input while an action animation is owed
                 // Only clicks inside the iso window act (game_mouse.cc pattern); the
@@ -2344,7 +2456,7 @@ static int mainClientViewer(const char* connectSpec)
                     if (conn.myTurn() && !combatBusy) {
                         Object* targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_CRITTER, false, gElevation);
                         if (targetObj == nullptr) {
-                            targetObj = gameMouseGetObjectUnderCursor(-1, false, gElevation);
+                            targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_INVALID, false, gElevation);
                         }
                         if (targetObj != nullptr) {
                             // _combat_attack_this runs the vanilla selection UX and
@@ -2367,7 +2479,7 @@ static int mainClientViewer(const char* connectSpec)
                     // inventory screen's use-on leaf already speaks, and let the server do
                     // the approach + the 2 AP. Without this branch the click fell through to
                     // MOVE and the shovel just walked you somewhere.
-                    Object* targetObj = gameMouseGetObjectUnderCursor(-1, true, gElevation);
+                    Object* targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_INVALID, true, gElevation);
                     Object* handItem = nullptr;
                     if (interfaceGetActiveItem(&handItem) == -1) {
                         handItem = nullptr;
@@ -2392,7 +2504,7 @@ static int mainClientViewer(const char* connectSpec)
                     // Allowed in combat since Stage 4: the verb is queued for our own
                     // turn, where actionUseSkill answers seven of the eight skills
                     // with msg 902 and toggles Sneak. The refusal is the feedback.
-                    Object* targetObj = gameMouseGetObjectUnderCursor(-1, true, gElevation);
+                    Object* targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_INVALID, true, gElevation);
                     if (targetObj != nullptr && targetObj->netId > 0) {
                         char cmd[48];
                         snprintf(cmd, sizeof(cmd), "skill %d %d", targetObj->netId, viewerSkillForMode(mode));
@@ -2407,7 +2519,7 @@ static int mainClientViewer(const char* connectSpec)
                     // it used to degrade to LOOK here because the server dropped every
                     // acting verb mid-fight, which made view mode a dead end once a
                     // fight started.
-                    Object* targetObj = gameMouseGetObjectUnderCursor(-1, true, gElevation);
+                    Object* targetObj = gameMouseGetObjectUnderCursor(OBJ_TYPE_INVALID, true, gElevation);
                     if (targetObj != nullptr && targetObj->netId > 0) {
                         viewerSendPrimaryVerb(conn, targetObj);
                     }
@@ -2587,9 +2699,9 @@ static int mainClientViewer(const char* connectSpec)
             }
             if (!conn.combatPresentationBusy()
                 || getTicksSince(gViewerEndgameSinceMs) > kViewerWipePresentationMaxMs) {
-                conn.takeEndgame();
+                int parts = conn.takeEndgame();
                 gViewerEndgameSinceMs = 0;
-                viewerPlayEndgame(conn);
+                viewerPlayEndgame(conn, parts);
             }
         }
 
@@ -2845,14 +2957,12 @@ static int mainClientViewer(const char* connectSpec)
         // state each frame — simple and complete.
         tileWindowRefresh();
 
-        renderPresent();
-
         if (shotEvery > 0 && (frameNo % shotEvery) == 0) {
             takeScreenshot();
         }
         frameNo++;
 
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
 
     clientViewerRemoveServiceTicker(); // unregister the modal ticker before conn is destroyed
@@ -2876,13 +2986,15 @@ static void showDeath()
         mouseShowCursor();
     }
 
-    int deathWindowX = (screenGetWidth() - DEATH_WINDOW_WIDTH) / 2;
-    int deathWindowY = (screenGetHeight() - DEATH_WINDOW_HEIGHT) / 2;
+    int screenWidth = screenGetWidth();
+    int screenHeight = screenGetHeight();
+    int deathWindowX = 0;
+    int deathWindowY = 0;
     int win = windowCreate(deathWindowX,
         deathWindowY,
-        DEATH_WINDOW_WIDTH,
-        DEATH_WINDOW_HEIGHT,
-        0,
+        screenWidth,
+        screenHeight,
+        COLOR_FIRST,
         WINDOW_MOVE_ON_TOP);
     if (win != -1) {
         do {
@@ -2891,27 +3003,25 @@ static void showDeath()
                 break;
             }
 
-            // DEATH.FRM
             FrmImage backgroundFrmImage;
-            int fid = buildFid(OBJ_TYPE_INTERFACE, 309, 0, 0, 0);
-            if (!backgroundFrmImage.lock(fid)) {
+            if (!backgroundFrmImage.lock(InterfaceFrameId::DeathScene)) {
                 break;
             }
 
-            while (mouseGetEvent() != 0) {
-                sharedFpsLimiter.mark();
-
+            while (mouseGetEvent() != MouseButtonEvent::None) {
                 inputGetInput();
 
-                renderPresent();
-                sharedFpsLimiter.throttle();
+                scheduler.finishUpdate();
             }
 
             keyboardReset();
             inputEventQueueReset();
 
-            blitBufferToBuffer(backgroundFrmImage.getData(), 640, 480, 640, windowBuffer, 640);
-            backgroundFrmImage.unlock();
+            colorPaletteLoad("art\\intrface\\death.pal");
+            Rect deathFrameBounds = blitBuffer2DCenteredAspectFit(backgroundFrmImage.getBuffer(),
+                Buffer2D(windowBuffer, screenWidth, screenHeight),
+                COLOR_BLACK,
+                settings.ui.death_screen_size != 0);
 
             const char* deathFileName = endgameDeathEndingGetFileName();
 
@@ -2922,13 +3032,18 @@ static void showDeath()
 
                     short beginnings[WORD_WRAP_MAX_COUNT];
                     short count;
-                    if (_mainDeathWordWrap(text, 560, beginnings, &count) == 0) {
-                        unsigned char* p = windowBuffer + 640 * (480 - fontGetLineHeight() * count - 8);
-                        bufferFill(p - 602, 564, fontGetLineHeight() * count + 2, 640, 0);
-                        p += 40;
+                    int deathFrameWidth = rectGetWidth(&deathFrameBounds);
+                    int deathFrameHeight = rectGetHeight(&deathFrameBounds);
+                    int textMaxWidth = std::min(560, deathFrameWidth - 80);
+                    if (textMaxWidth > 0 && _mainDeathWordWrap(text, textMaxWidth, beginnings, &count) == 0) {
+                        int textHeight = fontGetLineHeight() * count;
+                        int y = std::max(deathFrameBounds.top, deathFrameBounds.top + deathFrameHeight - textHeight - 8);
+                        int x = std::max(2, deathFrameBounds.left + (deathFrameWidth - textMaxWidth) / 2);
+                        bufferFill(windowBuffer + screenWidth * y + x - 2, textMaxWidth + 4, textHeight + 2, screenWidth, COLOR_FIRST);
+                        unsigned char* p = windowBuffer + screenWidth * y + x;
                         for (int index = 0; index < count; index++) {
-                            fontDrawText(p, text + beginnings[index], 560, 640, _colorTable[32767]);
-                            p += 640 * fontGetLineHeight();
+                            fontDrawText(p, text + beginnings[index], textMaxWidth, screenWidth, COLOR_WHITE);
+                            p += screenWidth * fontGetLineHeight();
                         }
                     }
                 }
@@ -2936,14 +3051,13 @@ static void showDeath()
 
             windowRefresh(win);
 
-            colorPaletteLoad("art\\intrface\\death.pal");
             paletteFadeTo(_cmap);
 
             _main_death_voiceover_done = false;
             speechSetEndCallback(_main_death_voiceover_callback);
 
             unsigned int delay;
-            if (speechLoad(deathFileName, 10, 14, 15) == -1) {
+            if (speechLoad(deathFileName, GameSoundReadLimitMode::LoadNoPlay, GameSoundStorageType::Stream, GameSoundLoopingMode::NoLoop) == -1) {
                 delay = 3000;
             } else {
                 delay = UINT_MAX;
@@ -2958,25 +3072,19 @@ static void showDeath()
             unsigned int time = getTicks();
             int keyCode;
             do {
-                sharedFpsLimiter.mark();
-
                 keyCode = inputGetInput();
 
-                renderPresent();
-                sharedFpsLimiter.throttle();
+                scheduler.finishUpdate();
             } while (keyCode == -1 && !_main_death_voiceover_done && getTicksSince(time) < delay);
 
             speechSetEndCallback(nullptr);
 
             speechDelete();
 
-            while (mouseGetEvent() != 0) {
-                sharedFpsLimiter.mark();
-
+            while (mouseGetEvent() != MouseButtonEvent::None) {
                 inputGetInput();
 
-                renderPresent();
-                sharedFpsLimiter.throttle();
+                scheduler.finishUpdate();
             }
 
             if (keyCode == -1) {

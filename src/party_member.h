@@ -3,36 +3,21 @@
 
 #include <vector>
 
+#include "pipboy.h" // PipboyRestDuration
+#include "config.h"
 #include "db.h"
+#include "enums.h"
 #include "obj_types.h"
-#include "scripts.h"
+#include "proto_types.h"
 
 namespace fallout {
 
-extern int gPartyMemberDescriptionsLength;
-extern int* gPartyMemberPids;
+constexpr int kPartyMemberLookupByName = 0;
 
-// Ledger H-42 (moved from pipboy.cc with the rest-intent decoder): the
-// rest-duration menu options. Values are the alarm-clock menu order (and the
-// [kind] vocabulary of the rest sim); names kept verbatim.
-typedef enum PipboyRestDuration {
-    PIPBOY_REST_DURATION_TEN_MINUTES,
-    PIPBOY_REST_DURATION_THIRTY_MINUTES,
-    PIPBOY_REST_DURATION_ONE_HOUR,
-    PIPBOY_REST_DURATION_TWO_HOURS,
-    PIPBOY_REST_DURATION_THREE_HOURS,
-    PIPBOY_REST_DURATION_FOUR_HOURS,
-    PIPBOY_REST_DURATION_FIVE_HOURS,
-    PIPBOY_REST_DURATION_SIX_HOURS,
-    PIPBOY_REST_DURATION_UNTIL_MORNING,
-    PIPBOY_REST_DURATION_UNTIL_NOON,
-    PIPBOY_REST_DURATION_UNTIL_EVENING,
-    PIPBOY_REST_DURATION_UNTIL_MIDNIGHT,
-    PIPBOY_REST_DURATION_UNTIL_HEALED,
-    PIPBOY_REST_DURATION_UNTIL_PARTY_HEALED,
-    PIPBOY_REST_DURATION_COUNT,
-    PIPBOY_REST_DURATION_COUNT_WITHOUT_PARTY = PIPBOY_REST_DURATION_COUNT - 1,
-} PipboyRestDuration;
+extern int gPartyMemberDescriptionsLength;
+extern std::vector<ProtoId> gPartyMemberProtoIds;
+
+// Ledger H-42: the rest-intent decoder takes PipboyRestDuration (pipboy.h).
 
 // Ledger H-40: outcome of one rest-sim clock step.
 typedef enum RestSimTickResult {
@@ -41,6 +26,7 @@ typedef enum RestSimTickResult {
     REST_SIM_TICK_QUIT,
 } RestSimTickResult;
 
+int partyMembersParseConfig(Config* config, bool reindex = false);
 int partyMembersInit();
 void partyMembersReset();
 void partyMembersExit();
@@ -67,8 +53,9 @@ void partyMemberSetOwnerSlot(Object* member, int ownerSlot);
 Object* partyMemberLeader(Object* member);
 int partyMemberCount(); // list length incl. the dude at index 0
 Object* partyMemberAt(int index);
-int _partyMemberRestingHeal(int a1);
+int _partyMemberRestingHeal(int hours);
 void restHealReset();
+void restHealSetMinutes(int minutes);
 bool restHealCheck(int minutes);
 bool restHealApply();
 void restSimPacing(int hours, int minutes, double* minutesPhaseFrames, double* hoursPhaseFrames);
@@ -80,9 +67,11 @@ bool restSimOverdueEvents();
 int restUntilHealedDuration();
 void restUntilHourDuration(int* hours, int* minutes, int wakeUpHour);
 void restOptionDecode(int option, int* hours, int* minutes, int* kind);
-Object* partyMemberFindByPid(int a1);
+Object* partyMemberFindByProtoId(const ProtoId& protoId);
 bool _isPotentialPartyMember(Object* object);
 bool objectIsPartyMember(Object* object);
+bool partyMemberUsesSharedStats(Object* object);
+bool partyMemberProtoIdCanEquipArmor(const ProtoId& protoId);
 // ►► COMPANIONS ONLY, and it must stay that way: scripts REFUSE ENTRY on this number
 // ("leave some of your friends outside"), so counting player actors here walls a co-op
 // party out of Vault City, the Sierra doors and every escort gate. See the body.
@@ -92,7 +81,8 @@ int _getPartyMemberCount();
 int partyGroupSize();
 bool partyHasRecruitedMembers();
 int _partyMemberPrepItemSaveAll();
-int partyMemberGetBestSkill(Object* object);
+int partyMemberGetCurrentLevel(Object* object);
+Skill partyMemberGetBestSkill(Object* object);
 // ►► THE PARTY-SKILL READERS, WIDENED FOR CO-OP (party_member.cc has the why).
 //
 // Extra player actors are deliberately NOT in gPartyMembers — that list is saved,
@@ -108,23 +98,27 @@ int partyMemberGetBestSkill(Object* object);
 //   * no-actor form = a GROUP act (travelling, avoiding an encounter). Companions
 //     plus every ONLINE, LIVING player actor.
 // With one player both collapse to vanilla: slot 0 IS gPartyMembers[0].
-Object* partyMemberGetBestInSkill(int skill, Object* actor = nullptr);
-int partyGetBestSkillValue(int skill);
-int partyGetBestSkillValueFor(int skill, Object* actor);
+Object* partyMemberGetBestInSkill(Skill skill, Object* actor = nullptr);
+int partyGetBestSkillValue(Skill skill);
+int partyGetBestSkillValueFor(Skill skill, Object* actor);
 // The player actor holding the highest value of `skill` among online living players,
 // or nullptr. For crediting a group roll to whoever actually carried it.
-Object* partyGetBestSkillPlayerActor(int skill);
+Object* partyGetBestSkillPlayerActor(Skill skill);
 void _partyMemberSaveProtos();
-bool partyMemberSupportsDisposition(Object* object, int disposition);
-bool partyMemberSupportsAreaAttackMode(Object* object, int areaAttackMode);
-bool partyMemberSupportsRunAwayMode(Object* object, int runAwayMode);
-bool partyMemberSupportsBestWeapon(Object* object, int bestWeapon);
-bool partyMemberSupportsDistance(Object* object, int distanceMode);
-bool partyMemberSupportsAttackWho(Object* object, int attackWho);
-bool partyMemberSupportsChemUse(Object* object, int chemUse);
+bool partyMemberSupportsDisposition(Object* object, Disposition disposition);
+bool partyMemberSupportsAreaAttackMode(Object* object, AreaAttackMode areaAttackMode);
+bool partyMemberSupportsRunAwayMode(Object* object, RunAwayMode runAwayMode);
+bool partyMemberSupportsBestWeapon(Object* object, BestWeapon bestWeapon);
+bool partyMemberSupportsDistance(Object* object, DistanceMode distanceMode);
+bool partyMemberSupportsAttackWho(Object* object, AttackWho attackWho);
+bool partyMemberSupportsChemUse(Object* object, ChemUse chemUse);
 int _partyMemberIncLevels();
+bool partyMemberEngineLevelUpEnabled();
+void partyMemberSetEngineLevelUpEnabled(bool enabled);
 bool partyIsAnyoneCanBeHealedByRest();
 int partyGetMaxWoundToHealByRest();
+int partyMemberGetNpcLevel(int pid, const char* name = nullptr);
+int partyMemberIncNpcLevel(int pid, const char* name = nullptr);
 std::vector<Object*> get_all_party_members_objects(bool include_hidden);
 
 } // namespace fallout

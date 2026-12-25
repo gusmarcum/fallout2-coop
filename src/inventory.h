@@ -3,51 +3,81 @@
 
 #include <functional>
 
+#include "animation.h"
+#include "art.h"
+#include "enums.h"
 #include "obj_types.h"
+#include "proto_types.h"
 
 namespace fallout {
 
-typedef enum Hand {
+#define INVENTORY_SLOT_WIDTH 64
+#define INVENTORY_SLOT_HEIGHT 48
+
+// Extra slots per scroller added by the expanded barter/trade window.
+constexpr int kExpandedBarterExtraSlots = 1;
+
+enum Hand : int {
     // Item1 (Punch)
     HAND_LEFT,
     // Item2 (Kick)
     HAND_RIGHT,
     HAND_COUNT,
-} Hand;
+};
 
-typedef void InventoryPrintItemDescriptionHandler(char* string);
+typedef void InventoryPrintItemDescriptionHandler(const char* string);
 
-void _inven_reset_dude();
+void inventoryResetDude();
+void inventorySetDude(Object* obj, const ProtoId& protoId);
 void inventoryOpen();
-void _adjust_ac(Object* critter, Object* oldArmor, Object* newArmor);
+// Per-critter form of the configurable inventory AP cost. The no-argument
+// version answers for gDude; a dedicated server has several player actors
+// and no screen, so item.cc's charge point asks about a named critter.
+int inventoryGetInvenApCostFor(Object* critter);
+int inventoryGetInvenApCost();
+void inventorySetInvenApCost(int cost);
+void inventoryResetInvenApCost();
+void adjustCritterStatsOnArmorChange(Object* critter, Object* oldArmor, Object* newArmor);
+FrmId inventoryComputeCritterFrmId(Object* critter, const ProtoId& baseProtoId, Object* rightHandItem, Object* leftHandItem, Object* armor, Hand activeHand, AnimationType anim, Rotation rotation);
 void inventoryOpenUseItemOn(Object* targetObj);
 Object* critterGetItem2(Object* critter);
 Object* critterGetItem1(Object* critter);
 Object* critterGetArmor(Object* critter);
-Object* objectGetCarriedObjectByPid(Object* obj, int pid);
-int objectGetCarriedQuantityByPid(Object* obj, int pid);
-Object* _inven_find_type(Object* obj, int itemType, int* indexPtr);
-Object* _inven_find_id(Object* obj, int id);
-Object* _inven_index_ptr(Object* obj, int index);
+void critterRestoreLightWithoutFlare(Object* critter);
+
+struct CritterEquipped {
+    Object* leftHand = nullptr;
+    Object* rightHand = nullptr;
+    Object* armor = nullptr;
+    int weight = 0;
+};
+CritterEquipped critterStripEquipped(Object* critter);
+void critterRestoreEquipped(Object* critter, CritterEquipped& equipped);
+int critterEquippedWeight(const CritterEquipped& equipped);
+Object* objectGetCarriedObjectByProtoId(Object* obj, const ProtoId& protoId);
+int objectGetCarriedQuantityByProtoId(Object* obj, const ProtoId& protoId);
+Object* inventoryFindByType(Object* obj, ItemType itemType, int* indexPtr);
+Object* inventoryFindById(Object* obj, int id);
+Object* inventoryItemByIndex(Object* obj, int index);
 // Makes critter equip a given item in a given hand slot with an animation.
 // 0 - left hand, 1 - right hand. If item is armor, hand value is ignored.
-int _inven_wield(Object* critter, Object* item, int hand);
-// Same as inven_wield but allows to wield item without animation.
-int _invenWieldFunc(Object* critter, Object* item, int hand, bool animate);
+int inventoryEquip(Object* critter, Object* item, Hand hand);
 // Which hand this critter is holding up (HAND_LEFT / HAND_RIGHT). A player actor on a
 // dedicated server answers from the per-seat registry (`hand` verb), gDude from its own
 // interface bar, everyone else from vanilla's NPCs-use-the-right-slot rule. Use this
 // anywhere the old code reached for interfaceGetCurrentHand(), which is stubbed to
 // HAND_LEFT on the server and therefore wrong for every seat.
 int invenActiveHandFor(Object* critter);
+// Same as inven_wield but allows to wield item without animation.
+int inventoryEquipFunc(Object* critter, Object* item, Hand hand, bool animate);
 // Makes critter unequip an item in a given hand slot with an animation.
-int _inven_unwield(Object* critter, int hand);
-// Same as inven_unwield but allows to unwield item without animation.
-int _invenUnwieldFunc(Object* critter, int hand, bool animate);
+int inventoryUnequip(Object* critter, Hand hand);
 // Recompute the fid's weapon nibble (0xF000) from the critter's CURRENT hand contents. Call
 // after any path that removes a wielded weapon without going through wield/unwield, or the
 // sprite keeps holding something that no longer exists. No-op when both hands are armed.
 void invenRederiveWeaponFid(Object* critter);
+// Same as inven_unwield but allows to unwield item without animation.
+int inventoryUnequipFunc(Object* critter, Hand hand, bool animate);
 int inventoryOpenLooting(Object* looter, Object* target);
 int inventoryOpenStealing(Object* thief, Object* target);
 void inventoryOpenTrade(int win, Object* barterer, Object* playerTable, Object* bartererTable, int barterMod);
@@ -108,8 +138,12 @@ void inventoryOpenStealingViewer(Object* thief, Object* target);
 // load: object ids are reused once a map is torn down, so a stale entry could suppress a
 // real unequip on whatever inherits the id.
 void invenArmorLedgerReset();
-int _inven_set_timer(Object* item);
-Object* inven_get_current_target_obj();
+int inventorySetTimer(Object* item);
+int inventoryGetWindow();
+void inventoryDisplayStats();
+void inventoryRedraw(int redrawSide);
+Object* inventoryGetTargetObject();
+int inventoryUnwieldSlot(Object* critter, InvenSlot slot);
 
 } // namespace fallout
 

@@ -32,10 +32,21 @@ if not exist "%~dp0f2_server.exe" (
     echo start-server.cmd again.
     goto :fail
 )
-if not exist "%~dp0master.dat" (
+set "DATA_OK="
+if exist "%~dp0master.dat" set "DATA_OK=1"
+rem Fallout Et Tu uses the master.dat of the Fallout 2 folder its own folder is in.
+if exist "%~dp0..\master.dat" (
+    findstr /i /l /c:"=..\master.dat" "%~dp0fallout2.cfg" >nul 2>&1 && set "DATA_OK=1"
+)
+if not defined DATA_OK (
     echo There is no master.dat here, so this is not a Fallout 2 folder.
     echo Copy your Fallout 2 folder somewhere new, extract the release zip into
     echo that copy, and run start-server.cmd from there.
+    goto :fail
+)
+if not exist "%~dp0ce.dat" (
+    echo ce.dat is missing. Since version 2.0 the game needs it next to the exe.
+    echo Extract the whole release zip into this folder, then run start-server.cmd again.
     goto :fail
 )
 
@@ -63,7 +74,7 @@ if defined NEWEST (
     echo Press Enter to continue the newest co-op save, slot %NEWEST%.
     echo Or type a slot number from the list, or NEW for a new game.
 ) else if defined HAVE_PS (
-    echo Press Enter to start a new game at the Temple of Trials,
+    echo Press Enter to start a new game,
     echo or type a slot number from the list to load it.
 ) else (
     echo Type NEW for a new game, or a slot number to load it.
@@ -98,7 +109,7 @@ goto :ask
 :confirm_new
 if not defined NEWEST goto :new
 echo.
-echo A new game starts over at the Temple of Trials, and its autosaves and
+echo A new game starts over from the beginning, and its autosaves and
 echo quicksave then replace this world's slots 11 to 16 as you play. To keep
 echo this world, close this window and make a separate copy of the folder first.
 set "SURE="
@@ -114,7 +125,8 @@ set "WHAT=loading slot %LOAD%"
 goto :start
 
 :new
-set "F2_SERVER_MAP=artemple.map"
+rem "new" is the first map of the game, or of the mod installed in this folder.
+set "F2_SERVER_MAP=new"
 set "WHAT=new game"
 
 :start

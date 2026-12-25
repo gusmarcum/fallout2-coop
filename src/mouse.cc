@@ -1,12 +1,21 @@
 #include "mouse.h"
 
+#include <algorithm>
+
+#if __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 #include "color.h"
 #include "dinput.h"
 #include "input.h"
+#include "interface.h"
 #include "kb.h"
-#include "memory.h"
+#include "platform/ios/quick_toolbar.h"
 #include "svga.h"
 #include "touch.h"
+#include "win32.h"
+#include "window_manager.h"
 
 namespace fallout {
 
@@ -24,7 +33,7 @@ static void _mouse_clip();
 // - 1: white
 // - 15: black
 //
-// 0x51E250
+// 0x51E250 or_mask
 static unsigned char gMouseDefaultCursor[MOUSE_DEFAULT_CURSOR_SIZE] = {
     // clang-format off
     1,  1,  1,  1,  1,  1,  1, 0,
@@ -38,89 +47,114 @@ static unsigned char gMouseDefaultCursor[MOUSE_DEFAULT_CURSOR_SIZE] = {
     // clang-format on
 };
 
-// 0x51E290
+// 0x51E290 mouse_idling
 static int _mouse_idling = 0;
 
-// 0x51E294
-static unsigned char* gMouseCursorData = nullptr;
-
-// 0x51E298
+// 0x51E298 mouse_shape
 static unsigned char* _mouse_shape = nullptr;
 
-// 0x51E29C
+// 0x51E29C mouse_fptr
 static unsigned char* _mouse_fptr = nullptr;
 
-// 0x51E2A0
+// 0x51E2A0 mouse_sensitivity
 static double gMouseSensitivity = 1.0;
 
-// 0x51E2AC
-static int last_buttons = 0;
+// 0x51E2AC last_buttons
+static MouseButtonEvent last_buttons = MouseButtonEvent::None;
 
-// 0x6AC790
+// 0x6AC790 mouse_is_hidden
 static bool gCursorIsHidden;
 
-// 0x6AC794
+// 0x6AC794 raw_x
 static int _raw_x;
 
-// 0x6AC798
+// 0x6AC798 mouse_length
 static int gMouseCursorHeight;
 
-// 0x6AC79C
+// 0x6AC79C raw_y
 static int _raw_y;
 
-// 0x6AC7A0
-static int _raw_buttons;
+// 0x6AC7A0 raw_buttons
+static MouseButtonEvent _raw_buttons;
 
-// 0x6AC7A4
+// 0x6AC7A4 mouse_y
 static int gMouseCursorY;
 
-// 0x6AC7A8
+// 0x6AC7A8 mouse_x
 static int gMouseCursorX;
 
-// 0x6AC7AC
+// 0x6AC7AC mouse_disabled
 static int _mouse_disabled;
 
-// 0x6AC7B0
-static int gMouseEvent;
+// 0x6AC7B0 mouse_buttons
+static MouseButtonEvent gMouseEvent;
 
-// 0x6AC7B4
+// 0x6AC7B4 mouse_speed
 static unsigned int _mouse_speed;
 
-// 0x6AC7B8
+// 0x6AC7B8 mouse_curr_frame
 static int _mouse_curr_frame;
 
-// 0x6AC7BC
+// 0x6AC7BC have_mouse
 static bool gMouseInitialized;
 
-// 0x6AC7C0
+// 0x6AC7C0 mouse_pitch
 static int gMouseCursorPitch;
 
-// 0x6AC7C4
+// 0x6AC7C4 mouse_width
 static int gMouseCursorWidth;
 
-// 0x6AC7C8
+// 0x6AC7C8 mouse_num_frames
 static int _mouse_num_frames;
 
-// 0x6AC7CC
+// 0x6AC7CC mouse_hoty
 static int _mouse_hoty;
 
-// 0x6AC7D0
+// 0x6AC7D0 mouse_hotx
 static int _mouse_hotx;
 
-// 0x6AC7D4
+// 0x6AC7D4 mouse_idle_start_time
 static unsigned int _mouse_idle_start_time;
 
-// 0x6AC7D8
-WindowDrawingProc2* _mouse_blit_trans;
-
-// 0x6AC7DC
-WINDOWDRAWINGPROC _mouse_blit;
-
-// 0x6AC7E0
+// 0x6AC7E0 mouse_trans
 static char _mouse_trans;
 
 static int gMouseWheelX = 0;
 static int gMouseWheelY = 0;
+static bool pointerUsesTouch = false;
+
+namespace {
+
+    struct RelativeMotion {
+        double x;
+        double y;
+
+        SDL_Point pixels() const
+        {
+            return { static_cast<int>(x), static_cast<int>(y) };
+        }
+    };
+
+    RelativeMotion relativeRemainder {};
+    unsigned int relativeGeneration = 0;
+
+    RelativeMotion scaleRelativeMotion(SDL_Point delta, unsigned int generation)
+    {
+        // The device discards pending deltas when changing mouse mode. Any
+        // fractional movement left over from the old mode expires with them.
+        const auto remainder = generation == relativeGeneration ? relativeRemainder : RelativeMotion {};
+        return { delta.x * gMouseSensitivity + remainder.x, delta.y * gMouseSensitivity + remainder.y };
+    }
+
+    SDL_Point clipCursorPosition(SDL_Point position)
+    {
+        return {
+            std::clamp(position.x, _scr_size.left - _mouse_hotx, _scr_size.right - _mouse_hotx),
+            std::clamp(position.y, _scr_size.top - _mouse_hoty, _scr_size.bottom - _mouse_hoty),
+        };
+    }
+
+} // namespace
 
 // 0x4C9F40
 int mouseInit()
@@ -155,10 +189,7 @@ void mouseFree()
 {
     mouseDeviceUnacquire();
 
-    if (gMouseCursorData != nullptr) {
-        internal_free(gMouseCursorData);
-        gMouseCursorData = nullptr;
-    }
+    gMouseInitialized = false;
 
     if (_mouse_fptr != nullptr) {
         tickersRemove(_mouse_anim);
@@ -172,84 +203,41 @@ static void mousePrepareDefaultCursor()
     for (int index = 0; index < 64; index++) {
         switch (gMouseDefaultCursor[index]) {
         case 0:
-            gMouseDefaultCursor[index] = _colorTable[0];
+            gMouseDefaultCursor[index] = COLOR_BLACK;
             break;
         case 1:
-            gMouseDefaultCursor[index] = _colorTable[8456];
+            gMouseDefaultCursor[index] = COLOR_DARK_GREY;
             break;
         case 15:
-            gMouseDefaultCursor[index] = _colorTable[32767];
+            gMouseDefaultCursor[index] = COLOR_WHITE;
             break;
         }
     }
 }
 
 // 0x4CA0AC
-int mouseSetFrame(unsigned char* a1, int width, int height, int pitch, int a5, int a6, char a7)
+int mouseSetFrame(unsigned char* frame, int width, int height, int pitch, int hotX, int hotY, char transparentColor)
 {
-    Rect rect;
-    unsigned char* v9;
-    int v11, v12;
-    int v7, v8;
-
-    v7 = a5;
-    v8 = a6;
-    v9 = a1;
-
-    if (a1 == nullptr) {
-        // NOTE: Original code looks tail recursion optimization.
-        return mouseSetFrame(gMouseDefaultCursor, MOUSE_DEFAULT_CURSOR_WIDTH, MOUSE_DEFAULT_CURSOR_HEIGHT, MOUSE_DEFAULT_CURSOR_WIDTH, 1, 1, _colorTable[0]);
-    }
-
-    bool cursorWasHidden = gCursorIsHidden;
-    if (!gCursorIsHidden && gMouseInitialized) {
-        gCursorIsHidden = true;
-        mouseGetRect(&rect);
-        windowRefreshAll(&rect);
-    }
-
-    if (width != gMouseCursorWidth || height != gMouseCursorHeight) {
-        unsigned char* buf = (unsigned char*)internal_malloc(width * height);
-        if (buf == nullptr) {
-            if (!cursorWasHidden) {
-                mouseShowCursor();
-            }
-            return -1;
-        }
-
-        if (gMouseCursorData != nullptr) {
-            internal_free(gMouseCursorData);
-        }
-
-        gMouseCursorData = buf;
+    if (frame == nullptr) {
+        return mouseSetFrame(gMouseDefaultCursor, MOUSE_DEFAULT_CURSOR_WIDTH, MOUSE_DEFAULT_CURSOR_HEIGHT, MOUSE_DEFAULT_CURSOR_WIDTH, 1, 1, COLOR_BLACK);
     }
 
     gMouseCursorWidth = width;
     gMouseCursorHeight = height;
     gMouseCursorPitch = pitch;
-    _mouse_shape = v9;
-    _mouse_trans = a7;
+    _mouse_shape = frame;
+    _mouse_trans = transparentColor;
 
     if (_mouse_fptr) {
         tickersRemove(_mouse_anim);
         _mouse_fptr = nullptr;
     }
 
-    v11 = _mouse_hotx - v7;
-    _mouse_hotx = v7;
-
-    gMouseCursorX += v11;
-
-    v12 = _mouse_hoty - v8;
-    _mouse_hoty = v8;
-
-    gMouseCursorY += v12;
-
+    gMouseCursorX += _mouse_hotx - hotX;
+    gMouseCursorY += _mouse_hoty - hotY;
+    _mouse_hotx = hotX;
+    _mouse_hoty = hotY;
     _mouse_clip();
-
-    if (!cursorWasHidden) {
-        mouseShowCursor();
-    }
 
     _raw_x = gMouseCursorX;
     _raw_y = gMouseCursorY;
@@ -273,98 +261,165 @@ static void _mouse_anim()
         }
 
         _mouse_shape = gMouseCursorWidth * _mouse_curr_frame * gMouseCursorHeight + _mouse_fptr;
-
-        if (!gCursorIsHidden) {
-            mouseShowCursor();
-        }
     }
 }
 
 // 0x4CA34C
 void mouseShowCursor()
 {
-    int i;
-    unsigned char* v2;
-    int v7, v8;
-    int v9, v10;
-    int v4;
-    unsigned char v6;
-    int v3;
-
-    v2 = gMouseCursorData;
     if (gMouseInitialized) {
-        if (!_mouse_blit_trans || !gCursorIsHidden) {
-            _win_get_mouse_buf(gMouseCursorData);
-            v2 = gMouseCursorData;
-            v3 = 0;
-
-            for (i = 0; i < gMouseCursorHeight; i++) {
-                for (v4 = 0; v4 < gMouseCursorWidth; v4++) {
-                    v6 = _mouse_shape[i * gMouseCursorPitch + v4];
-                    if (v6 != _mouse_trans) {
-                        v2[v3] = v6;
-                    }
-                    v3++;
-                }
-            }
-        }
-
-        if (gMouseCursorX >= _scr_size.left) {
-            if (gMouseCursorWidth + gMouseCursorX - 1 <= _scr_size.right) {
-                v8 = gMouseCursorWidth;
-                v7 = 0;
-            } else {
-                v7 = 0;
-                v8 = _scr_size.right - gMouseCursorX + 1;
-            }
-        } else {
-            v7 = _scr_size.left - gMouseCursorX;
-            v8 = gMouseCursorWidth - (_scr_size.left - gMouseCursorX);
-        }
-
-        if (gMouseCursorY >= _scr_size.top) {
-            if (gMouseCursorHeight + gMouseCursorY - 1 <= _scr_size.bottom) {
-                v9 = 0;
-                v10 = gMouseCursorHeight;
-            } else {
-                v9 = 0;
-                v10 = _scr_size.bottom - gMouseCursorY + 1;
-            }
-        } else {
-            v9 = _scr_size.top - gMouseCursorY;
-            v10 = gMouseCursorHeight - (_scr_size.top - gMouseCursorY);
-        }
-
-        gMouseCursorData = v2;
-        if (_mouse_blit_trans && gCursorIsHidden) {
-            _mouse_blit_trans(_mouse_shape, gMouseCursorPitch, gMouseCursorHeight, v7, v9, v8, v10, v7 + gMouseCursorX, v9 + gMouseCursorY, _mouse_trans);
-        } else {
-            _mouse_blit(gMouseCursorData, gMouseCursorWidth, gMouseCursorHeight, v7, v9, v8, v10, v7 + gMouseCursorX, v9 + gMouseCursorY);
-        }
-
-        v2 = gMouseCursorData;
         gCursorIsHidden = false;
     }
-    gMouseCursorData = v2;
 }
 
 // 0x4CA534
 void mouseHideCursor()
 {
-    Rect rect;
+    gCursorIsHidden = true;
+}
 
-    if (gMouseInitialized) {
-        if (!gCursorIsHidden) {
-            rect.left = gMouseCursorX;
-            rect.top = gMouseCursorY;
-            rect.right = gMouseCursorX + gMouseCursorWidth - 1;
-            rect.bottom = gMouseCursorY + gMouseCursorHeight - 1;
+SDL_Point mouseGetCursorDrawPosition()
+{
+    return { gMouseCursorX, gMouseCursorY };
+}
 
-            gCursorIsHidden = true;
-            windowRefreshAll(&rect);
+SDL_Point mouseSampleCursorDrawPosition()
+{
+    // Refresh SDL's device state. The input update will drain the event queue.
+    SDL_PumpEvents();
+
+    if (!gMouseInitialized || gCursorIsHidden || _mouse_disabled || pointerUsesTouch || !gProgramIsActive) {
+        return mouseGetCursorDrawPosition();
+    }
+
+    auto point = mouseDeviceSamplePosition();
+    if (mouseDeviceUsesRelativeMode()) {
+        const auto delta = scaleRelativeMotion(point, mouseDeviceMotionGeneration()).pixels();
+        point.x = gMouseCursorX + delta.x;
+        point.y = gMouseCursorY + delta.y;
+    } else {
+        point.x -= _mouse_hotx;
+        point.y -= _mouse_hoty;
+    }
+    return clipCursorPosition(point);
+}
+
+SDL_Rect mouseGetCursorDrawBounds(SDL_Point position)
+{
+    if (!gMouseInitialized || gCursorIsHidden || _mouse_shape == nullptr) {
+        return {};
+    }
+
+    return { position.x, position.y, gMouseCursorWidth, gMouseCursorHeight };
+}
+
+namespace {
+
+    struct CursorPalette {
+        const SDL_PixelFormat* format;
+        const SDL_Palette& palette;
+
+        Uint32 operator()(unsigned char index) const
+        {
+            const auto& color = palette.colors[index];
+            return SDL_MapRGB(format, color.r, color.g, color.b);
+        }
+    };
+
+    unsigned char cursorPaletteIndex(unsigned char index)
+    {
+        return index;
+    }
+
+    template <typename Pixel, typename MapColor>
+    void drawCursor(Pixel* pixels, int width, int height, int stride, SDL_Point position, MapColor mapColor)
+    {
+        const auto bounds = mouseGetCursorDrawBounds(position);
+        if (SDL_RectEmpty(&bounds)) {
+            return;
+        }
+
+        const int left = std::max(0, position.x);
+        const int top = std::max(0, position.y);
+        const int right = std::min(width, bounds.x + bounds.w);
+        const int bottom = std::min(height, bounds.y + bounds.h);
+        const auto transparent = static_cast<unsigned char>(_mouse_trans);
+
+        for (int y = top; y < bottom; ++y) {
+            auto* row = pixels + y * stride;
+            const auto* source = _mouse_shape + (y - position.y) * gMouseCursorPitch;
+            for (int x = left; x < right; ++x) {
+                const auto color = source[x - position.x];
+                if (color != transparent) {
+                    row[x] = mapColor(color);
+                }
+            }
         }
     }
+
+} // namespace
+
+void mouseDrawCursor(SDL_Surface& target, const SDL_Palette& palette, SDL_Point position)
+{
+    drawCursor(static_cast<Uint32*>(target.pixels), target.w, target.h, target.pitch / sizeof(Uint32), position,
+        CursorPalette { target.format, palette });
 }
+
+void mouseDrawScreenshotCursor(unsigned char* pixels, int width, int height)
+{
+    drawCursor(pixels, width, height, width, mouseGetCursorDrawPosition(), cursorPaletteIndex);
+}
+
+#if __APPLE__ && TARGET_OS_IOS
+// Checks whether a tap lands on an interface-bar button and, if so,
+// injects the corresponding keyCode so the cursor never moves.
+// Returns true if the tap was consumed (button injected or bare chrome hit).
+static bool handleHudTapThrough(const Gesture& gesture)
+{
+    if (!mouseDeviceUsesRelativeMode() || touch_get_touchscreen_mode() || gInterfaceBarWindow == -1) {
+        return false;
+    }
+
+    Window* hudWindow = windowGetWindow(gInterfaceBarWindow);
+    if (hudWindow == nullptr || (hudWindow->flags & WINDOW_HIDDEN) != 0) {
+        return false;
+    }
+
+    Rect hudRect;
+    if (windowGetRect(gInterfaceBarWindow, &hudRect) != 0
+        || gesture.x < hudRect.left || gesture.x > hudRect.right
+        || gesture.y < hudRect.top || gesture.y > hudRect.bottom) {
+        return false;
+    }
+
+    if (gesture.numberOfTouches == 1 || gesture.numberOfTouches == 2) {
+        for (Button* button = hudWindow->buttonListHead; button != nullptr; button = button->next) {
+            if ((button->flags & BUTTON_FLAG_DISABLED) != 0) {
+                continue;
+            }
+            int left = hudWindow->rect.left + button->rect.left;
+            int top = hudWindow->rect.top + button->rect.top;
+            int right = hudWindow->rect.left + button->rect.right;
+            int bottom = hudWindow->rect.top + button->rect.bottom;
+            if (gesture.x < left || gesture.x > right || gesture.y < top || gesture.y > bottom) {
+                continue;
+            }
+            int keyCode = gesture.numberOfTouches == 1
+                ? button->leftMouseUpEventCode
+                : button->rightMouseUpEventCode;
+            if (keyCode == -1) {
+                break;
+            }
+            enqueueInputEvent(keyCode);
+            return true;
+        }
+    }
+
+    // Tap landed on belt chrome (no button under it). Consume silently
+    // rather than teleporting the cursor to an inert region.
+    return true;
+}
+#endif
 
 // 0x4CA59C
 void _mouse_info()
@@ -382,47 +437,135 @@ void _mouse_info()
     }
 
     Gesture gesture;
-    if (touch_get_gesture(&gesture)) {
+    pointerUsesTouch = touch_get_gesture(&gesture);
+    if (pointerUsesTouch) {
         static int prevx;
         static int prevy;
 
-        switch (gesture.type) {
-        case kTap:
-            if (gesture.numberOfTouches == 1) {
-                _mouse_simulate_input(0, 0, MOUSE_STATE_LEFT_BUTTON_DOWN);
-            } else if (gesture.numberOfTouches == 2) {
-                _mouse_simulate_input(0, 0, MOUSE_STATE_RIGHT_BUTTON_DOWN);
+        // Multi-finger gestures for keyboard-less touch play:
+        //   3-finger swipe down → ESC (options menu)
+        //   3-finger long press → hold Left Shift (highlights interactables)
+        //   4-finger long press → F6  (quicksave)
+        if (gesture.type == kPan && gesture.numberOfTouches == 3) {
+            static int swipeStartY;
+            if (gesture.state == kBegan) {
+                swipeStartY = gesture.y;
+            } else if (gesture.state == kEnded) {
+                int dy = gesture.y - swipeStartY;
+                if (dy > screenGetHeight() / 4) {
+                    enqueueInputEvent(KEY_ESCAPE);
+                }
             }
+            return;
+        }
+
+        // Four-finger long press → F6 (quicksave). Long-press is more
+        // reliable than a tap since all 4 fingers rarely land and lift
+        // within the 75ms tap window; and more reliable than a swipe
+        // since iPadOS intercepts multi-finger vertical swipes.
+        if (gesture.type == kLongPress && gesture.numberOfTouches == 4) {
+            if (gesture.state == kBegan) {
+                enqueueInputEvent(KEY_F6);
+            }
+            return;
+        }
+
+        // FO2tweaks' highlighting uses sfall's key_pressed(), which reads
+        // SDL's own SDL_GetKeyboardState. Engine-internal _kb_simulate_key
+        // bypasses that, so push real SDL_KEYDOWN/UP events instead.
+        if (gesture.type == kLongPress && gesture.numberOfTouches == 3) {
+            static bool shiftHeld = false;
+            SDL_Event ev;
+            SDL_zero(ev);
+            ev.key.keysym.scancode = SDL_SCANCODE_LSHIFT;
+            ev.key.keysym.sym = SDLK_LSHIFT;
+            if (gesture.state == kBegan && !shiftHeld) {
+                ev.type = SDL_KEYDOWN;
+                ev.key.state = SDL_PRESSED;
+                SDL_PushEvent(&ev);
+                shiftHeld = true;
+            } else if (gesture.state == kEnded && shiftHeld) {
+                ev.type = SDL_KEYUP;
+                ev.key.state = SDL_RELEASED;
+                SDL_PushEvent(&ev);
+                shiftHeld = false;
+            }
+            return;
+        }
+
+        switch (gesture.type) {
+        case kTap: {
+            // Toolbar taps bypass the mouse pipeline entirely: the handler
+            // invokes the action in place, so the cursor never moves.
+            // Skip when touchscreen mode is active (dialog, inventory, etc.)
+            // so toolbar doesn't intercept taps meant for overlapping UI.
+            if (!touch_get_touchscreen_mode()
+                && gesture.numberOfTouches == 1
+                && quickToolbarContainsPoint(gesture.x, gesture.y)) {
+                if (quickToolbarHandleTap(gesture.x, gesture.y)) {
+                    break;
+                }
+            }
+
+#if __APPLE__ && TARGET_OS_IOS
+            if (handleHudTapThrough(gesture)) {
+                goto tap_done;
+            }
+#endif
+
+            if (mouseDeviceUsesRelativeMode()) {
+                if (gesture.numberOfTouches == 1) {
+                    _mouse_simulate_input(0, 0, MouseButtonEvent::LeftButtonDown);
+                } else if (gesture.numberOfTouches == 2) {
+                    _mouse_simulate_input(0, 0, MouseButtonEvent::RightButtonDown);
+                }
+            } else {
+                _mouse_set_position(gesture.x, gesture.y);
+                if (gesture.numberOfTouches == 1) {
+                    _mouse_simulate_input(gesture.x, gesture.y, MouseButtonEvent::LeftButtonDown);
+                } else if (gesture.numberOfTouches == 2) {
+                    _mouse_simulate_input(gesture.x, gesture.y, MouseButtonEvent::RightButtonDown);
+                }
+            }
+        tap_done:
             break;
+        }
         case kLongPress:
         case kPan:
             if (gesture.state == kBegan) {
                 prevx = gesture.x;
                 prevy = gesture.y;
             }
+            if (!mouseDeviceUsesRelativeMode()) {
+                prevx = 0;
+                prevy = 0;
+            }
 
             if (gesture.type == kLongPress) {
                 if (gesture.numberOfTouches == 1) {
-                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, MOUSE_STATE_LEFT_BUTTON_DOWN);
+                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, MouseButtonEvent::LeftButtonDown);
                 } else if (gesture.numberOfTouches == 2) {
-                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, MOUSE_STATE_RIGHT_BUTTON_DOWN);
+                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, MouseButtonEvent::RightButtonDown);
                 }
             } else if (gesture.type == kPan) {
-                if (gesture.numberOfTouches == 1) {
-                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, 0);
-                } else if (gesture.numberOfTouches == 2) {
-                    gMouseWheelX = (prevx - gesture.x) / 2;
-                    gMouseWheelY = (gesture.y - prevy) / 2;
+                if (!touch_get_pan_mode() && gesture.numberOfTouches == 1) {
+                    _mouse_simulate_input(gesture.x - prevx, gesture.y - prevy, MouseButtonEvent::None);
+                } else if (touch_get_pan_mode() || gesture.numberOfTouches == 2) {
+                    int coefficient = touch_get_pan_mode() ? 8 : 2;
+                    gMouseWheelX = (prevx - gesture.x) / coefficient;
+                    gMouseWheelY = (gesture.y - prevy) / coefficient;
 
                     if (gMouseWheelX != 0 || gMouseWheelY != 0) {
-                        gMouseEvent |= MOUSE_EVENT_WHEEL;
-                        _raw_buttons |= MOUSE_EVENT_WHEEL;
+                        gMouseEvent |= MouseButtonEvent::Wheel;
+                        _raw_buttons |= MouseButtonEvent::Wheel;
                     }
                 }
             }
 
             prevx = gesture.x;
             prevy = gesture.y;
+            break;
+        case kUnrecognized:
             break;
         }
 
@@ -431,28 +574,36 @@ void _mouse_info()
 
     int x;
     int y;
-    int buttons = 0;
+    MouseButtonEvent buttons = MouseButtonEvent::None;
 
-    MouseData mouseData;
+    MouseData mouseData {};
     if (mouseDeviceGetData(&mouseData)) {
         x = mouseData.x;
         y = mouseData.y;
 
         if (mouseData.buttons[0] == 1) {
-            buttons |= MOUSE_STATE_LEFT_BUTTON_DOWN;
+            buttons |= MouseButtonEvent::LeftButtonDown;
         }
 
         if (mouseData.buttons[1] == 1) {
-            buttons |= MOUSE_STATE_RIGHT_BUTTON_DOWN;
+            buttons |= MouseButtonEvent::RightButtonDown;
         }
     } else {
         x = 0;
         y = 0;
     }
 
-    // Adjust for mouse senstivity.
-    x = (int)(x * gMouseSensitivity);
-    y = (int)(y * gMouseSensitivity);
+    // Mouse sensitivity only applies to relative movement. In windowed mode
+    // SDL provides absolute coordinates that should not be scaled.
+    if (mouseDeviceUsesRelativeMode()) {
+        const auto generation = mouseDeviceMotionGeneration();
+        const auto motion = scaleRelativeMotion({ x, y }, generation);
+        const auto delta = motion.pixels();
+        relativeRemainder = { motion.x - delta.x, motion.y - delta.y };
+        relativeGeneration = generation;
+        x = delta.x;
+        y = delta.y;
+    }
 
     _mouse_simulate_input(x, y, buttons);
 
@@ -461,13 +612,13 @@ void _mouse_info()
     gMouseWheelY = mouseData.wheelY;
 
     if (gMouseWheelX != 0 || gMouseWheelY != 0) {
-        gMouseEvent |= MOUSE_EVENT_WHEEL;
-        _raw_buttons |= MOUSE_EVENT_WHEEL;
+        gMouseEvent |= MouseButtonEvent::Wheel;
+        _raw_buttons |= MouseButtonEvent::Wheel;
     }
 }
 
 // 0x4CA698
-void _mouse_simulate_input(int delta_x, int delta_y, int buttons)
+void _mouse_simulate_input(int delta_x, int delta_y, MouseButtonEvent buttons)
 {
     // 0x6AC7E4
     static unsigned int previousRightButtonTimestamp;
@@ -476,100 +627,91 @@ void _mouse_simulate_input(int delta_x, int delta_y, int buttons)
     static unsigned int previousLeftButtonTimestamp;
 
     // 0x6AC7EC
-    static int previousEvent;
+    static MouseButtonEvent previousEvent;
 
     if (!gMouseInitialized || gCursorIsHidden) {
         return;
     }
 
-    if (delta_x == 0 && delta_y == 0 && buttons == last_buttons) {
-        if (last_buttons == 0) {
+    const bool relative = mouseDeviceUsesRelativeMode();
+    // Absolute coordinates include the screen origin and may be unchanged
+    // even when nonzero. Touch gestures can also supply relative movement.
+    const bool moved = relative || pointerUsesTouch
+        ? (delta_x != 0 || delta_y != 0)
+        : (delta_x != gMouseCursorX + _mouse_hotx || delta_y != gMouseCursorY + _mouse_hoty);
+    if (!moved && buttons == last_buttons) {
+        if (last_buttons == MouseButtonEvent::None) {
             if (!_mouse_idling) {
                 _mouse_idle_start_time = getTicks();
                 _mouse_idling = 1;
             }
 
-            last_buttons = 0;
-            _raw_buttons = 0;
-            gMouseEvent = 0;
+            last_buttons = MouseButtonEvent::None;
+            _raw_buttons = MouseButtonEvent::None;
+            gMouseEvent = MouseButtonEvent::None;
 
             return;
         }
     }
 
     _mouse_idling = 0;
+    const bool leftWasDown = (last_buttons & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None;
     last_buttons = buttons;
     previousEvent = gMouseEvent;
-    gMouseEvent = 0;
+    gMouseEvent = MouseButtonEvent::None;
 
-    if ((previousEvent & MOUSE_EVENT_LEFT_BUTTON_DOWN_REPEAT) != 0) {
-        if ((buttons & 0x01) != 0) {
-            gMouseEvent |= MOUSE_EVENT_LEFT_BUTTON_REPEAT;
+    if ((previousEvent & MouseButtonEvent::LeftButtonDownRepeat) != MouseButtonEvent::None) {
+        if ((buttons & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None) {
+            gMouseEvent |= MouseButtonEvent::LeftButtonRepeat;
 
             if (getTicksSince(previousLeftButtonTimestamp) > BUTTON_REPEAT_TIME) {
-                gMouseEvent |= MOUSE_EVENT_LEFT_BUTTON_DOWN;
+                gMouseEvent |= MouseButtonEvent::LeftButtonDown;
                 previousLeftButtonTimestamp = getTicks();
             }
         } else {
-            gMouseEvent |= MOUSE_EVENT_LEFT_BUTTON_UP;
+            gMouseEvent |= MouseButtonEvent::LeftButtonUp;
         }
-    } else {
-        if ((buttons & 0x01) != 0) {
-            gMouseEvent |= MOUSE_EVENT_LEFT_BUTTON_DOWN;
-            previousLeftButtonTimestamp = getTicks();
-        }
+    } else if (!leftWasDown && (buttons & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None) {
+        gMouseEvent |= MouseButtonEvent::LeftButtonDown;
+        previousLeftButtonTimestamp = getTicks();
     }
 
-    if ((previousEvent & MOUSE_EVENT_RIGHT_BUTTON_DOWN_REPEAT) != 0) {
-        if ((buttons & 0x02) != 0) {
-            gMouseEvent |= MOUSE_EVENT_RIGHT_BUTTON_REPEAT;
+    if ((previousEvent & MouseButtonEvent::RightButtonDownRepeat) != MouseButtonEvent::None) {
+        if ((buttons & MouseButtonEvent::RightButtonDown) != MouseButtonEvent::None) {
+            gMouseEvent |= MouseButtonEvent::RightButtonRepeat;
             if (getTicksSince(previousRightButtonTimestamp) > BUTTON_REPEAT_TIME) {
-                gMouseEvent |= MOUSE_EVENT_RIGHT_BUTTON_DOWN;
+                gMouseEvent |= MouseButtonEvent::RightButtonDown;
                 previousRightButtonTimestamp = getTicks();
             }
         } else {
-            gMouseEvent |= MOUSE_EVENT_RIGHT_BUTTON_UP;
+            gMouseEvent |= MouseButtonEvent::RightButtonUp;
         }
     } else {
-        if (buttons & 0x02) {
-            gMouseEvent |= MOUSE_EVENT_RIGHT_BUTTON_DOWN;
+        if ((buttons & MouseButtonEvent::RightButtonDown) != MouseButtonEvent::None) {
+            gMouseEvent |= MouseButtonEvent::RightButtonDown;
             previousRightButtonTimestamp = getTicks();
         }
     }
 
     _raw_buttons = gMouseEvent;
 
-    if (delta_x != 0 || delta_y != 0) {
-        Rect mouseRect;
-        mouseRect.left = gMouseCursorX;
-        mouseRect.top = gMouseCursorY;
-        mouseRect.right = gMouseCursorWidth + gMouseCursorX - 1;
-        mouseRect.bottom = gMouseCursorHeight + gMouseCursorY - 1;
-
-        gMouseCursorX += delta_x;
-        gMouseCursorY += delta_y;
+    if (moved) {
+        if (relative) {
+            gMouseCursorX += delta_x;
+            gMouseCursorY += delta_y;
+        } else {
+            _mouse_set_position(delta_x, delta_y);
+        }
         _mouse_clip();
 
-        windowRefreshAll(&mouseRect);
-
-        mouseShowCursor();
-
-        _raw_x = gMouseCursorX;
-        _raw_y = gMouseCursorY;
+        if (relative) {
+            _raw_x = gMouseCursorX;
+            _raw_y = gMouseCursorY;
+        } else {
+            _raw_x = delta_x;
+            _raw_y = delta_y;
+        }
     }
-}
-
-// 0x4CA8C8
-bool _mouse_in(int left, int top, int right, int bottom)
-{
-    if (!gMouseInitialized) {
-        return false;
-    }
-
-    return gMouseCursorHeight + gMouseCursorY > top
-        && right >= gMouseCursorX
-        && gMouseCursorWidth + gMouseCursorX > left
-        && bottom >= gMouseCursorY;
 }
 
 // 0x4CA934
@@ -583,15 +725,6 @@ bool _mouse_click_in(int left, int top, int right, int bottom)
         && _mouse_hotx + gMouseCursorX <= right
         && _mouse_hotx + gMouseCursorX >= left
         && _mouse_hoty + gMouseCursorY <= bottom;
-}
-
-// 0x4CA9A0
-void mouseGetRect(Rect* rect)
-{
-    rect->left = gMouseCursorX;
-    rect->top = gMouseCursorY;
-    rect->right = gMouseCursorWidth + gMouseCursorX - 1;
-    rect->bottom = gMouseCursorHeight + gMouseCursorY - 1;
 }
 
 // 0x4CA9DC
@@ -614,23 +747,24 @@ void _mouse_set_position(int x, int y)
 // 0x4CAA38
 static void _mouse_clip()
 {
-    if (_mouse_hotx + gMouseCursorX < _scr_size.left) {
-        gMouseCursorX = _scr_size.left - _mouse_hotx;
-    } else if (_mouse_hotx + gMouseCursorX > _scr_size.right) {
-        gMouseCursorX = _scr_size.right - _mouse_hotx;
-    }
-
-    if (_mouse_hoty + gMouseCursorY < _scr_size.top) {
-        gMouseCursorY = _scr_size.top - _mouse_hoty;
-    } else if (_mouse_hoty + gMouseCursorY > _scr_size.bottom) {
-        gMouseCursorY = _scr_size.bottom - _mouse_hoty;
-    }
+    const auto position = clipCursorPosition(mouseGetCursorDrawPosition());
+    gMouseCursorX = position.x;
+    gMouseCursorY = position.y;
 }
 
 // 0x4CAAA0
-int mouseGetEvent()
+MouseButtonEvent mouseGetEvent()
 {
     return gMouseEvent;
+}
+
+void mouseCancelLeftClick()
+{
+    // Keep the physical button state so a held button cannot start a new click.
+    constexpr auto leftEvents = MouseButtonEvent::LeftButtonDownRepeat | MouseButtonEvent::LeftButtonUp;
+    constexpr auto otherEvents = static_cast<MouseButtonEvent>(~static_cast<unsigned int>(leftEvents));
+    gMouseEvent &= otherEvents;
+    _raw_buttons &= otherEvents;
 }
 
 // 0x4CAAA8
@@ -640,26 +774,31 @@ bool cursorIsHidden()
 }
 
 // 0x4CAB5C
-void _mouse_get_raw_state(int* out_x, int* out_y, int* out_buttons)
+void _mouse_get_raw_state(int* out_x, int* out_y, MouseButtonEvent* out_buttons)
 {
     MouseData mouseData;
     if (!mouseDeviceGetData(&mouseData)) {
         mouseData.x = 0;
         mouseData.y = 0;
-        mouseData.buttons[0] = (gMouseEvent & MOUSE_EVENT_LEFT_BUTTON_DOWN) != 0;
-        mouseData.buttons[1] = (gMouseEvent & MOUSE_EVENT_RIGHT_BUTTON_DOWN) != 0;
+        mouseData.buttons[0] = (gMouseEvent & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None;
+        mouseData.buttons[1] = (gMouseEvent & MouseButtonEvent::RightButtonDown) != MouseButtonEvent::None;
     }
 
-    _raw_buttons = 0;
-    _raw_x += mouseData.x;
-    _raw_y += mouseData.y;
+    _raw_buttons = MouseButtonEvent::None;
+    if (mouseDeviceUsesRelativeMode()) {
+        _raw_x += mouseData.x;
+        _raw_y += mouseData.y;
+    } else {
+        _raw_x = mouseData.x;
+        _raw_y = mouseData.y;
+    }
 
     if (mouseData.buttons[0] != 0) {
-        _raw_buttons |= MOUSE_EVENT_LEFT_BUTTON_DOWN;
+        _raw_buttons |= MouseButtonEvent::LeftButtonDown;
     }
 
     if (mouseData.buttons[1] != 0) {
-        _raw_buttons |= MOUSE_EVENT_RIGHT_BUTTON_DOWN;
+        _raw_buttons |= MouseButtonEvent::RightButtonDown;
     }
 
     *out_x = _raw_x;
@@ -670,8 +809,9 @@ void _mouse_get_raw_state(int* out_x, int* out_y, int* out_buttons)
 // 0x4CAC3C
 void mouseSetSensitivity(double value)
 {
-    if (value >= 1.0 && value <= 2.5) {
+    if (value >= MOUSE_SENSITIVITY_MIN && value <= MOUSE_SENSITIVITY_MAX) {
         gMouseSensitivity = value;
+        relativeRemainder = {};
     }
 }
 
@@ -708,7 +848,7 @@ void mouseGetWheel(int* x, int* y)
 void convertMouseWheelToArrowKey(int* keyCodePtr)
 {
     if (*keyCodePtr == -1) {
-        if ((mouseGetEvent() & MOUSE_EVENT_WHEEL) != 0) {
+        if ((mouseGetEvent() & MouseButtonEvent::Wheel) != MouseButtonEvent::None) {
             int wheelX;
             int wheelY;
             mouseGetWheel(&wheelX, &wheelY);
@@ -722,7 +862,7 @@ void convertMouseWheelToArrowKey(int* keyCodePtr)
     }
 }
 
-int mouse_get_last_buttons()
+MouseButtonEvent mouse_get_last_buttons()
 {
     return last_buttons;
 }

@@ -4,59 +4,28 @@
 
 #include "color.h"
 #include "cycle.h"
-#include "debug.h"
 #include "game_sound.h"
-#include "input.h"
-#include "svga.h"
+#include "settings.h"
 
 namespace fallout {
 
 static void _palette_reset_();
 
-// 0x6639D0
+// 0x6639D0 current_palette
 static unsigned char gPalette[256 * 3];
 
-// 0x663CD0
+// 0x663CD0 white_palette
 unsigned char gPaletteWhite[256 * 3];
 
-// 0x663FD0
+// 0x663FD0 black_palette
 unsigned char gPaletteBlack[256 * 3];
 
-// 0x6642D0
-static int gPaletteFadeSteps;
-
-// 0x493A00
+// 0x493A00 palette_init
 void paletteInit()
 {
     memset(gPaletteBlack, 0, 256 * 3);
     memset(gPaletteWhite, 63, 256 * 3);
     memcpy(gPalette, _cmap, 256 * 3);
-
-    // Synthetic clock (headless): the timing benchmark below is meaningless
-    // and would calibrate tens of thousands of real-throttled fade steps.
-    // Single-step fades make palette transitions effectively instant.
-    if (getTicksIsSynthetic()) {
-        gPaletteFadeSteps = 1;
-        return;
-    }
-
-    unsigned int tick = getTicks();
-    if (backgroundSoundIsEnabled() || speechIsEnabled()) {
-        colorPaletteSetTransitionCallback(soundContinueAll);
-    }
-
-    colorPaletteFadeBetween(gPalette, gPalette, 60);
-
-    colorPaletteSetTransitionCallback(nullptr);
-
-    // Actual fade duration will never be 0 since |colorPaletteFadeBetween| uses
-    // frame rate throttling.
-    unsigned int actualFadeDuration = getTicksSince(tick);
-
-    // Calculate fade steps needed to perform fading in about 700 ms.
-    gPaletteFadeSteps = 60 * 700 / actualFadeDuration;
-
-    debugPrint("\nFade time is %u\nFade steps are %d\n", actualFadeDuration, gPaletteFadeSteps);
 }
 
 // NOTE: Collapsed.
@@ -78,18 +47,16 @@ void paletteExit()
     _palette_reset_();
 }
 
-// 0x493AD4
+// 0x493AD4 palette_fade_to
 void paletteFadeTo(unsigned char* palette)
 {
     bool colorCycleWasEnabled = colorCycleEnabled();
     colorCycleDisable();
 
-    if (backgroundSoundIsEnabled() || speechIsEnabled()) {
-        colorPaletteSetTransitionCallback(soundContinueAll);
-    }
-
-    colorPaletteFadeBetween(gPalette, palette, gPaletteFadeSteps);
-    colorPaletteSetTransitionCallback(nullptr);
+    constexpr int defaultFadeDurationMs = 700;
+    const auto durationMs = static_cast<unsigned int>(defaultFadeDurationMs / settings.ui.anim_speed);
+    const auto serviceSound = (backgroundSoundIsEnabled() || speechIsEnabled()) ? soundContinueAll : nullptr;
+    colorPaletteFadeBetween(gPalette, palette, durationMs, serviceSound);
 
     memcpy(gPalette, palette, 768);
 
@@ -98,14 +65,14 @@ void paletteFadeTo(unsigned char* palette)
     }
 }
 
-// 0x493B48
+// 0x493B48 palette_set_to
 void paletteSetEntries(unsigned char* palette)
 {
     memcpy(gPalette, palette, sizeof(gPalette));
     _setSystemPalette(palette);
 }
 
-// 0x493B78
+// 0x493B78 palette_set_entries
 void paletteSetEntriesInRange(unsigned char* palette, int start, int end)
 {
     memcpy(gPalette + 3 * start, palette, 3 * (end - start + 1));

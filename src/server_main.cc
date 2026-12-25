@@ -16,6 +16,9 @@
 // movement/animation path, the background pump) is the incremental road from
 // this link milestone to a runnable standalone server.
 
+// The engine headers reach SDL.h, which renames main() unless it is told not to.
+#define SDL_MAIN_HANDLED
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -608,6 +611,16 @@ int main(int argc, char** argv)
 
             std::this_thread::sleep_for(std::chrono::milliseconds(paceMs > 0 ? paceMs : 10));
             return true;
+        });
+
+        gameMovieSetServerEverybodyDone([&](const std::set<int>& done) {
+            size_t present = 0;
+            for (int sessionId : done) {
+                if (netSink.hasSession(sessionId)) {
+                    present++;
+                }
+            }
+            return present >= netSink.clientCount();
         });
 
         if (serverFeatureEnabled("F2_WORLDMAP_STREAM")) {

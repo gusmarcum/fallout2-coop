@@ -150,9 +150,9 @@ void clientTradeSyncWindows()
     // window builds its merchant proxy from, so it must be the other player.
     gGameDialogSpeaker = them;
     gGameDialogSpeakerIsPartyMember = false;
-    gGameDialogHeadFid = -1;
+    gGameDialogHeadFrmId = HeadFrmId();
     gGameDialogFidget = 0;
-    _gdialogInitFromScript(-1, 0);
+    _gdialogInitFromScript(HeadFrmId(), HeadFidget::Neutral);
     gGameDialogSpeakerIsPartyMember = false; // barter.frm and "$", not the companion trade.frm
     gameDialogInitNodeWindows();
     // Draw one empty node: the reply window's draw callback is what caches the

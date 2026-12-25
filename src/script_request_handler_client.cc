@@ -43,7 +43,9 @@ public:
     void endgame() override
     {
         endgamePlaySlideshow();
-        endgamePlayMovie();
+        if (endgameShouldPlayMovieAfterSlideshow()) {
+            endgamePlayMovie();
+        }
     }
 
     void looting(Object* looter, Object* target) override

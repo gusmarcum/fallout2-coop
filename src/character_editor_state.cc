@@ -1,5 +1,7 @@
 #include "character_editor.h"
 
+#include <algorithm>
+
 #include "db.h"
 #include "perk.h"
 
@@ -29,7 +31,7 @@ int characterEditorSave(File* stream)
         return -1;
     // Slot 0's owed pick — the byte's position and width are vanilla's, only its
     // backing store moved (perk.cc). Extras' flags ride the sheet row.
-    if (fileWriteUInt8(stream, perkOwedPickGet(nullptr) ? 1 : 0) == -1)
+    if (fileWriteUInt8(stream, static_cast<unsigned char>(std::min(perkOwedPickCount(nullptr), 255))) == -1)
         return -1;
 
     return 0;
@@ -40,10 +42,11 @@ int characterEditorLoad(File* stream)
 {
     if (fileReadInt32(stream, &gCharacterEditorLastLevel) == -1)
         return -1;
-    unsigned char hasFreePerk;
-    if (fileReadUInt8(stream, &hasFreePerk) == -1)
+    unsigned char owedPerks;
+    if (fileReadUInt8(stream, &owedPerks) == -1)
         return -1;
-    perkOwedPickSet(nullptr, hasFreePerk != 0);
+    perkOwedPickSet(nullptr, false);
+    perkOwedPickAdd(nullptr, owedPerks);
 
     return 0;
 }

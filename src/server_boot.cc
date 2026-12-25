@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "content_config.h"
 #include "combat.h"
 #include "combat_ai.h"
 #include "critter.h"
@@ -34,9 +35,11 @@
 #include "server_script_rules.h"
 #include "settings.h"
 #include "sfall_arrays.h"
+#include "sfall_callbacks.h"
 #include "sfall_config.h"
 #include "sfall_global_scripts.h"
 #include "sfall_global_vars.h"
+#include "sfall_ini.h"
 #include "sfall_lists.h"
 #include "skill.h"
 #include "stat.h"
@@ -63,9 +66,13 @@ static bool serverApplyDifficultyOverrides()
     struct DifficultyOverride {
         const char* envName;
         int* setting;
-    } overrides[] = {
-        { "F2_GAME_DIFFICULTY", &settings.preferences.game_difficulty },
-        { "F2_COMBAT_DIFFICULTY", &settings.preferences.combat_difficulty },
+    };
+
+    int gameSetting = settings.preferences.game_difficulty;
+    int combatSetting = settings.preferences.combat_difficulty;
+    const DifficultyOverride overrides[] = {
+        { "F2_GAME_DIFFICULTY", &gameSetting },
+        { "F2_COMBAT_DIFFICULTY", &combatSetting },
     };
 
     for (const DifficultyOverride& override : overrides) {
@@ -85,6 +92,9 @@ static bool serverApplyDifficultyOverrides()
 
         *override.setting = static_cast<int>(parsed);
     }
+
+    settings.preferences.game_difficulty = static_cast<GameDifficulty>(gameSetting);
+    settings.preferences.combat_difficulty = static_cast<CombatDifficulty>(combatSetting);
 
     static const char* gameNames[] = { "Easy", "Normal", "Hard" };
     static const char* combatNames[] = { "Wimpy", "Normal", "Rough" };
@@ -139,6 +149,12 @@ static int serverInitSubsystems(int argc, char** argv)
         return -1;
     }
 
+    // The game's own rule file (config/game.cfg, and what a mod changes in it): the
+    // experience table, the damage formula, the start date and place, the dreams, which
+    // maps are special. Read here as the client reads it; without it the server played
+    // every mod by Fallout 2's rules.
+    contentConfigInit();
+
     messageListRepositoryInit();
 
     // Disable tile-grid refresh bookkeeping (there is no display to refresh).
@@ -160,7 +176,7 @@ static int serverInitSubsystems(int argc, char** argv)
     queueInit();
     critterInit();
     aiInit();
-    _inven_reset_dude();
+    inventoryResetDude();
 
     // The sim-core subset of isoInit() (map_render.cc), which the client runs
     // here (between the movie inits and protoInit) with the real iso window. We
@@ -196,7 +212,7 @@ static int serverInitSubsystems(int argc, char** argv)
         return -1;
     }
 
-    mapSetEnteringLocation(-1, -1, -1);
+    mapSetEnteringLocation(ELEVATION_INVALID, -1, ROTATION_INVALID);
 
     if (protoInit() != 0) {
         debugPrint("server-boot: protoInit failed\n");
@@ -234,7 +250,7 @@ static int serverInitSubsystems(int argc, char** argv)
     }
 
     char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "%s%s", asc_5186C8, "misc.msg");
+    snprintf(path, sizeof(path), "%s%s", gGameMsgPath, "misc.msg");
     if (!messageListLoad(&gMiscMessageList, path)) {
         debugPrint("server-boot: messageListLoad(misc.msg) failed\n");
         return -1;
@@ -266,6 +282,11 @@ static int serverInitSubsystems(int argc, char** argv)
         return -1;
     }
 
+    // Where the mods' scripts keep their own settings files (ddraw.ini, IniConfigFolder).
+    char* iniConfigFolder = nullptr;
+    configGetString(&gSfallConfig, SFALL_CONFIG_SCRIPTS_KEY, SFALL_CONFIG_INI_CONFIG_FOLDER, &iniConfigFolder);
+    sfall_ini_set_base_path(iniConfigFolder);
+
     messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_MISC, &gMiscMessageList);
 
     return 0;
@@ -295,12 +316,12 @@ static void serverBootSweepDoors()
 
 static int serverLoadMap(const char* mapName)
 {
-    _game_user_wants_to_quit = 0;
+    _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
 
     gDude->flags &= ~OBJECT_FLAT;
     objectShow(gDude, nullptr);
 
-    _map_init();
+    mapInit();
 
     // A NEW WORLD starts from the shipped maps. Vanilla's new game wipes the MAPS
     // working copies and the per-save proto overrides (_ResetLoadSave, via gameReset);
@@ -313,7 +334,7 @@ static int serverLoadMap(const char* mapName)
         char pattern[COMPAT_MAX_PATH];
         snprintf(pattern, sizeof(pattern), "%s\\*.%s", "MAPS", "SAV");
         char** stale;
-        int staleCount = fileNameListInit(pattern, &stale, 0, 0);
+        int staleCount = fileNameListInit(pattern, &stale);
         if (staleCount > 0) {
             fprintf(stderr, "f2_server: new world: clearing %d map state file(s) left by a previous world\n", staleCount);
         }
@@ -343,10 +364,10 @@ static int serverLoadMap(const char* mapName)
 // Same primitives the AI flee path uses (tileGetTileInDirection + the blocking
 // probe); deliberately conservative — a spawn that lands inside a wall would
 // leave an actor unable to move, which is worse than failing the boot.
-static int serverFindFreeTileNear(int center, int elevation)
+static int serverFindFreeTileNear(int center, MapElevation elevation)
 {
     for (int dist = 1; dist <= 6; dist++) {
-        for (int rot = 0; rot < ROTATION_COUNT; rot++) {
+        for (Rotation rot = ROTATION_FIRST; rot < ROTATION_COUNT; rot++) {
             int tile = tileGetTileInDirection(center, rot, dist);
             if (tile == -1 || tile == center) {
                 continue;
@@ -531,12 +552,26 @@ int serverBootNewWorld(const char* mapName)
     const char* seedValue = getenv("F2_SERVER_SEED");
     randomSeedPrerandom(seedValue != nullptr ? atoi(seedValue) : 1337);
 
+    // "new" is the game's own first map: the Temple of Trials, or what a mod starts on.
+    char* startMap = nullptr;
+    if (strcmp(mapName, "new") == 0) {
+        configGetString(&gContentConfig, CONTENT_CONFIG_START_SECTION, "map", &startMap, nullptr);
+        mapName = startMap != nullptr && startMap[0] != '\0' ? startMap : "artemple.map";
+        fprintf(stderr, "f2_server: a new game starts on %s\n", mapName);
+    }
+
     if (serverLoadMap(mapName) == -1) {
         debugPrint("server-boot: map '%s' load failed\n", mapName);
         return -1;
     }
 
     serverBootSweepDoors();
+
+    // SFALL: AfterNewGameStartHook, as main.cc does after a new game's first map. A loaded
+    // save starts them itself (lsgLoadGameInSlot).
+    sfall_gl_scr_exec_start_proc();
+    sfallOnAfterNewGame();
+    sfallOnAfterGameStarted();
     return 0;
 }
 
@@ -564,7 +599,7 @@ int serverBootLoadSlot(int slot)
     const char* seedValue = getenv("F2_SERVER_SEED");
     randomSeedPrerandom(seedValue != nullptr ? atoi(seedValue) : 1337);
 
-    _map_init();
+    mapInit();
 
     savegameRefreshPatchesPath();
     savegameSetSlot(slot);
@@ -667,6 +702,10 @@ int serverBootFinish(bool spawnExtras)
         return -1;
     }
 
+    if (sfall_gl_scr_count() != 0) {
+        fprintf(stderr, "f2_server: %d of the mods' always-running scripts started\n", sfall_gl_scr_count());
+    }
+
     // Route SCRIPT_REQUEST_DIALOG to the authoritative dialog engine (A1). The
     // shared serverInstall() never sets a request handler, so this f2_server-only
     // install persists across the serve loop; fallout2-ce's F2_SERVER_LOOP golden
@@ -726,7 +765,7 @@ void serverShutdown()
     // exit (queueExit/protoReset/…/gameDbExit) is deferred — a v1 server exits
     // the process at shutdown, so the OS reclaims everything. Kept as a named
     // seam for when a listen-server needs a clean in-process teardown.
-    _map_exit();
+    mapExit();
 }
 
 } // namespace fallout

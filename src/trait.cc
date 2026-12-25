@@ -1,14 +1,24 @@
 #include "trait.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include "art.h"
+#include "art_defs.h"
+#include "config.h"
+#include "debug.h"
 #include "game.h"
 #include "message.h"
 #include "object.h"
 #include "platform_compat.h"
+#include "sfall_config.h"
 #include "skill.h"
 #include "server_players.h" // playerActorSlotOf — per-actor trait rows
 #include "stat.h"
+#include "trait_defs.h"
+
+#include <string>
 
 namespace fallout {
 
@@ -24,94 +34,128 @@ typedef struct TraitDescription {
     char* description;
 
     // Identifier of art in [intrface.lst].
-    int frmId;
+    SkillDexFrameId frmId;
 } TraitDescription;
 
-// 0x66BE38
+// 0x66BE38 trait_message_file
 static MessageList gTraitsMessageList;
 
 // List of selected traits.
 //
-// 0x66BE40
-static int gSelectedTraits[TRAITS_MAX_SELECTED_COUNT];
+// 0x66BE40 pc_trait
+static Trait gSelectedTraits[TRAITS_MAX_SELECTED_COUNT];
 
 // Traits for EXTRA player actors, slots 1..kMaxPlayerActors-1 (index = slot - 1).
 // Slot 0 is gSelectedTraits above — the same aliasing as the sheet's proto row
 // and the PC-stat row, for the same degeneracy reason (PLAYER_SHEET_DESIGN.md
 // §2): with an empty registry no subject resolves here.
-static int gPlayerActorTraits[kMaxPlayerActors - 1][TRAITS_MAX_SELECTED_COUNT];
+static Trait gPlayerActorTraits[kMaxPlayerActors - 1][TRAITS_MAX_SELECTED_COUNT];
 
 // The trait row for `subject`. THE resolver — nothing else may index either
 // array. nullptr means "no subject in hand" and resolves to gDude, which is
-// today's behavior verbatim and why the ~25 unconverted traitIsSelected callers
+// today's behavior verbatim and why the unconverted traitIsSelected callers
 // keep working.
-static int* traitRow(Object* subject)
+static Trait* traitRow(Object* subject)
 {
     int slot = playerActorSlotOf(subject != nullptr ? subject : gDude);
     return slot > 0 ? gPlayerActorTraits[slot - 1] : gSelectedTraits;
 }
 
-// 0x51DB84
-static TraitDescription gTraitDescriptions[TRAIT_COUNT] = {
-    { nullptr, nullptr, 55 },
-    { nullptr, nullptr, 56 },
-    { nullptr, nullptr, 57 },
-    { nullptr, nullptr, 58 },
-    { nullptr, nullptr, 59 },
-    { nullptr, nullptr, 60 },
-    { nullptr, nullptr, 61 },
-    { nullptr, nullptr, 62 },
-    { nullptr, nullptr, 63 },
-    { nullptr, nullptr, 64 },
-    { nullptr, nullptr, 65 },
-    { nullptr, nullptr, 66 },
-    { nullptr, nullptr, 67 },
-    { nullptr, nullptr, 94 },
-    { nullptr, nullptr, 69 },
-    { nullptr, nullptr, 70 },
+// 0x51DB84 trait_data
+static TraitDescription traitDescriptions[TRAIT_COUNT] = {
+    { nullptr, nullptr, SkillDexFrameId::FastMetabolism },
+    { nullptr, nullptr, SkillDexFrameId::Bruiser },
+    { nullptr, nullptr, SkillDexFrameId::SmallFrame },
+    { nullptr, nullptr, SkillDexFrameId::OneHander },
+    { nullptr, nullptr, SkillDexFrameId::Finesse },
+    { nullptr, nullptr, SkillDexFrameId::Kamikaze },
+    { nullptr, nullptr, SkillDexFrameId::HeavyHanded },
+    { nullptr, nullptr, SkillDexFrameId::FastShot },
+    { nullptr, nullptr, SkillDexFrameId::BloodyMess },
+    { nullptr, nullptr, SkillDexFrameId::Jinxed },
+    { nullptr, nullptr, SkillDexFrameId::GoodNatured },
+    { nullptr, nullptr, SkillDexFrameId::DrugAddict },
+    { nullptr, nullptr, SkillDexFrameId::DrugResistant },
+    { nullptr, nullptr, SkillDexFrameId::Empathy },
+    { nullptr, nullptr, SkillDexFrameId::Skilled },
+    { nullptr, nullptr, SkillDexFrameId::Gifted },
 };
 
-// 0x4B39F0
+static const SkillDexFrameId defaultTraitFrmIds[TRAIT_COUNT] = {
+    SkillDexFrameId::FastMetabolism,
+    SkillDexFrameId::Bruiser,
+    SkillDexFrameId::SmallFrame,
+    SkillDexFrameId::OneHander,
+    SkillDexFrameId::Finesse,
+    SkillDexFrameId::Kamikaze,
+    SkillDexFrameId::HeavyHanded,
+    SkillDexFrameId::FastShot,
+    SkillDexFrameId::BloodyMess,
+    SkillDexFrameId::Jinxed,
+    SkillDexFrameId::GoodNatured,
+    SkillDexFrameId::DrugAddict,
+    SkillDexFrameId::DrugResistant,
+    SkillDexFrameId::Empathy,
+    SkillDexFrameId::Skilled,
+    SkillDexFrameId::Gifted,
+};
+
+static bool traitOverridesEnabled = false;
+static int traitStatBonuses[TRAIT_COUNT][STAT_COUNT];
+static int traitSkillBonuses[TRAIT_COUNT][SKILL_COUNT];
+static bool traitHardcodeDisabled[TRAIT_COUNT];
+static std::string traitOverrideNames[TRAIT_COUNT];
+static std::string traitOverrideDescriptions[TRAIT_COUNT];
+
+static void traitsResetSfallConfig();
+static void traitsLoadSfallConfig();
+static void traitsLoadSfallPairBonuses(Config* config, const char* sectionKey, const char* key, int* bonuses, int count);
+
+// 0x4B39F0 trait_init
 int traitsInit()
 {
+    traitsResetSfallConfig();
+
     if (!messageListInit(&gTraitsMessageList)) {
         return -1;
     }
 
     char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "%s%s", asc_5186C8, "trait.msg");
+    snprintf(path, sizeof(path), "%s%s", gGameMsgPath, "trait.msg");
 
     if (!messageListLoad(&gTraitsMessageList, path)) {
         return -1;
     }
 
-    for (int trait = 0; trait < TRAIT_COUNT; trait++) {
+    for (Trait trait = TRAIT_FIRST; trait < TRAIT_COUNT; trait++) {
         MessageListItem messageListItem;
 
         messageListItem.num = 100 + trait;
         if (messageListGetItem(&gTraitsMessageList, &messageListItem)) {
-            gTraitDescriptions[trait].name = messageListItem.text;
+            traitDescriptions[trait].name = messageListItem.text;
         }
 
         messageListItem.num = 200 + trait;
         if (messageListGetItem(&gTraitsMessageList, &messageListItem)) {
-            gTraitDescriptions[trait].description = messageListItem.text;
+            traitDescriptions[trait].description = messageListItem.text;
         }
     }
+
+    traitsLoadSfallConfig();
 
     // NOTE: Uninline.
     traitsReset();
 
     messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_TRAIT, &gTraitsMessageList);
 
-    return true;
+    return 0;
 }
 
-// 0x4B3ADC
+// 0x4B3ADC trait_reset
 void traitsReset()
 {
     for (int index = 0; index < TRAITS_MAX_SELECTED_COUNT; index++) {
-        gSelectedTraits[index] = -1;
+        gSelectedTraits[index] = TRAIT_INVALID;
     }
 
     // Extras reset with the host — file statics, not malloc'd per run, so a new
@@ -119,40 +163,41 @@ void traitsReset()
     // perkResetRanks and pcStatsReset).
     for (int slot = 0; slot < kMaxPlayerActors - 1; slot++) {
         for (int index = 0; index < TRAITS_MAX_SELECTED_COUNT; index++) {
-            gPlayerActorTraits[slot][index] = -1;
+            gPlayerActorTraits[slot][index] = TRAIT_INVALID;
         }
     }
 }
 
-// 0x4B3AF8
+// 0x4B3AF8 trait_exit
 void traitsExit()
 {
     messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_TRAIT, nullptr);
     messageListFree(&gTraitsMessageList);
+    traitsResetSfallConfig();
 }
 
 // Loads trait system state from save game.
 //
-// 0x4B3B08
+// 0x4B3B08 trait_load
 int traitsLoad(File* stream)
 {
-    return fileReadInt32List(stream, gSelectedTraits, TRAITS_MAX_SELECTED_COUNT);
+    return fileReadInt32EnumList<Trait>(stream, gSelectedTraits, TRAITS_MAX_SELECTED_COUNT);
 }
 
 // Saves trait system state to save game.
 //
-// 0x4B3B28
+// 0x4B3B28 trait_save
 int traitsSave(File* stream)
 {
-    return fileWriteInt32List(stream, gSelectedTraits, TRAITS_MAX_SELECTED_COUNT);
+    return fileWriteInt32EnumList<Trait>(stream, gSelectedTraits, TRAITS_MAX_SELECTED_COUNT);
 }
 
 // Sets selected traits.
 //
-// 0x4B3B48
-void traitsSetSelected(int trait1, int trait2, Object* subject)
+// 0x4B3B48 trait_set
+void traitsSetSelected(Trait trait1, Trait trait2, Object* subject)
 {
-    int* row = traitRow(subject);
+    Trait* row = traitRow(subject);
     row[0] = trait1;
     row[1] = trait2;
 }
@@ -184,7 +229,7 @@ void traitsPlayerActorSeedSlot(int slot)
 
 // One actor's selected traits (PLAYER_SHEET_DESIGN.md §5). Slot 0 is
 // gSelectedTraits — the bare global traitsSave already writes.
-static int* traitsPlayerActorRow(int slot)
+static Trait* traitsPlayerActorRow(int slot)
 {
     if (slot == 0) {
         return gSelectedTraits;
@@ -199,30 +244,32 @@ static int* traitsPlayerActorRow(int slot)
 
 int traitsPlayerActorRowWrite(File* stream, int slot)
 {
-    int* row = traitsPlayerActorRow(slot);
+    Trait* row = traitsPlayerActorRow(slot);
     if (row == nullptr) {
         return -1;
     }
 
-    return fileWriteInt32List(stream, row, TRAITS_MAX_SELECTED_COUNT);
+    // Trait's underlying type is int, so the row is an int array in every way
+    // that matters to the file format. The save layout is unchanged.
+    return fileWriteInt32List(stream, reinterpret_cast<int*>(row), TRAITS_MAX_SELECTED_COUNT);
 }
 
 int traitsPlayerActorRowRead(File* stream, int slot)
 {
-    int* row = traitsPlayerActorRow(slot);
+    Trait* row = traitsPlayerActorRow(slot);
     if (row == nullptr) {
         return -1;
     }
 
-    return fileReadInt32List(stream, row, TRAITS_MAX_SELECTED_COUNT);
+    return fileReadInt32List(stream, reinterpret_cast<int*>(row), TRAITS_MAX_SELECTED_COUNT);
 }
 
 // Returns selected traits.
 //
-// 0x4B3B54
-void traitsGetSelected(int* trait1, int* trait2, Object* subject)
+// 0x4B3B54 trait_get
+void traitsGetSelected(Trait* trait1, Trait* trait2, Object* subject)
 {
-    int* row = traitRow(subject);
+    Trait* row = traitRow(subject);
     *trait1 = row[0];
     *trait2 = row[1];
 }
@@ -234,26 +281,26 @@ void traitsGetSelected(int* trait1, int* trait2, Object* subject)
 // the picked line in the (alphabetically sorted) display list and
 // `firstListedTrait` the trait shown on its first line — the last two
 // together identify which slot the player picked.
-void traitsMutateDrop(int* traits, int traitCount, int pickedLine, int firstListedTrait)
+void traitsMutateDrop(Trait* traits, int traitCount, int pickedLine, Trait firstListedTrait)
 {
     if (pickedLine == 0) {
         if (traitCount == 1) {
-            traits[0] = -1;
-            traits[1] = -1;
+            traits[0] = TRAIT_INVALID;
+            traits[1] = TRAIT_INVALID;
         } else {
             if (firstListedTrait == traits[0]) {
                 traits[0] = traits[1];
-                traits[1] = -1;
+                traits[1] = TRAIT_INVALID;
             } else {
-                traits[1] = -1;
+                traits[1] = TRAIT_INVALID;
             }
         }
     } else {
         if (firstListedTrait == traits[0]) {
-            traits[1] = -1;
+            traits[1] = TRAIT_INVALID;
         } else {
             traits[0] = traits[1];
-            traits[1] = -1;
+            traits[1] = TRAIT_INVALID;
         }
     }
 }
@@ -261,13 +308,13 @@ void traitsMutateDrop(int* traits, int traitCount, int pickedLine, int firstList
 // Ledger H-47 (extracted from the character editor's Mutate! perk dialog):
 // gain the newly picked trait and commit the swap. `traitCount` is the
 // session count from before the drop (the dialog does not recompute it).
-void traitsMutateGain(int* traits, int traitCount, int newTrait)
+void traitsMutateGain(Trait* traits, int traitCount, Trait newTrait)
 {
     if (traitCount != 0) {
         traits[1] = newTrait;
     } else {
         traits[0] = newTrait;
-        traits[1] = -1;
+        traits[1] = TRAIT_INVALID;
     }
 
     traitsSetSelected(traits[0], traits[1]);
@@ -276,53 +323,173 @@ void traitsMutateGain(int* traits, int traitCount, int newTrait)
 // Returns a name of the specified trait, or `NULL` if the specified trait is
 // out of range.
 //
-// 0x4B3B68
-char* traitGetName(int trait)
+// 0x4B3B68 trait_name
+char* traitGetName(Trait trait)
 {
-    return trait >= 0 && trait < TRAIT_COUNT ? gTraitDescriptions[trait].name : nullptr;
+    return traitIsValid(trait) ? traitDescriptions[trait].name : nullptr;
 }
 
 // Returns a description of the specified trait, or `NULL` if the specified
 // trait is out of range.
 //
-// 0x4B3B88
-char* traitGetDescription(int trait)
+// 0x4B3B88 trait_description
+char* traitGetDescription(Trait trait)
 {
-    return trait >= 0 && trait < TRAIT_COUNT ? gTraitDescriptions[trait].description : nullptr;
+    return traitIsValid(trait) ? traitDescriptions[trait].description : nullptr;
 }
 
-// Return an art ID of the specified trait, or `0` if the specified trait is
+// Return an FrmId of the specified trait, or FrmId::Empty() if the specified trait is
 // out of range.
 //
-// 0x4B3BA8
-int traitGetFrmId(int trait)
+// 0x4B3BA8 trait_pic
+SkillDexFrmId traitGetFrmId(Trait trait)
 {
-    return trait >= 0 && trait < TRAIT_COUNT ? gTraitDescriptions[trait].frmId : 0;
+    return traitIsValid(trait) ? traitDescriptions[trait].frmId : SkillDexFrameId::Invalid;
 }
 
 // Returns `true` if the specified trait is selected.
 //
-// 0x4B3BC8
-bool traitIsSelected(int trait, Object* subject)
+// 0x4B3BC8 trait_level
+bool traitIsSelected(Trait trait, Object* subject)
 {
-    int* row = traitRow(subject);
+    Trait* row = traitRow(subject);
     return row[0] == trait || row[1] == trait;
 }
 
 // Subject-first spelling of traitIsSelected, for the two modifier switches
 // below: they test ~21 traits between them, and reading the actor before the
 // trait keeps "whose trait" impossible to lose in the noise.
-static bool traitHas(Object* subject, int trait)
+static bool traitHas(Object* subject, Trait trait)
 {
-    return traitIsSelected(trait, subject);
+    // Upstream moved every gameplay check from traitIsSelected to
+    // traitIsSelectedAndActive, which additionally honours sfall's
+    // traitHardcodeDisabled table. This is the one place our per-seat checks
+    // funnel through, so following them here converts all of them at once.
+    return traitIsSelectedAndActive(trait, subject);
+}
+
+bool traitIsSelectedAndActive(Trait trait, Object* subject)
+{
+    return traitIsValid(trait) && traitIsSelected(trait, subject) && !traitHardcodeDisabled[trait];
+}
+
+static void traitsLoadSfallConfig()
+{
+    char* perksFile = nullptr;
+    configGetString(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_PERKS_FILE_KEY, &perksFile);
+    if (perksFile == nullptr || perksFile[0] == '\0') {
+        return;
+    }
+
+    ScopedConfig config { perksFile, false };
+    if (!config) {
+        debugPrint("Traits config %s not found.\n", perksFile);
+        return;
+    }
+
+    int enabled = 0;
+    configGetInt(config.get(), "Traits", "Enable", &enabled, 1);
+    traitOverridesEnabled = enabled != 0;
+    if (!traitOverridesEnabled) {
+        return;
+    }
+
+    char sectionKey[8];
+    for (Trait trait = TRAIT_FIRST; trait < TRAIT_COUNT; trait++) {
+        snprintf(sectionKey, sizeof(sectionKey), "t%d", trait);
+
+        char* string = nullptr;
+        if (configGetString(config.get(), sectionKey, "Name", &string) && string != nullptr) {
+            traitOverrideNames[trait] = string;
+            traitDescriptions[trait].name = traitOverrideNames[trait].data();
+        }
+
+        if (configGetString(config.get(), sectionKey, "Desc", &string) && string != nullptr) {
+            traitOverrideDescriptions[trait] = string;
+            traitDescriptions[trait].description = traitOverrideDescriptions[trait].data();
+        }
+
+        SkillDexFrameId image = SkillDexFrameId::Strength;
+        if (configGetEnum<SkillDexFrameId>(config.get(), sectionKey, "Image", &image)) {
+            traitDescriptions[trait].frmId = image;
+        }
+
+        traitsLoadSfallPairBonuses(config.get(), sectionKey, "StatMod", traitStatBonuses[trait], STAT_COUNT);
+        traitsLoadSfallPairBonuses(config.get(), sectionKey, "SkillMod", traitSkillBonuses[trait], SKILL_COUNT);
+
+        int noHardcode = 0;
+        if (configGetInt(config.get(), sectionKey, "NoHardcode", &noHardcode, 0) && noHardcode != 0) {
+            traitHardcodeDisabled[trait] = true;
+        }
+    }
+}
+
+static void traitsResetSfallConfig()
+{
+    traitOverridesEnabled = false;
+
+    for (Trait trait = TRAIT_FIRST; trait < TRAIT_COUNT; trait++) {
+        traitHardcodeDisabled[trait] = false;
+        traitDescriptions[trait].name = nullptr;
+        traitDescriptions[trait].description = nullptr;
+        traitDescriptions[trait].frmId = defaultTraitFrmIds[trait];
+        traitOverrideNames[trait].clear();
+        traitOverrideDescriptions[trait].clear();
+
+        for (Stat stat = STAT_FIRST; stat < STAT_COUNT; stat++) {
+            traitStatBonuses[trait][stat] = 0;
+        }
+
+        for (Skill skill = SKILL_FIRST; skill < SKILL_COUNT; skill++) {
+            traitSkillBonuses[trait][skill] = 0;
+        }
+    }
+}
+
+static void traitsLoadSfallPairBonuses(Config* config, const char* sectionKey, const char* key, int* bonuses, int count)
+{
+    char* string = nullptr;
+    if (!configGetString(config, sectionKey, key, &string) || string == nullptr || string[0] == '\0') {
+        return;
+    }
+
+    char buffer[512];
+    strncpy(buffer, string, sizeof(buffer) - 1);
+    buffer[sizeof(buffer) - 1] = '\0';
+
+    char* id = strtok(buffer, "|");
+    char* mod = strtok(nullptr, "|");
+    while (id != nullptr && mod != nullptr) {
+        int index = atoi(id);
+        if (index >= 0 && index < count) {
+            bonuses[index] = atoi(mod);
+        }
+
+        id = strtok(nullptr, "|");
+        mod = strtok(nullptr, "|");
+    }
 }
 
 // Returns stat modifier depending on selected traits.
 //
-// 0x4B3C7C
-int traitGetStatModifier(int stat, Object* subject)
+// 0x4B3C7C trait_adjust_stat
+std::int64_t traitGetStatModifier(Stat stat, Object* subject)
 {
-    int modifier = 0;
+    std::int64_t modifier = 0;
+
+    if (subject == nullptr) {
+        subject = gDude;
+    }
+
+    if (traitOverridesEnabled && statIsValid(stat)) {
+        Trait* row = traitRow(subject);
+        for (int index = 0; index < TRAITS_MAX_SELECTED_COUNT; index++) {
+            Trait trait = row[index];
+            if (traitIsValid(trait)) {
+                modifier += traitStatBonuses[trait][stat];
+            }
+        }
+    }
 
     switch (stat) {
     case STAT_STRENGTH:
@@ -383,7 +550,7 @@ int traitGetStatModifier(int stat, Object* subject)
         break;
     case STAT_CARRY_WEIGHT:
         if (traitHas(subject, TRAIT_SMALL_FRAME)) {
-            modifier -= 10 * critterGetBaseStat(subject, STAT_STRENGTH);
+            modifier -= std::int64_t { 10 } * critterGetBaseStat(subject, STAT_STRENGTH);
         }
         break;
     case STAT_SEQUENCE:
@@ -416,6 +583,8 @@ int traitGetStatModifier(int stat, Object* subject)
             modifier -= critterGetBaseStat(subject, STAT_POISON_RESISTANCE);
         }
         break;
+    default:
+        break;
     }
 
     return modifier;
@@ -423,10 +592,20 @@ int traitGetStatModifier(int stat, Object* subject)
 
 // Returns skill modifier depending on selected traits.
 //
-// 0x4B40FC
-int traitGetSkillModifier(int skill, Object* subject)
+// 0x4B40FC trait_adjust_skill
+int traitGetSkillModifier(Skill skill, Object* subject)
 {
     int modifier = 0;
+
+    if (traitOverridesEnabled && skillIsValid(skill)) {
+        Trait* row = traitRow(subject);
+        for (int index = 0; index < TRAITS_MAX_SELECTED_COUNT; index++) {
+            Trait trait = row[index];
+            if (traitIsValid(trait)) {
+                modifier += traitSkillBonuses[trait][skill];
+            }
+        }
+    }
 
     if (traitHas(subject, TRAIT_GIFTED)) {
         modifier -= 10;
@@ -447,6 +626,8 @@ int traitGetSkillModifier(int skill, Object* subject)
         case SKILL_SPEECH:
         case SKILL_BARTER:
             modifier += 15;
+            break;
+        default:
             break;
         }
     }

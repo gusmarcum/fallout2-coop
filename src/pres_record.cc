@@ -75,9 +75,9 @@ static int animDurationMs(Object* owner, int anim, int weaponCode)
         return -1;
     }
     int code = weaponCode >= 0 ? weaponCode : ((owner->fid & 0xF000) >> 12);
-    int fid = buildFid(FID_TYPE(owner->fid), owner->fid & 0xFFF, anim, code, owner->rotation + 1);
+    int fid = buildFid(objectTypeFromFid(owner->fid), owner->fid & 0xFFF, anim, code, owner->rotation + 1);
     CacheEntry* handle;
-    Art* art = artLock(fid, &handle);
+    Art* art = artLock(FrmId(fid), &handle);
     if (art == nullptr) {
         return -1;
     }

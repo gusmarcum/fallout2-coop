@@ -1,6 +1,7 @@
 #include "presenter_network.h"
 
 #include "object_delta.h" // objectDeltaScan — flush the change a fade is hiding
+#include "script_settings.h"
 #include "state_audit.h" // StateAuditRecord — the live mirror-divergence oracle
 #include "game_dialog.h" // GAME_DIALOG_REACTION_* — per-option reaction on the wire
 
@@ -69,7 +70,7 @@ namespace {
 // to invite.
 
 // Event type tags. Append only — these are wire values.
-enum EventType : unsigned char {
+enum WireEventType : unsigned char {
     // STATE (authoritative, always applied).
     EVENT_SPAWN = 1,
     EVENT_MOVE = 2,
@@ -250,6 +251,7 @@ enum EventType : unsigned char {
     EVENT_TRADE_END = 67, // trade over (completed / cancelled / declined / bailed) + the line to show
     EVENT_PARTY_WIPE = 68, // everyone is dead: play the death screen, a reload follows
     EVENT_ENDGAME = 69, // the game is won: play the ending slides + credits, no reload
+    EVENT_SCRIPT_SETTINGS = 71, // rules and labels set by a mod's scripts (script_settings.h)
     EVENT_ACCOUNT_STATE = 70, // reply to `account <name>`: (sessionId, known), read by that session only
 };
 
@@ -703,7 +705,7 @@ public:
         for (Object* obj = objectFindFirstAtElevation(gElevation);
              obj != nullptr;
              obj = objectFindNextAtElevation()) {
-            if (obj->netId > 0 && FID_TYPE(obj->fid) == OBJ_TYPE_CRITTER) {
+            if (obj->netId > 0 && objectTypeFromFid(obj->fid) == OBJ_TYPE_CRITTER) {
                 critters.push_back(obj);
             }
         }
@@ -1258,10 +1260,11 @@ public:
     // Same shape as partyWipe and for the same reason: it must reach the viewers
     // whatever else the tick is doing. No reload follows this one, so there is
     // nothing behind it to race with.
-    void endgame() override
+    void endgame(int parts) override
     {
-        if (eventTraceEnabled()) fprintf(stderr, "[endgame] SEND endgame\n");
+        if (eventTraceEnabled()) fprintf(stderr, "[endgame] SEND endgame parts=%d\n", parts);
         beginEvent(EVENT_ENDGAME, 0);
+        putI32(parts);
         endEvent();
         flushFrame();
     }
@@ -1542,6 +1545,20 @@ public:
         flushFrame();
     }
 
+    void scriptSettings(const ScriptSettingRow* rows, int rowCount) override
+    {
+        beginEvent(EVENT_SCRIPT_SETTINGS, EVENT_FLAG_STATE);
+        putU16((unsigned short)rowCount);
+        for (int i = 0; i < rowCount; i++) {
+            putU8((unsigned char)rows[i].kind);
+            putI32(rows[i].a);
+            putI32(rows[i].b);
+            putI32(rows[i].value);
+            putString(rows[i].text);
+        }
+        endEvent();
+    }
+
     void errorBox(const char* text) override
     {
         if (presenterEmissionsSuppressed()) return;
@@ -1690,7 +1707,7 @@ private:
 
     // ---- framing ----
 
-    void beginEvent(EventType type, unsigned char flags)
+    void beginEvent(WireEventType type, unsigned char flags)
     {
         _eventStart = _frame.size();
         // Reserve the header; the length is backfilled in endEvent.

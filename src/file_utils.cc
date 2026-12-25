@@ -7,18 +7,20 @@
 #include <string.h>
 #include <zlib.h>
 
-#include <vector>
-
 #include "platform_compat.h"
+#include <cstdint>
+#include <vector>
 
 namespace fallout {
 
-static void fileCopy(const char* existingFilePath, const char* newFilePath);
+static void fileCopy(const std::string& existingFilePath, const std::string& newFilePath);
+static bool copyGzToFile(gzFile inStream, FILE* outStream);
+static bool copyFileToGz(FILE* inStream, gzFile outStream);
 
-// 0x452740
-int fileCopyDecompressed(const char* existingFilePath, const char* newFilePath)
+// 0x452740 gzRealUncompressCopyReal_file
+int fileCopyDecompressed(const std::string& existingFilePath, const std::string& newFilePath)
 {
-    FILE* stream = compat_fopen(existingFilePath, "rb");
+    FILE* stream = compat_fopen(existingFilePath.c_str(), "rb");
     if (stream == nullptr) {
         return -1;
     }
@@ -29,17 +31,14 @@ int fileCopyDecompressed(const char* existingFilePath, const char* newFilePath)
     fclose(stream);
 
     if (magic[0] == 0x1F && magic[1] == 0x8B) {
-        gzFile inStream = compat_gzopen(existingFilePath, "rb");
-        FILE* outStream = compat_fopen(newFilePath, "wb");
+        gzFile inStream = compat_gzopen(existingFilePath.c_str(), "rb");
+        FILE* outStream = compat_fopen(newFilePath.c_str(), "wb");
 
         if (inStream != nullptr && outStream != nullptr) {
-            for (;;) {
-                int ch = gzgetc(inStream);
-                if (ch == -1) {
-                    break;
-                }
-
-                fputc(ch, outStream);
+            if (!copyGzToFile(inStream, outStream)) {
+                gzclose(inStream);
+                fclose(outStream);
+                return -1;
             }
 
             gzclose(inStream);
@@ -62,10 +61,10 @@ int fileCopyDecompressed(const char* existingFilePath, const char* newFilePath)
     return 0;
 }
 
-// 0x452804
-int fileCopyCompressed(const char* existingFilePath, const char* newFilePath)
+// 0x452804 gzcompress_file
+int fileCopyCompressed(const std::string& existingFilePath, const std::string& newFilePath)
 {
-    FILE* inStream = compat_fopen(existingFilePath, "rb");
+    FILE* inStream = compat_fopen(existingFilePath.c_str(), "rb");
     if (inStream == nullptr) {
         return -1;
     }
@@ -81,20 +80,16 @@ int fileCopyCompressed(const char* existingFilePath, const char* newFilePath)
         fclose(inStream);
         fileCopy(existingFilePath, newFilePath);
     } else {
-        gzFile outStream = compat_gzopen(newFilePath, "wb");
+        gzFile outStream = compat_gzopen(newFilePath.c_str(), "wb");
         if (outStream == nullptr) {
             fclose(inStream);
             return -1;
         }
 
-        // Copy byte-by-byte.
-        for (;;) {
-            int ch = fgetc(inStream);
-            if (ch == -1) {
-                break;
-            }
-
-            gzputc(outStream, ch);
+        if (!copyFileToGz(inStream, outStream)) {
+            fclose(inStream);
+            gzclose(outStream);
+            return -1;
         }
 
         fclose(inStream);
@@ -105,9 +100,9 @@ int fileCopyCompressed(const char* existingFilePath, const char* newFilePath)
 }
 
 // TODO: Check, implementation looks odd.
-int _gzdecompress_file(const char* existingFilePath, const char* newFilePath)
+int _gzdecompress_file(const std::string& existingFilePath, const std::string& newFilePath)
 {
-    FILE* stream = compat_fopen(existingFilePath, "rb");
+    FILE* stream = compat_fopen(existingFilePath.c_str(), "rb");
     if (stream == nullptr) {
         return -1;
     }
@@ -119,24 +114,21 @@ int _gzdecompress_file(const char* existingFilePath, const char* newFilePath)
 
     // TODO: Is it broken?
     if (magic[0] != 0x1F || magic[1] != 0x8B) {
-        gzFile gzstream = compat_gzopen(existingFilePath, "rb");
+        gzFile gzstream = compat_gzopen(existingFilePath.c_str(), "rb");
         if (gzstream == nullptr) {
             return -1;
         }
 
-        stream = compat_fopen(newFilePath, "wb");
+        stream = compat_fopen(newFilePath.c_str(), "wb");
         if (stream == nullptr) {
             gzclose(gzstream);
             return -1;
         }
 
-        while (1) {
-            int ch = gzgetc(gzstream);
-            if (ch == -1) {
-                break;
-            }
-
-            fputc(ch, stream);
+        if (!copyGzToFile(gzstream, stream)) {
+            gzclose(gzstream);
+            fclose(stream);
+            return -1;
         }
 
         gzclose(gzstream);
@@ -148,12 +140,12 @@ int _gzdecompress_file(const char* existingFilePath, const char* newFilePath)
     return 0;
 }
 
-static void fileCopy(const char* existingFilePath, const char* newFilePath)
+static void fileCopy(const std::string& existingFilePath, const std::string& newFilePath)
 {
-    FILE* in = compat_fopen(existingFilePath, "rb");
-    FILE* out = compat_fopen(newFilePath, "wb");
+    FILE* in = compat_fopen(existingFilePath.c_str(), "rb");
+    FILE* out = compat_fopen(newFilePath.c_str(), "wb");
     if (in != nullptr && out != nullptr) {
-        std::vector<unsigned char> buffer(0xFFFF);
+        std::vector<std::uint8_t> buffer(0xFFFF);
 
         size_t bytesRead;
         while ((bytesRead = fread(buffer.data(), sizeof(*buffer.data()), buffer.size(), in)) > 0) {
@@ -177,6 +169,58 @@ static void fileCopy(const char* existingFilePath, const char* newFilePath)
 
     if (out != nullptr) {
         fclose(out);
+    }
+}
+
+static bool copyGzToFile(gzFile inStream, FILE* outStream)
+{
+    std::vector<std::uint8_t> buffer(0xFFFF);
+
+    for (;;) {
+        int bytesRead = gzread(inStream, buffer.data(), buffer.size());
+        if (bytesRead < 0) {
+            return false;
+        }
+
+        if (bytesRead == 0) {
+            return true;
+        }
+
+        size_t offset = 0;
+        size_t remaining = bytesRead;
+        while (remaining > 0) {
+            size_t bytesWritten = fwrite(buffer.data() + offset, sizeof(*buffer.data()), remaining, outStream);
+            if (bytesWritten == 0) {
+                return false;
+            }
+
+            offset += bytesWritten;
+            remaining -= bytesWritten;
+        }
+    }
+}
+
+static bool copyFileToGz(FILE* inStream, gzFile outStream)
+{
+    std::vector<std::uint8_t> buffer(0xFFFF);
+
+    for (;;) {
+        size_t bytesRead = fread(buffer.data(), sizeof(*buffer.data()), buffer.size(), inStream);
+        if (bytesRead == 0) {
+            return feof(inStream) != 0;
+        }
+
+        size_t offset = 0;
+        size_t remaining = bytesRead;
+        while (remaining > 0) {
+            int bytesWritten = gzwrite(outStream, buffer.data() + offset, remaining);
+            if (bytesWritten <= 0) {
+                return false;
+            }
+
+            offset += bytesWritten;
+            remaining -= bytesWritten;
+        }
     }
 }
 

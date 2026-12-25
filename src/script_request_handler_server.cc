@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include "critter.h"
+#include "endgame.h"
 #include "elevator.h" // elevatorResolveStartLevel — where the rider's gauge starts
 #include "inventory.h" // stealSessionRun — the server-owned steal screen
 #include "scripts.h" // scriptsRequestedElevatorRider — WHO pressed the button
@@ -9,6 +10,7 @@
 #include "object.h"
 #include "presenter.h"
 #include "game_dialog.h"
+#include "game_movie.h" // gameMovieServerBarrierForAll
 #include "script_request_handler.h"
 #include "server_control.h" // dialog DRIVE ownership — who started this conversation
 #include "server_players.h" // ServerActorScope / playerActorAt
@@ -139,7 +141,16 @@ public:
     void endgame() override
     {
         fprintf(stderr, "f2_server: script requested the endgame — sending it to every viewer\n");
-        presenter()->endgame();
+        if (endgameShouldPlayMovieAfterSlideshow()) {
+            presenter()->endgame(ENDGAME_PART_SLIDES | ENDGAME_PART_CREDITS);
+            return;
+        }
+
+        // The story goes on after the slides (Fallout 1: the Overseer comes out to meet the
+        // party), so the world waits until everybody has seen them. The credits are for the
+        // script to ask for (endgame_movie).
+        presenter()->endgame(ENDGAME_PART_SLIDES);
+        gameMovieServerBarrierForAll();
     }
 
     void worldMap() override

@@ -34,7 +34,13 @@ namespace fallout {
 // and the state-hash ack (§4 P2b) both key on. On the wire (not merely a client-local
 // counter) so a MID-STREAM joiner agrees with the server on entry ids from its first
 // frame. Frames stay dense; entryBase is dense over EVENTS across frames.
-constexpr unsigned short kWireVersion = 4;
+//
+// Version 5 is the move to the current Fallout 2 CE base (fallout2-ce/fallout2-ce). The
+// events are laid out as in 4, but the two bases do not build the same world from the same
+// data (map load, object ids, art the new base ships in ce.dat), and a player's sheet block
+// can now carry the perks a mod's script gave them ('PSH3', player_sheet.cc). A client of
+// the old base must be told so at the door rather than half load the world.
+constexpr unsigned short kWireVersion = 5;
 
 // "F2NS", as bytes, in stream order.
 constexpr char kWireMagic[4] = { 'F', '2', 'N', 'S' };

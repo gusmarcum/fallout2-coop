@@ -4,15 +4,20 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <assert.h>
+
 #include "animation.h"
+#include "animation_defs.h"
 #include "art.h"
 #include "client_net.h" // clientViewerActive — suppress AI chatter during wire replay (§3.c)
+#include "art_defs.h"
 #include "color.h"
 #include "combat.h"
 #include "combat_ap.h"
 #include "server_players.h"
 #include "combat_ai.h"
 #include "config.h"
+#include "content_config.h"
 #include "critter.h"
 #include "debug.h"
 #include "display_monitor.h"
@@ -36,31 +41,32 @@
 #include "scripts.h"
 #include "server_loop.h"
 #include "settings.h"
-#include "sfall_config.h"
+#include "sfall_script_hooks.h"
 #include "skill.h"
 #include "stat.h"
 #include "text_object.h"
 #include "tile.h"
 #include "trait.h"
+#include "trait_defs.h"
 
 namespace fallout {
 
 #define MAX_KNOCKDOWN_DISTANCE 20
 
-typedef enum ScienceRepairTargetType {
+enum ScienceRepairTargetType : int {
     SCIENCE_REPAIR_TARGET_TYPE_DEFAULT,
     SCIENCE_REPAIR_TARGET_TYPE_DUDE,
     SCIENCE_REPAIR_TARGET_TYPE_ANYONE,
-} ScienceRepairTargetType;
+};
 
-// 0x5106D0
+// 0x5106D0 action_in_explode
 static bool _action_in_explode = false;
 
-// 0x5106D4
-int rotation;
+// 0x5106D4 rotation
+Rotation rotation;
 
-// 0x5106E0
-static const int gNormalDeathAnimations[DAMAGE_TYPE_COUNT] = {
+// 0x5106E0 death_2
+static const AnimationType gNormalDeathAnimations[DAMAGE_TYPE_COUNT] = {
     ANIM_DANCING_AUTOFIRE,
     ANIM_SLICED_IN_HALF,
     ANIM_CHARRED_BODY,
@@ -70,8 +76,8 @@ static const int gNormalDeathAnimations[DAMAGE_TYPE_COUNT] = {
     ANIM_BIG_HOLE,
 };
 
-// 0x5106FC
-static const int gMaximumBloodDeathAnimations[DAMAGE_TYPE_COUNT] = {
+// 0x5106FC death_3
+static const AnimationType gMaximumBloodDeathAnimations[DAMAGE_TYPE_COUNT] = {
     ANIM_CHUNKS_OF_FLESH,
     ANIM_SLICED_IN_HALF,
     ANIM_FIRE_DANCE,
@@ -81,30 +87,56 @@ static const int gMaximumBloodDeathAnimations[DAMAGE_TYPE_COUNT] = {
     ANIM_EXPLODED_TO_NOTHING,
 };
 
-static int actionKnockdown(Object* obj, int* anim, int maxDistance, int rotation, int delay);
-static int _action_blood(Object* obj, int anim, int delay);
-static int _pick_death(Object* attacker, Object* defender, Object* weapon, int damage, int attackerAnimation, bool hitFromFront);
-static int _check_death(Object* obj, int anim, int minViolenceLevel, bool hitFromFront);
-static int _internal_destroy(Object* a1, Object* a2);
-static void _show_damage_to_object(Object* defender, int damage, int flags, Object* weapon, bool hitFromFront, int knockbackDistance, int knockbackRotation, int attackerAnimation, Object* attacker, int delay);
-static int _show_death(Object* obj, int anim);
-static int _show_damage_extras(Attack* attack);
-static void _show_damage(Attack* attack, int attackerAnimation, int delay);
-static int _action_melee(Attack* attack, int a2);
-static int _action_ranged(Attack* attack, int a2);
-static int _is_next_to(Object* a1, Object* a2);
-static int _action_climb_ladder(Object* a1, Object* a2);
+// Note: some of these are callbacks that always take two Object*, but may not use them.
+// Ignored parameters are marked with underscores.
+static int actionKnockdown(Object* obj, AnimationType* anim, int maxDistance, Rotation rotation, int delay);
+static AnimationType actionBlood(Object* obj, AnimationType anim, int delay);
+static AnimationType pickDeathAnim(Object* attacker, Object* defender, Object* weapon, int damage, AnimationType attackerAnimation, bool hitFromFront);
+static AnimationType checkDeathAnim(Object* obj, AnimationType anim, int minViolenceLevel, bool hitFromFront);
+static int _internal_destroy(Object* _, Object* toDestroy);
+static void showDamageToObject(Object* defender, int damage, int flags, Object* weapon, bool hitFromFront, int knockbackDistance, Rotation knockbackRotation, AnimationType attackerAnimation, Object* attacker, int delay);
+static int _show_death(Object* obj, AnimationType anim);
+static int showDamageToExtras(Attack* attack);
+static void showDamage(Attack* attack, AnimationType attackerAnimation, int delay);
+static int _action_melee(Attack* attack, AnimationType anim);
+static int _action_ranged(Attack* attack, AnimationType anim);
+static int _is_next_to(Object* obj1, Object* obj2);
+static int _action_climb_ladder(Object* critter, Object* ladder);
+static bool actionRegisterUseAnimObj(Object* user, Object* targetObj, AnimationType* animPtr, int delay);
 static int _action_use_skill_in_combat_error(Object* critter);
-static int _pick_fall(Object* obj, int anim);
+static AnimationType pickFallAnim(Object* obj, AnimationType anim);
 static int _report_explosion(Attack* attack, Object* sourceObj);
-static int _finished_explosion(Object* a1, Object* a2);
+static int _finished_explosion(Object*, Object*);
 static int _compute_explosion_damage(int min, int max, Object* defender, int* knockbackDistancePtr);
-static int _can_talk_to(Object* a1, Object* a2);
-static int _talk_to(Object* a1, Object* a2);
-static int _report_dmg(Attack* attack, Object* a2);
-static int _compute_dmg_damage(int min, int max, Object* obj, int* knockbackDistancePtr, int damageType);
+static int _can_talk_to(Object* obj, Object* critter);
+static int _talk_to(Object* _, Object* critter);
+static int _report_dmg(Attack* attack, Object* _);
+static int _compute_dmg_damage(int min, int max, Object* obj, int* knockbackDistancePtr, DamageType damageType);
 
-static int hideProjectile(void* a1, void* a2);
+static int hideProjectile(void* _, void* projectile);
+
+static bool actionRegisterUseAnimObj(Object* user, Object* targetObj, AnimationType* animPtr, int delay)
+{
+    assert(animPtr != nullptr);
+
+    AnimationType originalAnim = *animPtr;
+    AnimationType hookAnim = scriptHooks_UseAnimObj(user, targetObj, originalAnim);
+    if (hookAnim == ANIM_INVALID) {
+        return false;
+    }
+
+    if (hookAnim != originalAnim) {
+        const FrmId frmId = FrmId(user, hookAnim, user->rotation + 1);
+        if (!frmId.exist()) {
+            hookAnim = originalAnim;
+        }
+    }
+
+    *animPtr = hookAnim;
+    animationRegisterAnimate(user, hookAnim, delay);
+
+    return true;
+}
 
 // 0x410468
 // Computes the tile a knockback of up to `maxDistance` in `rotation` displaces
@@ -113,7 +145,8 @@ static int hideProjectile(void* a1, void* a2);
 // path (actionKnockdown) and the headless server path (_combat_knockback_headless)
 // share one source of truth for where a knocked-back critter lands. Returns
 // obj->tile when the critter cannot be pushed at all.
-int _knockback_dest_tile(Object* obj, int maxDistance, int rotation)
+// 0x410468 action_knockdown
+int _knockback_dest_tile(Object* obj, int maxDistance, Rotation rotation)
 {
     // SFALL: Fix to limit the maximum distance for the knockback animation.
     if (maxDistance > MAX_KNOCKDOWN_DISTANCE) {
@@ -149,20 +182,21 @@ int _knockback_dest_tile(Object* obj, int maxDistance, int rotation)
     return tileGetTileInDirection(obj->tile, rotation, distance);
 }
 
-int actionKnockdown(Object* obj, int* anim, int maxDistance, int rotation, int delay)
+// 0x410468 action_knockdown
+int actionKnockdown(Object* obj, AnimationType* anim, int maxDistance, Rotation rotation, int delay)
 {
-    if (_critter_flag_check(obj->pid, CRITTER_NO_KNOCKBACK)) {
+    if (critterFlagCheck(obj, CRITTER_NO_KNOCKBACK)) {
         return -1;
     }
 
     if (*anim == ANIM_FALL_FRONT) {
-        int fid = buildFid(OBJ_TYPE_CRITTER, obj->fid & 0xFFF, *anim, (obj->fid & 0xF000) >> 12, obj->rotation + 1);
-        if (!artExists(fid)) {
+        const FrmId frmId = FrmId(obj, *anim, obj->rotation + 1);
+        if (!frmId.exist()) {
             *anim = ANIM_FALL_BACK;
         }
     }
 
-    const char* soundEffectName = sfxBuildCharName(obj, *anim, CHARACTER_SOUND_EFFECT_KNOCKDOWN);
+    const char* soundEffectName = sfxBuildCharName(obj, *anim, CharacterSoundEffect::KnockDown);
     animationRegisterPlaySoundEffect(obj, soundEffectName, delay);
 
     int tile = _knockback_dest_tile(obj, maxDistance, rotation);
@@ -198,13 +232,13 @@ static int _knockback_headless_dest(Object* critter, int flags, int knockbackDis
         return critter->tile;
     }
 
-    if (_critter_flag_check(critter->pid, CRITTER_NO_KNOCKBACK)) {
+    if (critterFlagCheck(critter, CRITTER_NO_KNOCKBACK)) {
         return critter->tile;
     }
 
     // Already-prone critters are not displaced: _show_damage_to_object's whole
-    // knockback block is gated on !_critter_is_prone(defender).
-    if (_critter_is_prone(critter)) {
+    // knockback block is gated on !critterIsProne(defender).
+    if (critterIsProne(critter)) {
         return critter->tile;
     }
 
@@ -217,13 +251,13 @@ static int _knockback_headless_dest(Object* critter, int flags, int knockbackDis
         return critter->tile;
     }
 
-    int rotation = tileGetRotationTo(attackerTile, critter->tile);
+    Rotation rotation = tileGetRotationTo(attackerTile, critter->tile);
     return _knockback_dest_tile(critter, knockbackDistance, rotation);
 }
 
 // Applies knockback tile displacement for every non-dead victim of `attack`
 // (defender + extras) on the headless server, replacing the actionKnockdown
-// moves _show_damage/_show_damage_extras register on the animated path. Runs in
+// moves showDamage/showDamageToExtras register on the animated path. Runs in
 // TWO passes: all destinations are computed against the ORIGINAL board first,
 // then applied. This matches the animated path, which REGISTERS every knockback
 // move (each actionKnockdown's _obj_blocking_at reads live positions) before any
@@ -287,14 +321,14 @@ void _combat_apply_knockback(Attack* attack)
     _combat_commit_knockback(victims, dests, count);
 }
 
-// 0x410568
-int _action_blood(Object* obj, int anim, int delay)
+// 0x410568 action_blood
+AnimationType actionBlood(Object* obj, AnimationType anim, int delay)
 {
     if (settings.preferences.violence_level == VIOLENCE_LEVEL_NONE) {
         return anim;
     }
 
-    int bloodyAnim;
+    AnimationType bloodyAnim;
     if (anim == ANIM_FALL_BACK) {
         bloodyAnim = ANIM_FALL_BACK_BLOOD;
     } else if (anim == ANIM_FALL_FRONT) {
@@ -303,8 +337,8 @@ int _action_blood(Object* obj, int anim, int delay)
         return anim;
     }
 
-    int fid = buildFid(OBJ_TYPE_CRITTER, obj->fid & 0xFFF, bloodyAnim, (obj->fid & 0xF000) >> 12, obj->rotation + 1);
-    if (artExists(fid)) {
+    const FrmId frmId = FrmId(obj, bloodyAnim, obj->rotation + 1);
+    if (frmId.exist()) {
         animationRegisterAnimate(obj, bloodyAnim, delay);
     } else {
         bloodyAnim = anim;
@@ -313,15 +347,25 @@ int _action_blood(Object* obj, int anim, int delay)
     return bloodyAnim;
 }
 
-// 0x41060C
-int _pick_death(Object* attacker, Object* defender, Object* weapon, int damage, int attackerAnimation, bool hitFromFront)
+// 0x41060C pick_death
+AnimationType pickDeathAnim(Object* attacker, Object* defender, Object* weapon, int damage, AnimationType attackerAnimation, bool hitFromFront)
 {
+    if (FrmId(attacker) == MiscFrameId::RocketExplosion) {
+        return checkDeathAnim(defender, ANIM_EXPLODED_TO_NOTHING, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront);
+    }
+    if (ProtoId(attacker) == SceneryProtoTypeId::ForceFieldNorthSouth) {
+        return checkDeathAnim(defender, ANIM_ELECTRIFIED_TO_NOTHING, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront);
+    }
+    if (FrmId(attacker) == SceneryFrameId::ForceField3) {
+        return checkDeathAnim(defender, attackerAnimation, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront);
+    }
+
     int normalViolenceLevelDamageThreshold = 15;
     int maximumBloodViolenceLevelDamageThreshold = 45;
 
-    int damageType = weaponGetDamageType(attacker, weapon);
+    DamageType damageType = weaponGetDamageType(attacker, weapon);
 
-    if (weapon != nullptr && weapon->pid == PROTO_ID_MOLOTOV_COCKTAIL) {
+    if (ProtoId(weapon) == ItemProtoTypeId::MolotovCocktail) {
         normalViolenceLevelDamageThreshold = 5;
         maximumBloodViolenceLevelDamageThreshold = 15;
         damageType = DAMAGE_TYPE_FIRE;
@@ -340,19 +384,19 @@ int _pick_death(Object* attacker, Object* defender, Object* weapon, int damage, 
 
     int violenceLevel = settings.preferences.violence_level;
 
-    if (_critter_flag_check(defender->pid, CRITTER_SPECIAL_DEATH)) {
-        return _check_death(defender, ANIM_EXPLODED_TO_NOTHING, VIOLENCE_LEVEL_NORMAL, hitFromFront);
+    if (critterFlagCheck(defender, CRITTER_SPECIAL_DEATH)) {
+        return checkDeathAnim(defender, ANIM_EXPLODED_TO_NOTHING, VIOLENCE_LEVEL_NORMAL, hitFromFront);
     }
 
     bool hasBloodyMess = false;
-    if (playerActorIs(attacker) && traitIsSelected(TRAIT_BLOODY_MESS, attacker)) {
+    if (playerActorIs(attacker) && traitIsSelectedAndActive(TRAIT_BLOODY_MESS, attacker)) {
         hasBloodyMess = true;
     }
 
     // NOTE: Original code is slightly different. There are lots of jumps and
     // conditions. It's easier to set the default in advance, rather than catch
     // it with bunch of "else" statements.
-    int deathAnim = ANIM_FALL_BACK;
+    AnimationType deathAnim = ANIM_FALL_BACK;
 
     if ((attackerAnimation == ANIM_THROW_PUNCH && damageType == DAMAGE_TYPE_NORMAL)
         || attackerAnimation == ANIM_KICK_LEG
@@ -373,7 +417,7 @@ int _pick_death(Object* attacker, Object* defender, Object* weapon, int damage, 
             if (violenceLevel > VIOLENCE_LEVEL_MINIMAL && (hasBloodyMess || normalViolenceLevelDamageThreshold <= damage)) {
                 if (violenceLevel > VIOLENCE_LEVEL_NORMAL && (hasBloodyMess || maximumBloodViolenceLevelDamageThreshold <= damage)) {
                     deathAnim = gMaximumBloodDeathAnimations[damageType];
-                    if (_check_death(defender, deathAnim, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront) != deathAnim) {
+                    if (checkDeathAnim(defender, deathAnim, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront) != deathAnim) {
                         deathAnim = gNormalDeathAnimations[damageType];
                     }
                 } else {
@@ -387,17 +431,20 @@ int _pick_death(Object* attacker, Object* defender, Object* weapon, int damage, 
         deathAnim = ANIM_FALL_FRONT;
     }
 
-    return _check_death(defender, deathAnim, VIOLENCE_LEVEL_NONE, hitFromFront);
+    return checkDeathAnim(defender, deathAnim, VIOLENCE_LEVEL_NONE, hitFromFront);
 }
 
-// 0x410814
-int _check_death(Object* obj, int anim, int minViolenceLevel, bool hitFromFront)
+// Returns anim if art for it exists and selected violence_level >= minViolenceLevel.
+// Otherwise, returns neutral fall animation (front or back, based on hitFromFront).
+//
+// 0x410814 check_death
+AnimationType checkDeathAnim(Object* obj, AnimationType anim, int minViolenceLevel, bool hitFromFront)
 {
-    int fid;
+    FrmId frmId;
 
     if (settings.preferences.violence_level >= minViolenceLevel) {
-        fid = buildFid(OBJ_TYPE_CRITTER, obj->fid & 0xFFF, anim, (obj->fid & 0xF000) >> 12, obj->rotation + 1);
-        if (artExists(fid)) {
+        frmId = FrmId(obj, anim, obj->rotation + 1);
+        if (frmId.exist()) {
             return anim;
         }
     }
@@ -406,8 +453,9 @@ int _check_death(Object* obj, int anim, int minViolenceLevel, bool hitFromFront)
         return ANIM_FALL_BACK;
     }
 
-    fid = buildFid(OBJ_TYPE_CRITTER, obj->fid & 0xFFF, ANIM_FALL_FRONT, (obj->fid & 0xF000) >> 12, obj->rotation + 1);
-    if (artExists(fid)) {
+    frmId = FrmId(obj, ANIM_FALL_FRONT, obj->rotation + 1);
+    // CE: fixed vanilla logic that returned ANIM_FALL_BACK if artExists for ANIM_FALL_FRONT returned true.
+    if (!frmId.exist()) {
         return ANIM_FALL_BACK;
     }
 
@@ -415,57 +463,48 @@ int _check_death(Object* obj, int anim, int minViolenceLevel, bool hitFromFront)
 }
 
 // 0x4108C8
-int _internal_destroy(Object* a1, Object* a2)
+int _internal_destroy(Object* _, Object* toDestroy)
 {
-    return _obj_destroy(a2);
+    return objectDestroy(toDestroy);
 }
 
 // TODO: Check very carefully, lots of conditions and jumps.
 //
-// 0x4108D0
-void _show_damage_to_object(Object* defender, int damage, int flags, Object* weapon, bool hitFromFront, int knockbackDistance, int knockbackRotation, int attackerAnimation, Object* attacker, int delay)
+// 0x4108D0 show_damage_to_object
+void showDamageToObject(Object* defender, int damage, int flags, Object* weapon, bool hitFromFront, int knockbackDistance, Rotation knockbackRotation, AnimationType attackerAnimation, Object* attacker, int delay)
 {
-    int anim;
-    int fid;
+    FrmId frmId;
     const char* sfx_name;
 
-    if (_critter_flag_check(defender->pid, CRITTER_NO_KNOCKBACK)) {
+    if (critterFlagCheck(defender, CRITTER_NO_KNOCKBACK)) {
         knockbackDistance = 0;
     }
 
-    anim = FID_ANIM_TYPE(defender->fid);
-    if (!_critter_is_prone(defender)) {
-        if ((flags & DAM_DEAD) != 0) {
-            fid = buildFid(OBJ_TYPE_MISC, 10, 0, 0, 0);
-            if (fid == attacker->fid) {
-                anim = _check_death(defender, ANIM_EXPLODED_TO_NOTHING, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront);
-            } else if (attacker->pid == PROTO_ID_0x20001EB) {
-                anim = _check_death(defender, ANIM_ELECTRIFIED_TO_NOTHING, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront);
-            } else if (attacker->fid == FID_0x20001F5) {
-                anim = _check_death(defender, attackerAnimation, VIOLENCE_LEVEL_MAXIMUM_BLOOD, hitFromFront);
-            } else {
-                anim = _pick_death(attacker, defender, weapon, damage, attackerAnimation, hitFromFront);
-            }
+    AnimationType anim = FrmId(defender).animationType();
+    if (!critterIsProne(defender)) {
+        if ((flags & DAM_DEAD) != DAM_NONE) {
+            anim = pickDeathAnim(attacker, defender, weapon, damage, attackerAnimation, hitFromFront);
+            scriptHooks_DeathAnim(attacker, defender, weapon, damage, &anim);
 
             if (anim != ANIM_FIRE_DANCE) {
                 if (knockbackDistance != 0 && (anim == ANIM_FALL_FRONT || anim == ANIM_FALL_BACK)) {
                     actionKnockdown(defender, &anim, knockbackDistance, knockbackRotation, delay);
-                    anim = _action_blood(defender, anim, -1);
+                    anim = actionBlood(defender, anim, -1);
                 } else {
-                    sfx_name = sfxBuildCharName(defender, anim, CHARACTER_SOUND_EFFECT_DIE);
+                    sfx_name = sfxBuildCharName(defender, anim, CharacterSoundEffect::Die);
                     animationRegisterPlaySoundEffect(defender, sfx_name, delay);
 
-                    anim = _pick_fall(defender, anim);
+                    anim = pickFallAnim(defender, anim);
                     animationRegisterAnimate(defender, anim, 0);
 
                     if (anim == ANIM_FALL_FRONT || anim == ANIM_FALL_BACK) {
-                        anim = _action_blood(defender, anim, -1);
+                        anim = actionBlood(defender, anim, -1);
                     }
                 }
             } else {
-                fid = buildFid(OBJ_TYPE_CRITTER, defender->fid & 0xFFF, ANIM_FIRE_DANCE, (defender->fid & 0xF000) >> 12, defender->rotation + 1);
-                if (artExists(fid)) {
-                    sfx_name = sfxBuildCharName(defender, anim, CHARACTER_SOUND_EFFECT_UNUSED);
+                frmId = FrmId(defender, ANIM_FIRE_DANCE, defender->rotation + 1);
+                if (frmId.exist()) {
+                    sfx_name = sfxBuildCharName(defender, anim, CharacterSoundEffect::Unused);
                     animationRegisterPlaySoundEffect(defender, sfx_name, delay);
 
                     // SFALL
@@ -495,12 +534,12 @@ void _show_damage_to_object(Object* defender, int damage, int flags, Object* wea
                     }
 
                     int randomDistance = randomBetween(2, 5);
-                    int randomRotation = randomBetween(0, 5);
+                    Rotation randomRotation = static_cast<Rotation>(randomBetween(ROTATION_FIRST, ROTATION_LAST));
 
                     // CE: Fix to prevent critters (including player) to cross
                     // an exit grid as a result of fire dance animation. See
                     // `actionKnockdown` for notes.
-                    int rotation = randomRotation;
+                    Rotation rotation = randomRotation;
                     int distance = randomDistance;
                     while (true) {
                         int tile = tileGetTileInDirection(defender->tile, (rotation + randomRotation) % ROTATION_COUNT, distance);
@@ -526,26 +565,26 @@ void _show_damage_to_object(Object* defender, int damage, int flags, Object* wea
                 }
 
                 anim = ANIM_BURNED_TO_NOTHING;
-                sfx_name = sfxBuildCharName(defender, anim, CHARACTER_SOUND_EFFECT_UNUSED);
+                sfx_name = sfxBuildCharName(defender, anim, CharacterSoundEffect::Unused);
                 animationRegisterPlaySoundEffect(defender, sfx_name, -1);
                 animationRegisterAnimate(defender, anim, 0);
             }
         } else {
             if ((flags & (DAM_KNOCKED_OUT | DAM_KNOCKED_DOWN)) != 0) {
                 anim = hitFromFront ? ANIM_FALL_BACK : ANIM_FALL_FRONT;
-                sfx_name = sfxBuildCharName(defender, anim, CHARACTER_SOUND_EFFECT_UNUSED);
+                sfx_name = sfxBuildCharName(defender, anim, CharacterSoundEffect::Unused);
                 animationRegisterPlaySoundEffect(defender, sfx_name, delay);
                 if (knockbackDistance != 0) {
                     actionKnockdown(defender, &anim, knockbackDistance, knockbackRotation, 0);
                 } else {
-                    anim = _pick_fall(defender, anim);
+                    anim = pickFallAnim(defender, anim);
                     animationRegisterAnimate(defender, anim, 0);
                 }
-            } else if ((flags & DAM_ON_FIRE) != 0 && artExists(buildFid(OBJ_TYPE_CRITTER, defender->fid & 0xFFF, ANIM_FIRE_DANCE, (defender->fid & 0xF000) >> 12, defender->rotation + 1))) {
+            } else if ((flags & DAM_ON_FIRE) != DAM_NONE && FrmId(defender, ANIM_FIRE_DANCE, defender->rotation + 1).exist()) {
                 animationRegisterAnimate(defender, ANIM_FIRE_DANCE, delay);
 
-                fid = buildFid(OBJ_TYPE_CRITTER, defender->fid & 0xFFF, ANIM_STAND, (defender->fid & 0xF000) >> 12, defender->rotation + 1);
-                animationRegisterSetFid(defender, fid, -1);
+                frmId = FrmId(defender, ANIM_STAND, defender->rotation + 1);
+                animationRegisterSetFrmId(defender, frmId, -1);
             } else {
                 if (knockbackDistance != 0) {
                     anim = hitFromFront ? ANIM_FALL_BACK : ANIM_FALL_FRONT;
@@ -556,13 +595,13 @@ void _show_damage_to_object(Object* defender, int damage, int flags, Object* wea
                         animationRegisterAnimate(defender, ANIM_PRONE_TO_STANDING, -1);
                     }
                 } else {
-                    if (hitFromFront || !artExists(buildFid(OBJ_TYPE_CRITTER, defender->fid & 0xFFF, ANIM_HIT_FROM_BACK, (defender->fid & 0xF000) >> 12, defender->rotation + 1))) {
+                    if (hitFromFront || !FrmId(defender, ANIM_HIT_FROM_BACK, defender->rotation + 1).exist()) {
                         anim = ANIM_HIT_FROM_FRONT;
                     } else {
                         anim = ANIM_HIT_FROM_BACK;
                     }
 
-                    sfx_name = sfxBuildCharName(defender, anim, CHARACTER_SOUND_EFFECT_UNUSED);
+                    sfx_name = sfxBuildCharName(defender, anim, CharacterSoundEffect::Unused);
                     animationRegisterPlaySoundEffect(defender, sfx_name, delay);
 
                     animationRegisterAnimate(defender, anim, 0);
@@ -570,7 +609,7 @@ void _show_damage_to_object(Object* defender, int damage, int flags, Object* wea
             }
         }
     } else {
-        if ((flags & DAM_DEAD) != 0 && (defender->data.critter.combat.results & DAM_DEAD) == 0) {
+        if ((flags & DAM_DEAD) != DAM_NONE && (defender->data.critter.combat.results & DAM_DEAD) == DAM_NONE) {
             // ►► A CRITTER KILLED WHERE IT LIES BLEEDS (GitHub issue 39, bugs/076). The
             // blood is an animation chosen by the fall the critter is lying in, read
             // here off its art. On the dedicated server a knocked-down critter keeps
@@ -586,50 +625,48 @@ void _show_damage_to_object(Object* defender, int damage, int flags, Object* wea
                     anim = ANIM_FALL_FRONT;
                 } else {
                     int fall = combatKnockdownFall(defender);
-                    anim = fall != -1 ? fall : ANIM_FALL_BACK;
+                    anim = fall != -1 ? static_cast<AnimationType>(fall) : ANIM_FALL_BACK;
                 }
             }
-            anim = _action_blood(defender, anim, delay);
+            anim = actionBlood(defender, anim, delay);
         } else {
             return;
         }
     }
 
     if (weapon != nullptr) {
-        if ((flags & DAM_EXPLODE) != 0) {
-            animationRegisterCallbackForced(defender, weapon, (AnimationCallback*)_obj_drop, -1);
-            fid = buildFid(OBJ_TYPE_MISC, 10, 0, 0, 0);
-            animationRegisterSetFid(weapon, fid, 0);
+        if ((flags & DAM_EXPLODE) != DAM_NONE) {
+            animationRegisterCallbackForced(defender, weapon, (AnimationCallback*)objectDrop, -1);
+            animationRegisterSetFrmId(weapon, MiscFrameId::RocketExplosion, 0);
             animationRegisterAnimateAndHide(weapon, ANIM_STAND, 0);
 
-            sfx_name = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_HIT, weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY, defender);
+            sfx_name = sfxBuildWeaponName(WeaponSoundEffect::Hit, weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY, defender);
             animationRegisterPlaySoundEffect(weapon, sfx_name, 0);
 
             animationRegisterHideObjectForced(weapon);
-        } else if ((flags & DAM_DESTROY) != 0) {
+        } else if ((flags & DAM_DESTROY) != DAM_NONE) {
             animationRegisterCallbackForced(defender, weapon, (AnimationCallback*)_internal_destroy, -1);
-        } else if ((flags & DAM_DROP) != 0) {
-            animationRegisterCallbackForced(defender, weapon, (AnimationCallback*)_obj_drop, -1);
+        } else if ((flags & DAM_DROP) != DAM_NONE) {
+            animationRegisterCallbackForced(defender, weapon, (AnimationCallback*)objectDrop, -1);
         }
     }
 
-    if ((flags & DAM_DEAD) != 0) {
+    if ((flags & DAM_DEAD) != DAM_NONE) {
         // TODO: Get rid of casts.
-        animationRegisterCallbackForced(defender, (void*)anim, (AnimationCallback*)_show_death, -1);
+        animationRegisterCallbackForced(defender, (void*)(uintptr_t)anim, (AnimationCallback*)_show_death, -1);
     }
 }
 
 // 0x410E24
-int _show_death(Object* obj, int anim)
+int _show_death(Object* obj, AnimationType anim)
 {
     Rect tempRect;
     Rect dirtyRect;
-    int fid;
 
     objectGetRect(obj, &dirtyRect);
-    if (anim < 48 && anim > 63) {
-        fid = buildFid(OBJ_TYPE_CRITTER, obj->fid & 0xFFF, anim + 28, (obj->fid & 0xF000) >> 12, obj->rotation + 1);
-        if (objectSetFid(obj, fid, &tempRect) == 0) {
+    if (anim < ANIM_FALL_BACK_SF && anim > ANIM_FALL_FRONT_BLOOD_SF) {
+        const FrmId frmId = FrmId(obj, static_cast<AnimationType>(anim + 28), obj->rotation + 1);
+        if (objectSetFrmId(obj, frmId, &tempRect) == 0) {
             rectUnion(&dirtyRect, &tempRect, &dirtyRect);
         }
 
@@ -638,7 +675,7 @@ int _show_death(Object* obj, int anim)
         }
     }
 
-    if (!_critter_flag_check(obj->pid, CRITTER_FLAT)) {
+    if (!critterFlagCheck(obj, CRITTER_FLAT)) {
         obj->flags |= OBJECT_NO_BLOCK;
         if (_obj_toggle_flat(obj, &tempRect) == 0) {
             rectUnion(&dirtyRect, &tempRect, &dirtyRect);
@@ -699,8 +736,8 @@ void* actionIsNextToCallbackPtr()
 void actionDeathDropItems(Object* obj, int anim)
 {
     if (anim >= ANIM_ELECTRIFIED_TO_NOTHING && anim <= ANIM_EXPLODED_TO_NOTHING
-        && !_critter_flag_check(obj->pid, CRITTER_SPECIAL_DEATH)
-        && !_critter_flag_check(obj->pid, CRITTER_NO_DROP)) {
+        && !critterFlagCheck(obj, CRITTER_SPECIAL_DEATH)
+        && !critterFlagCheck(obj, CRITTER_NO_DROP)) {
         itemDropAll(obj, obj->tile);
     }
 }
@@ -720,19 +757,19 @@ void actionPresReplayShowDeath(Object* obj, int anim)
     animationRegisterCallbackForced(obj, (void*)(intptr_t)anim, (AnimationCallback*)_show_death, -1);
 }
 
-// 0x410FEC
-int _show_damage_extras(Attack* attack)
+// 0x410FEC show_damage_extras
+int showDamageToExtras(Attack* attack)
 {
     for (int index = 0; index < attack->extrasLength; index++) {
         Object* obj = attack->extras[index];
-        if (FID_TYPE(obj->fid) == OBJ_TYPE_CRITTER) {
+        if (FrmId(obj).objectType() == OBJ_TYPE_CRITTER) {
             // NOTE: Uninline.
             bool hitFromFront = _is_hit_from_front(attack->attacker, obj);
             reg_anim_begin(ANIMATION_REQUEST_RESERVED);
             _register_priority(1);
-            int attackerAnimation = critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
-            int knockbackRotation = tileGetRotationTo(attack->attacker->tile, obj->tile);
-            _show_damage_to_object(obj, attack->extrasDamage[index], attack->extrasFlags[index], attack->weapon, hitFromFront, attack->extrasKnockback[index], knockbackRotation, attackerAnimation, attack->attacker, 0);
+            AnimationType attackerAnimation = critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
+            Rotation knockbackRotation = tileGetRotationTo(attack->attacker->tile, obj->tile);
+            showDamageToObject(obj, attack->extrasDamage[index], attack->extrasFlags[index], attack->weapon, hitFromFront, attack->extrasKnockback[index], knockbackRotation, attackerAnimation, attack->attacker, 0);
             reg_anim_end();
         }
     }
@@ -740,45 +777,46 @@ int _show_damage_extras(Attack* attack)
     return 0;
 }
 
-// 0x4110AC
-void _show_damage(Attack* attack, int attackerAnimation, int delay)
+// Shows animation to attacker, in case of critical failure, backwash, etc.
+static void showDamageToAttacker(Attack* attack, AnimationType attackerAnimation)
+{
+    showDamageToObject(attack->attacker, attack->attackerDamage, attack->attackerFlags, attack->weapon, true, 0, ROTATION_NE, attackerAnimation, attack->attacker, -1);
+}
+
+// Animates damage to defender (or attacker, in some cases) as a result of a given attack.
+//
+// 0x4110AC show_damage
+void showDamage(Attack* attack, AnimationType attackerAnimation, int delay)
 {
     for (int index = 0; index < attack->extrasLength; index++) {
         Object* object = attack->extras[index];
-        if (FID_TYPE(object->fid) == OBJ_TYPE_CRITTER) {
+        if (FrmId(object).objectType() == OBJ_TYPE_CRITTER) {
             animationRegisterPing(ANIMATION_REQUEST_RESERVED, delay);
             delay = 0;
         }
     }
 
-    if ((attack->attackerFlags & DAM_HIT) == 0) {
-        if ((attack->attackerFlags & DAM_CRITICAL) != 0) {
-            _show_damage_to_object(attack->attacker, attack->attackerDamage, attack->attackerFlags, attack->weapon, 1, 0, 0, attackerAnimation, attack->attacker, -1);
-        } else if ((attack->attackerFlags & DAM_BACKWASH) != 0) {
-            _show_damage_to_object(attack->attacker, attack->attackerDamage, attack->attackerFlags, attack->weapon, 1, 0, 0, attackerAnimation, attack->attacker, -1);
+    if ((attack->attackerFlags & DAM_HIT) == DAM_NONE) {
+        if ((attack->attackerFlags & DAM_CRITICAL) != DAM_NONE || (attack->attackerFlags & DAM_BACKWASH) != DAM_NONE) {
+            showDamageToAttacker(attack, attackerAnimation);
         }
     } else {
         if (attack->defender != nullptr) {
             // NOTE: Uninline.
-            bool hitFromFront = _is_hit_from_front(attack->defender, attack->attacker);
+            bool hitFromFront = _is_hit_from_front(attack->attacker, attack->defender);
 
-            if (FID_TYPE(attack->defender->fid) == OBJ_TYPE_CRITTER) {
-                if (attack->attacker->fid == FID_0x20001F5) {
-                    int knockbackRotation = tileGetRotationTo(attack->attacker->tile, attack->defender->tile);
-                    _show_damage_to_object(attack->defender, attack->defenderDamage, attack->defenderFlags, attack->weapon, hitFromFront, attack->defenderKnockback, knockbackRotation, attackerAnimation, attack->attacker, delay);
-                } else {
-                    int weaponAnimation = critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
-                    int knockbackRotation = tileGetRotationTo(attack->attacker->tile, attack->defender->tile);
-                    _show_damage_to_object(attack->defender, attack->defenderDamage, attack->defenderFlags, attack->weapon, hitFromFront, attack->defenderKnockback, knockbackRotation, weaponAnimation, attack->attacker, delay);
-                }
-            } else {
-                tileGetRotationTo(attack->attacker->tile, attack->defender->tile);
-                critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
+            if (FrmId(attack->defender).objectType() == OBJ_TYPE_CRITTER) {
+                Rotation knockbackRotation = tileGetRotationTo(attack->attacker->tile, attack->defender->tile);
+                AnimationType attackerAnimForShow = FrmId(attack->attacker) == SceneryFrameId::ForceField3
+                    ? attackerAnimation
+                    : critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
+
+                showDamageToObject(attack->defender, attack->defenderDamage, attack->defenderFlags, attack->weapon, hitFromFront, attack->defenderKnockback, knockbackRotation, attackerAnimForShow, attack->attacker, delay);
             }
         }
 
-        if ((attack->attackerFlags & DAM_DUD) != 0) {
-            _show_damage_to_object(attack->attacker, attack->attackerDamage, attack->attackerFlags, attack->weapon, 1, 0, 0, attackerAnimation, attack->attacker, -1);
+        if ((attack->attackerFlags & DAM_DUD) != DAM_NONE) {
+            showDamageToAttacker(attack, attackerAnimation);
         }
     }
 }
@@ -800,7 +838,7 @@ int _action_attack(Attack* attack)
         }
     }
 
-    int anim = critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
+    AnimationType anim = critterGetAnimationForHitMode(attack->attacker, attack->hitMode);
     if (anim < ANIM_FIRE_SINGLE && anim != ANIM_THROW_ANIM) {
         return _action_melee(attack, anim);
     } else {
@@ -809,9 +847,9 @@ int _action_attack(Attack* attack)
 }
 
 // 0x4112B4
-int _action_melee(Attack* attack, int anim)
+int _action_melee(Attack* attack, AnimationType anim)
 {
-    int fid;
+    FrmId frmId;
     Art* art;
     CacheEntry* cache_entry;
     int delay;
@@ -821,8 +859,8 @@ int _action_melee(Attack* attack, int anim)
     reg_anim_begin(ANIMATION_REQUEST_RESERVED);
     _register_priority(1);
 
-    fid = buildFid(OBJ_TYPE_CRITTER, attack->attacker->fid & 0xFFF, anim, (attack->attacker->fid & 0xF000) >> 12, attack->attacker->rotation + 1);
-    art = artLock(fid, &cache_entry);
+    frmId = FrmId(attack->attacker, anim, attack->attacker->rotation + 1);
+    art = artLock(frmId, &cache_entry);
     if (art != nullptr) {
         delay = artGetActionFrame(art);
     } else {
@@ -834,9 +872,9 @@ int _action_melee(Attack* attack, int anim)
     animationRegisterRotateToTile(attack->attacker, attack->defender->tile);
 
     if (anim != ANIM_THROW_PUNCH && anim != ANIM_KICK_LEG) {
-        sfx_name = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_ATTACK, attack->weapon, attack->hitMode, attack->defender);
+        sfx_name = sfxBuildWeaponName(WeaponSoundEffect::Attack, attack->weapon, attack->hitMode, attack->defender);
     } else {
-        sfx_name = sfxBuildCharName(attack->attacker, anim, CHARACTER_SOUND_EFFECT_UNUSED);
+        sfx_name = sfxBuildCharName(attack->attacker, anim, CharacterSoundEffect::Unused);
     }
 
     strcpy(sfx_name_temp, sfx_name);
@@ -851,23 +889,23 @@ int _action_melee(Attack* attack, int anim)
     if (attack->attackerFlags & 0x0300) {
         animationRegisterPlaySoundEffect(attack->attacker, sfx_name_temp, 0);
         if (anim != ANIM_THROW_PUNCH && anim != ANIM_KICK_LEG) {
-            sfx_name = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_HIT, attack->weapon, attack->hitMode, attack->defender);
+            sfx_name = sfxBuildWeaponName(WeaponSoundEffect::Hit, attack->weapon, attack->hitMode, attack->defender);
         } else {
-            sfx_name = sfxBuildCharName(attack->attacker, anim, CHARACTER_SOUND_EFFECT_CONTACT);
+            sfx_name = sfxBuildCharName(attack->attacker, anim, CharacterSoundEffect::Contact);
         }
 
         strcpy(sfx_name_temp, sfx_name);
 
         animationRegisterAnimate(attack->attacker, anim, 0);
         animationRegisterPlaySoundEffect(attack->attacker, sfx_name_temp, delay);
-        _show_damage(attack, anim, 0);
+        showDamage(attack, anim, 0);
     } else {
         if (attack->defender->data.critter.combat.results & 0x03) {
             animationRegisterPlaySoundEffect(attack->attacker, sfx_name_temp, -1);
             animationRegisterAnimate(attack->attacker, anim, 0);
         } else {
-            fid = buildFid(OBJ_TYPE_CRITTER, attack->defender->fid & 0xFFF, ANIM_DODGE_ANIM, (attack->defender->fid & 0xF000) >> 12, attack->defender->rotation + 1);
-            art = artLock(fid, &cache_entry);
+            frmId = FrmId(attack->defender, ANIM_DODGE_ANIM, attack->defender->rotation + 1);
+            art = artLock(frmId, &cache_entry);
             if (art != nullptr) {
                 int dodgeDelay = artGetActionFrame(art);
                 artUnlock(cache_entry);
@@ -876,11 +914,11 @@ int _action_melee(Attack* attack, int anim)
                     animationRegisterPlaySoundEffect(attack->attacker, sfx_name_temp, -1);
                     animationRegisterAnimate(attack->attacker, anim, 0);
 
-                    sfx_name = sfxBuildCharName(attack->defender, ANIM_DODGE_ANIM, CHARACTER_SOUND_EFFECT_UNUSED);
+                    sfx_name = sfxBuildCharName(attack->defender, ANIM_DODGE_ANIM, CharacterSoundEffect::Unused);
                     animationRegisterPlaySoundEffect(attack->defender, sfx_name, delay - dodgeDelay);
                     animationRegisterAnimate(attack->defender, ANIM_DODGE_ANIM, 0);
                 } else {
-                    sfx_name = sfxBuildCharName(attack->defender, ANIM_DODGE_ANIM, CHARACTER_SOUND_EFFECT_UNUSED);
+                    sfx_name = sfxBuildCharName(attack->defender, ANIM_DODGE_ANIM, CharacterSoundEffect::Unused);
                     animationRegisterPlaySoundEffect(attack->defender, sfx_name, -1);
                     animationRegisterAnimate(attack->defender, ANIM_DODGE_ANIM, 0);
                     animationRegisterPlaySoundEffect(attack->attacker, sfx_name_temp, dodgeDelay - delay);
@@ -891,8 +929,8 @@ int _action_melee(Attack* attack, int anim)
     }
 
     if (!clientViewerActive()) { // wire replay: server streams the real taunts (§3.c)
-        if ((attack->attackerFlags & DAM_HIT) != 0) {
-            if ((attack->defenderFlags & DAM_DEAD) == 0) {
+        if ((attack->attackerFlags & DAM_HIT) != DAM_NONE) {
+            if ((attack->defenderFlags & DAM_DEAD) == DAM_NONE) {
                 _combatai_msg(attack->attacker, attack, AI_MESSAGE_TYPE_HIT, -1);
             }
         } else {
@@ -904,16 +942,16 @@ int _action_melee(Attack* attack, int anim)
         return -1;
     }
 
-    _show_damage_extras(attack);
+    showDamageToExtras(attack);
 
     return 0;
 }
 
 // 0x411600
-int _action_ranged(Attack* attack, int anim)
+int _action_ranged(Attack* attack, AnimationType anim)
 {
     Object* adjacentObjects[ROTATION_COUNT];
-    for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+    for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
         adjacentObjects[rotation] = nullptr;
     }
 
@@ -922,21 +960,21 @@ int _action_ranged(Attack* attack, int anim)
 
     Object* projectile = nullptr;
     Object* replacedWeapon = nullptr;
-    int weaponFid = -1;
+    FrmId weaponFrmId = FrmId::Empty();
 
     Proto* weaponProto;
     Object* weapon = attack->weapon;
-    protoGetProto(weapon->pid, &weaponProto);
+    protoGetProto(weapon, &weaponProto);
 
-    int fid = buildFid(OBJ_TYPE_CRITTER, attack->attacker->fid & 0xFFF, anim, (attack->attacker->fid & 0xF000) >> 12, attack->attacker->rotation + 1);
+    const FrmId frmId = FrmId(attack->attacker, anim, attack->attacker->rotation + 1);
     CacheEntry* artHandle;
-    Art* art = artLock(fid, &artHandle);
+    Art* art = artLock(frmId, &artHandle);
     int delay = (art != nullptr) ? artGetActionFrame(art) : 0;
     artUnlock(artHandle);
 
     weaponGetRange(attack->attacker, attack->hitMode);
 
-    int damageType = weaponGetDamageType(attack->attacker, attack->weapon);
+    DamageType damageType = weaponGetDamageType(attack->attacker, attack->weapon);
 
     tileGetTileInDirection(attack->attacker->tile, attack->attacker->rotation, 1);
 
@@ -957,45 +995,52 @@ int _action_ranged(Attack* attack, int anim)
     }
 
     const char* sfx;
-    if (((attack->attacker->fid & 0xF000) >> 12) != 0) {
-        sfx = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_ATTACK, weapon, attack->hitMode, attack->defender);
+    if ((FrmId(attack->attacker).weaponAnimation()) != WeaponAnimation::None) {
+        sfx = sfxBuildWeaponName(WeaponSoundEffect::Attack, weapon, attack->hitMode, attack->defender);
     } else {
-        sfx = sfxBuildCharName(attack->attacker, anim, CHARACTER_SOUND_EFFECT_UNUSED);
+        sfx = sfxBuildCharName(attack->attacker, anim, CharacterSoundEffect::Unused);
     }
     animationRegisterPlaySoundEffect(attack->attacker, sfx, -1);
 
     animationRegisterAnimate(attack->attacker, anim, 0);
 
     if (anim != ANIM_FIRE_CONTINUOUS) {
-        if ((attack->attackerFlags & DAM_HIT) != 0 || (attack->attackerFlags & DAM_CRITICAL) == 0) {
+        if ((attack->attackerFlags & DAM_HIT) != DAM_NONE || (attack->attackerFlags & DAM_CRITICAL) == DAM_NONE) {
             bool l56 = false;
 
-            int projectilePid = weaponGetProjectilePid(weapon);
+            const ProtoId projectileProtoId = weaponGetProjectileProtoId(weapon);
             Proto* projectileProto;
-            if (protoGetProto(projectilePid, &projectileProto) != -1 && projectileProto->fid != -1) {
+            if (protoGetProto(projectileProtoId, &projectileProto) != -1 && FrmId(projectileProto).valid()) {
                 if (anim == ANIM_THROW_ANIM && !presRecordActive()) {
                     // Vanilla animated throw (SP / client): the weapon object IS the
                     // projectile, and the inventory mutation (consume + auto-equip next +
                     // drop into the world) runs inline here. NOT taken on the record server
                     // — see the else branch.
                     projectile = weapon;
-                    weaponFid = weapon->fid;
-                    int weaponFlags = weapon->flags;
+                    weaponFrmId = FrmId(weapon);
+                    ObjectFlags weaponFlags = weapon->flags;
+                    // CE: Read before _cAIPrepWeaponItem() lights an unlit flare.
+                    const ProtoId weaponPid(weapon);
 
-                    int leftItemAction;
-                    int rightItemAction;
+                    InterfaceItemAction leftItemAction;
+                    InterfaceItemAction rightItemAction;
                     interfaceGetItemActions(&leftItemAction, &rightItemAction);
 
-                    itemRemove(attack->attacker, weapon, 1);
+                    itemRemoveWithReason(attack->attacker, weapon, 1, RemoveInventoryObjectHookReason::Throw);
                     replacedWeapon = itemReplace(attack->attacker, weapon, weaponFlags & OBJECT_IN_ANY_HAND);
-                    objectSetFid(projectile, projectileProto->fid, nullptr);
+                    objectSetFrmId(projectile, projectileProto, nullptr);
                     _cAIPrepWeaponItem(attack->attacker, weapon);
+
+                    // CE: Restore the thrower's light after throwing a held lit flare.
+                    if (weaponPid == ItemProtoTypeId::LitFlare && (weaponFlags & OBJECT_IN_ANY_HAND) != OBJECT_NONE) {
+                        critterRestoreLightWithoutFlare(attack->attacker);
+                    }
 
                     if (attack->attacker == gDude) {
                         if (replacedWeapon == nullptr) {
-                            if ((weaponFlags & OBJECT_IN_LEFT_HAND) != 0) {
+                            if ((weaponFlags & OBJECT_IN_LEFT_HAND) != OBJECT_NONE) {
                                 leftItemAction = INTERFACE_ITEM_ACTION_DEFAULT;
-                            } else if ((weaponFlags & OBJECT_IN_RIGHT_HAND) != 0) {
+                            } else if ((weaponFlags & OBJECT_IN_RIGHT_HAND) != OBJECT_NONE) {
                                 rightItemAction = INTERFACE_ITEM_ACTION_DEFAULT;
                             }
                         }
@@ -1010,11 +1055,11 @@ int _action_ranged(Attack* attack, int anim)
                     // NOT mutate the attacker's inventory here; we only build the flight
                     // PRESENTATION with a transient projectile, exactly like a non-throw
                     // ranged shot (the common flight/explosion code below then streams it,
-                    // and the leak-fix destroys it after the section). weaponFid feeds the
-                    // tail's land-as-weapon setFid for a thrown weapon; it stays -1 for
+                    // and the leak-fix destroys it after the section). weaponFrmId feeds the
+                    // tail's land-as-weapon setFid for a thrown weapon; it stays empty for
                     // bullets, where the tail never reads it.
                     if (anim == ANIM_THROW_ANIM) {
-                        weaponFid = weapon->fid;
+                        weaponFrmId = FrmId(weapon);
                         // Consumption happens later on the state arm. Preview its
                         // replacement now so the recorded tail draws the next weapon
                         // instead of leaving the viewer empty-handed.
@@ -1022,7 +1067,7 @@ int _action_ranged(Attack* attack, int anim)
                             replacedWeapon = itemReplacementAfterUse(attack->attacker, weapon);
                         }
                     }
-                    objectCreateWithFidPid(&projectile, projectileProto->fid, -1);
+                    objectCreateWithFrmIdProtoId(&projectile, FrmId(projectileProto), ProtoId::Empty());
 
                     // PRESENTATION-RECORD: resolveRef runs DURING the record section and
                     // needs NO_SAVE (+ created-this-beat) to classify the projectile as a
@@ -1060,16 +1105,16 @@ int _action_ranged(Attack* attack, int anim)
                 int projectileOrigin = _combat_bullet_start(attack->attacker, attack->defender);
                 objectSetLocation(projectile, projectileOrigin, attack->attacker->elevation, nullptr);
 
-                int projectileRotation = tileGetRotationTo(attack->attacker->tile, attack->defender->tile);
+                Rotation projectileRotation = tileGetRotationTo(attack->attacker->tile, attack->defender->tile);
                 objectSetRotation(projectile, projectileRotation, nullptr);
 
                 animationRegisterUnsetFlag(projectile, OBJECT_HIDDEN, delay);
 
-                const char* sfx = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_AMMO_FLYING, weapon, attack->hitMode, attack->defender);
+                const char* sfx = sfxBuildWeaponName(WeaponSoundEffect::AmmoFlying, weapon, attack->hitMode, attack->defender);
                 animationRegisterPlaySoundEffect(projectile, sfx, 0);
 
                 int explosionCenterTile;
-                if ((attack->attackerFlags & DAM_HIT) != 0) {
+                if ((attack->attackerFlags & DAM_HIT) != DAM_NONE) {
                     animationRegisterMoveToTileStraight(projectile, attack->defender->tile, attack->defender->elevation, ANIM_WALK, 0);
                     delay = _make_straight_path(projectile, projectileOrigin, attack->defender->tile, nullptr, nullptr, 32) - 1;
                     explosionCenterTile = attack->defender->tile;
@@ -1081,38 +1126,37 @@ int _action_ranged(Attack* attack, int anim)
 
                 // SFALL
                 if (isGrenade || damageType == explosionGetDamageType()) {
-                    if ((attack->attackerFlags & DAM_DROP) == 0) {
-                        int explosionFrmId;
+                    if ((attack->attackerFlags & DAM_DROP) == DAM_NONE) {
+                        MiscFrmId explosionFrmId;
                         if (isGrenade) {
                             switch (damageType) {
                             case DAMAGE_TYPE_EMP:
-                                explosionFrmId = 2;
+                                explosionFrmId = MiscFrameId::EmpExplosion;
                                 break;
                             case DAMAGE_TYPE_PLASMA:
-                                explosionFrmId = 31;
+                                explosionFrmId = MiscFrameId::PlasmaExplosion;
                                 break;
                             default:
-                                explosionFrmId = 29;
+                                explosionFrmId = MiscFrameId::FireExplosion;
                                 break;
                             }
                         } else {
-                            explosionFrmId = 10;
+                            explosionFrmId = MiscFrameId::RocketExplosion;
                         }
 
                         // SFALL
-                        int explosionFrmIdOverride = explosionGetFrm();
-                        if (explosionFrmIdOverride != -1) {
+                        const MiscFrmId explosionFrmIdOverride = explosionGetFrmId();
+                        if (explosionFrmIdOverride.valid()) {
                             explosionFrmId = explosionFrmIdOverride;
                         }
 
                         if (isGrenade) {
-                            animationRegisterSetFid(projectile, weaponFid, -1);
+                            animationRegisterSetFrmId(projectile, weaponFrmId, -1);
                         }
 
-                        int explosionFid = buildFid(OBJ_TYPE_MISC, explosionFrmId, 0, 0, 0);
-                        animationRegisterSetFid(projectile, explosionFid, -1);
+                        animationRegisterSetFrmId(projectile, explosionFrmId, -1);
 
-                        const char* sfx = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_HIT, weapon, attack->hitMode, attack->defender);
+                        const char* sfx = sfxBuildWeaponName(WeaponSoundEffect::Hit, weapon, attack->hitMode, attack->defender);
                         animationRegisterPlaySoundEffect(projectile, sfx, 0);
 
                         // SFALL
@@ -1127,12 +1171,12 @@ int _action_ranged(Attack* attack, int anim)
                         }
 
                         // SFALL
-                        int startRotation;
-                        int endRotation;
+                        Rotation startRotation;
+                        Rotation endRotation;
                         explosionGetPattern(&startRotation, &endRotation);
 
-                        for (int rotation = startRotation; rotation < endRotation; rotation++) {
-                            if (objectCreateWithFidPid(&(adjacentObjects[rotation]), explosionFid, -1) != -1) {
+                        for (Rotation rotation = startRotation; rotation < endRotation; rotation++) {
+                            if (objectCreateWithFrmIdProtoId(&(adjacentObjects[rotation]), explosionFrmId, ProtoId::Empty()) != -1) {
                                 objectHide(adjacentObjects[rotation], nullptr);
 
                                 int adjacentTile = tileGetTileInDirection(explosionCenterTile, rotation, 1);
@@ -1163,13 +1207,13 @@ int _action_ranged(Attack* attack, int anim)
                 }
 
                 if (!l56) {
-                    const char* sfx = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_HIT, weapon, attack->hitMode, attack->defender);
+                    const char* sfx = sfxBuildWeaponName(WeaponSoundEffect::Hit, weapon, attack->hitMode, attack->defender);
                     animationRegisterPlaySoundEffect(weapon, sfx, delay);
                 }
 
                 delay = 0;
             } else {
-                if ((attack->attackerFlags & DAM_HIT) == 0) {
+                if ((attack->attackerFlags & DAM_HIT) == DAM_NONE) {
                     Object* defender = attack->defender;
                     if ((defender->data.critter.combat.results & (DAM_KNOCKED_OUT | DAM_KNOCKED_DOWN)) == 0) {
                         animationRegisterAnimate(defender, ANIM_DODGE_ANIM, delay);
@@ -1180,13 +1224,13 @@ int _action_ranged(Attack* attack, int anim)
         }
     }
 
-    _show_damage(attack, anim, delay);
+    showDamage(attack, anim, delay);
 
     if (!clientViewerActive()) { // wire replay: server streams the real taunts (§3.c)
-        if ((attack->attackerFlags & DAM_HIT) == 0) {
+        if ((attack->attackerFlags & DAM_HIT) == DAM_NONE) {
             _combatai_msg(attack->defender, attack, AI_MESSAGE_TYPE_MISS, -1);
         } else {
-            if ((attack->defenderFlags & DAM_DEAD) == 0) {
+            if ((attack->defenderFlags & DAM_DEAD) == DAM_NONE) {
                 _combatai_msg(attack->defender, attack, AI_MESSAGE_TYPE_HIT, -1);
             }
         }
@@ -1205,10 +1249,10 @@ int _action_ranged(Attack* attack, int anim)
         // no-save).
         animationRegisterCallbackForced(attack, projectile, hideProjectile, -1);
     } else if (anim == ANIM_THROW_ANIM && projectile != nullptr) {
-        animationRegisterSetFid(projectile, weaponFid, -1);
+        animationRegisterSetFrmId(projectile, weaponFrmId, -1);
     }
 
-    for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+    for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
         if (adjacentObjects[rotation] != nullptr) {
             animationRegisterHideObjectForced(adjacentObjects[rotation]);
         }
@@ -1218,16 +1262,16 @@ int _action_ranged(Attack* attack, int anim)
         if (anim == ANIM_THROW_ANIM) {
             bool takeOutAnimationRegistered = false;
             if (replacedWeapon != nullptr) {
-                int weaponAnimationCode = weaponGetAnimationCode(replacedWeapon);
-                if (weaponAnimationCode != 0) {
+                WeaponAnimation weaponAnimationCode = weaponGetAnimationCode(replacedWeapon);
+                if (weaponAnimationCode != WeaponAnimation::None) {
                     animationRegisterTakeOutWeapon(attack->attacker, weaponAnimationCode, -1);
                     takeOutAnimationRegistered = true;
                 }
             }
 
             if (!takeOutAnimationRegistered) {
-                int fid = buildFid(OBJ_TYPE_CRITTER, attack->attacker->fid & 0xFFF, ANIM_STAND, 0, attack->attacker->rotation + 1);
-                animationRegisterSetFid(attack->attacker, fid, -1);
+                const FrmId frmId = FrmId(attack->attacker, ANIM_STAND, WeaponAnimation::None, attack->attacker->rotation + 1);
+                animationRegisterSetFrmId(attack->attacker, frmId, -1);
             }
         } else {
             animationRegisterAnimate(attack->attacker, ANIM_UNPOINT, -1);
@@ -1240,7 +1284,7 @@ int _action_ranged(Attack* attack, int anim)
             objectDestroy(projectile, nullptr);
         }
 
-        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+        for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
             if (adjacentObjects[rotation] != nullptr) {
                 objectDestroy(adjacentObjects[rotation], nullptr);
             }
@@ -1249,7 +1293,7 @@ int _action_ranged(Attack* attack, int anim)
         return -1;
     }
 
-    _show_damage_extras(attack);
+    showDamageToExtras(attack);
 
     // PRESENTATION-RECORD leak fix: under record the animate branch's completion
     // callbacks are DROPped server-side (the viewer destroys the projectile via its own
@@ -1308,22 +1352,29 @@ void actionThrowConsumeHeadless(Attack* attack)
 
     // A throw only consumes when the weapon actually has a projectile proto (matches the
     // _action_ranged guard); otherwise the throw branch was never entered.
-    int projectilePid = weaponGetProjectilePid(weapon);
+    const ProtoId projectileProtoId = weaponGetProjectileProtoId(weapon);
     Proto* projectileProto;
-    if (protoGetProto(projectilePid, &projectileProto) == -1 || projectileProto->fid == -1) {
+    if (protoGetProto(projectileProtoId, &projectileProto) == -1 || !FrmId(projectileProto).valid()) {
         return;
     }
 
-    int weaponFlags = weapon->flags;
+    ObjectFlags weaponFlags = weapon->flags;
+    // Read before _cAIPrepWeaponItem() lights an unlit flare.
+    const ProtoId weaponPid(weapon);
     int damageType = weaponGetDamageType(attack->attacker, weapon);
     // SFALL isGrenade test (actions.cc:864): explosive throwables are consumed by the blast.
     bool explosive = damageType == explosionGetDamageType()
         || damageType == DAMAGE_TYPE_PLASMA
         || damageType == DAMAGE_TYPE_EMP;
 
-    itemRemove(attack->attacker, weapon, 1);
+    itemRemoveWithReason(attack->attacker, weapon, 1, RemoveInventoryObjectHookReason::Throw);
     itemReplace(attack->attacker, weapon, weaponFlags & OBJECT_IN_ANY_HAND);
     _cAIPrepWeaponItem(attack->attacker, weapon);
+
+    // Restore the thrower's light after throwing a held lit flare.
+    if (weaponPid == ItemProtoTypeId::LitFlare && (weaponFlags & OBJECT_IN_ANY_HAND) != OBJECT_NONE) {
+        critterRestoreLightWithoutFlare(attack->attacker);
+    }
 
     // The server has no throw-animation tail to clear the old weapon pose.
     // Match the remaining equipped items now, including NPCs, so a later wield
@@ -1344,10 +1395,10 @@ void actionThrowConsumeHeadless(Attack* attack)
 }
 
 // 0x411D68
-int _is_next_to(Object* a1, Object* a2)
+int _is_next_to(Object* obj1, Object* obj2)
 {
-    if (objectGetDistanceBetween(a1, a2) > 1) {
-        if (a2 == gDude) {
+    if (objectGetDistanceBetween(obj1, obj2) > 1) {
+        if (obj2 == gDude) {
             MessageListItem messageListItem;
             // You cannot get there.
             messageListItem.num = 2000;
@@ -1362,57 +1413,67 @@ int _is_next_to(Object* a1, Object* a2)
 }
 
 // 0x411DB4
-int _action_climb_ladder(Object* a1, Object* a2)
+int _action_climb_ladder(Object* critter, Object* ladder)
 {
-    if (a1 == gDude) {
-        int anim = FID_ANIM_TYPE(gDude->fid);
+    if (critter == gDude) {
+        AnimationType anim = FrmId(gDude).animationType();
         if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
             reg_anim_clear(gDude);
         }
     }
 
-    int animationRequestOptions;
+    AnimationRequestOptions animationRequestOptions;
     int actionPoints;
     if (isInCombat()) {
         animationRequestOptions = ANIMATION_REQUEST_RESERVED;
-        actionPoints = a1->data.critter.combat.ap;
+        // SFALL: Fix for the player's movement in combat being interrupted
+        // when trying to use objects with Bonus Move APs available: the walk
+        // may take the free move points too (the player's, 0 out of his turn).
+        actionPoints = critter->data.critter.combat.ap + _combat_free_move;
     } else {
         animationRequestOptions = ANIMATION_REQUEST_UNRESERVED;
         actionPoints = -1;
     }
 
-    if (a1 == gDude) {
+    if (critter == gDude) {
         animationRequestOptions = ANIMATION_REQUEST_RESERVED;
     }
 
-    animationRequestOptions |= ANIMATION_REQUEST_NO_STAND;
+    int destinationMap = ladder->data.scenery.ladder.destinationMap;
+    int destinationBuiltTile = ladder->data.scenery.ladder.destinationBuiltTile;
+    if (destinationBuiltTile == -1 || (destinationMap != 0 && destinationMap != mapGetCurrentMap())) {
+        animationRequestOptions |= ANIMATION_REQUEST_NO_STAND;
+    }
+
     reg_anim_begin(animationRequestOptions);
 
-    int tile = tileGetTileInDirection(a2->tile, ROTATION_SE, 1);
-    if (actionPoints != -1 || objectGetDistanceBetween(a1, a2) < 5) {
-        animationRegisterMoveToTile(a1, tile, a2->elevation, actionPoints, 0);
+    // note: distance is checked to ladder tile, but movement is to SE tile, so the walk/run choice
+    // could be slightly off
+    int tile = tileGetTileInDirection(ladder->tile, ROTATION_SE, 1);
+    if (actionPoints != -1 || objectWithinWalkDistance(critter, ladder)) {
+        animationRegisterMoveToTile(critter, tile, ladder->elevation, actionPoints, 0);
     } else {
-        animationRegisterRunToTile(a1, tile, a2->elevation, actionPoints, 0);
+        animationRegisterRunToTile(critter, tile, ladder->elevation, actionPoints, 0);
     }
 
-    animationRegisterCallbackForced(a1, a2, (AnimationCallback*)_is_next_to, -1);
-    animationRegisterRotateToTile(a1, a2->tile);
-    animationRegisterCallbackForced(a1, a2, (AnimationCallback*)_check_scenery_ap_cost, -1);
+    animationRegisterCallbackForced(critter, ladder, (AnimationCallback*)_is_next_to, -1);
+    animationRegisterRotateToTile(critter, ladder->tile);
+    animationRegisterCallbackForced(critter, ladder, (AnimationCallback*)checkSceneryUseActionPointCost, -1);
 
-    int weaponAnimationCode = (a1->fid & 0xF000) >> 12;
-    if (weaponAnimationCode != 0) {
-        const char* puttingAwaySfx = sfxBuildCharName(a1, ANIM_PUT_AWAY, CHARACTER_SOUND_EFFECT_UNUSED);
-        animationRegisterPlaySoundEffect(a1, puttingAwaySfx, -1);
-        animationRegisterAnimate(a1, ANIM_PUT_AWAY, 0);
+    WeaponAnimation weaponAnimationCode = FrmId(critter).weaponAnimation();
+    if (weaponAnimationCode != WeaponAnimation::None) {
+        const char* puttingAwaySfx = sfxBuildCharName(critter, ANIM_PUT_AWAY, CharacterSoundEffect::Unused);
+        animationRegisterPlaySoundEffect(critter, puttingAwaySfx, -1);
+        animationRegisterAnimate(critter, ANIM_PUT_AWAY, 0);
     }
 
-    const char* climbingSfx = sfxBuildCharName(a1, ANIM_CLIMB_LADDER, CHARACTER_SOUND_EFFECT_UNUSED);
-    animationRegisterPlaySoundEffect(a1, climbingSfx, -1);
-    animationRegisterAnimate(a1, ANIM_CLIMB_LADDER, 0);
-    animationRegisterCallback(a1, a2, (AnimationCallback*)_obj_use, -1);
+    const char* climbingSfx = sfxBuildCharName(critter, ANIM_CLIMB_LADDER, CharacterSoundEffect::Unused);
+    animationRegisterPlaySoundEffect(critter, climbingSfx, -1);
+    animationRegisterAnimate(critter, ANIM_CLIMB_LADDER, 0);
+    animationRegisterCallback(critter, ladder, (AnimationCallback*)objectUse, -1);
 
-    if (weaponAnimationCode != 0) {
-        animationRegisterTakeOutWeapon(a1, weaponAnimationCode, -1);
+    if (weaponAnimationCode != WeaponAnimation::None) {
+        animationRegisterTakeOutWeapon(critter, weaponAnimationCode, -1);
     }
 
     return reg_anim_end();
@@ -1422,10 +1483,10 @@ int _action_climb_ladder(Object* a1, Object* a2)
 int _action_use_an_item_on_object(Object* user, Object* targetObj, Object* item)
 {
     Proto* proto = nullptr;
-    int type = FID_TYPE(targetObj->fid);
+    ObjectType type = FrmId(targetObj).objectType();
     int sceneryType = -1;
     if (type == OBJ_TYPE_SCENERY) {
-        if (protoGetProto(targetObj->pid, &proto) == -1) {
+        if (protoGetProto(targetObj, &proto) == -1) {
             return -1;
         }
 
@@ -1433,18 +1494,18 @@ int _action_use_an_item_on_object(Object* user, Object* targetObj, Object* item)
     }
 
     if (serverLoopActive()) {
-        // Headless: the outcome (_obj_use for use-object/ladder/stairs/door, or
-        // _obj_use_item_on for use-item-on-object) is only reached via a
+        // Headless: the outcome (objectUse for use-object/ladder/stairs/door, or
+        // objectUseItemOn for use-item-on-object) is only reached via a
         // reg_anim completion callback that never fires — no animation drives
         // it — so this action was a silent no-op on the server path. Both
         // handlers run synchronously in-call, so invoke them directly; mirrors
-        // _obj_use_door / actionPickUp. _obj_use itself dispatches ladders and
+        // objectUseDoor / actionPickUp. objectUse itself dispatches ladders and
         // stairs to useLadder*/useStairs (the SCENERY_TYPE_LADDER_UP special
         // case that the legacy path routes through _action_climb_ladder), and
-        // doors to _obj_use_door. _obj_use ignores adjacency, which is the
+        // doors to objectUseDoor. objectUse ignores adjacency, which is the
         // intended headless behavior (no walk-to).
         if (item != nullptr) {
-            return _obj_use_item_on(user, targetObj, item);
+            return objectUseItemOn(user, targetObj, item);
         }
         // Charge scenery AP as the legacy item==nullptr path does. HONOR the
         // result: a refusal (not enough AP — it streams proto msg 700 itself)
@@ -1453,25 +1514,28 @@ int _action_use_an_item_on_object(Object* user, Object* targetObj, Object* item)
         // dude always is" — true until in-combat interaction became reachable
         // over the wire, at which point ignoring it meant a player with 0 AP
         // still opened the door, for free, on someone else's turn.
-        if (_check_scenery_ap_cost(user, targetObj) == -1) {
+        if (checkSceneryUseActionPointCost(user, targetObj) == -1) {
             return -1;
         }
-        return _obj_use(user, targetObj);
+        return objectUse(user, targetObj);
     }
 
     if (sceneryType != SCENERY_TYPE_LADDER_UP || item != nullptr) {
         if (user == gDude) {
-            int anim = FID_ANIM_TYPE(gDude->fid);
+            AnimationType anim = FrmId(gDude).animationType();
             if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
                 reg_anim_clear(gDude);
             }
         }
 
-        int animationRequestOptions;
+        AnimationRequestOptions animationRequestOptions;
         int actionPoints;
         if (isInCombat()) {
             animationRequestOptions = ANIMATION_REQUEST_RESERVED;
-            actionPoints = user->data.critter.combat.ap;
+            // SFALL: Fix for the player's movement in combat being
+            // interrupted when trying to use objects with Bonus Move APs
+            // available (see `_action_climb_ladder`).
+            actionPoints = user->data.critter.combat.ap + _combat_free_move;
         } else {
             animationRequestOptions = ANIMATION_REQUEST_UNRESERVED;
             actionPoints = -1;
@@ -1483,7 +1547,7 @@ int _action_use_an_item_on_object(Object* user, Object* targetObj, Object* item)
 
         reg_anim_begin(animationRequestOptions);
 
-        if (actionPoints != -1 || objectGetDistanceBetween(user, targetObj) < 5) {
+        if (actionPoints != -1 || objectWithinWalkDistance(user, targetObj)) {
             animationRegisterMoveToObject(user, targetObj, actionPoints, 0);
         } else {
             animationRegisterRunToObject(user, targetObj, -1, 0);
@@ -1492,38 +1556,39 @@ int _action_use_an_item_on_object(Object* user, Object* targetObj, Object* item)
         animationRegisterCallbackForced(user, targetObj, (AnimationCallback*)_is_next_to, -1);
 
         if (item == nullptr) {
-            animationRegisterCallback(user, targetObj, (AnimationCallback*)_check_scenery_ap_cost, -1);
+            animationRegisterCallback(user, targetObj, (AnimationCallback*)checkSceneryUseActionPointCost, -1);
         }
 
-        int weaponAnimCode = (user->fid & 0xF000) >> 12;
-        if (weaponAnimCode != 0) {
-            const char* sfx = sfxBuildCharName(user, ANIM_PUT_AWAY, CHARACTER_SOUND_EFFECT_UNUSED);
+        WeaponAnimation weaponAnimCode = FrmId(user).weaponAnimation();
+        if (weaponAnimCode != WeaponAnimation::None) {
+            const char* sfx = sfxBuildCharName(user, ANIM_PUT_AWAY, CharacterSoundEffect::Unused);
             animationRegisterPlaySoundEffect(user, sfx, -1);
-            animationRegisterAnimate(user, ANIM_PUT_AWAY, 0);
+            animationRegisterAnimate(user, ANIM_PUT_AWAY, -1);
         }
 
-        int anim;
-        int objectType = FID_TYPE(targetObj->fid);
-        if (objectType == OBJ_TYPE_CRITTER && _critter_is_prone(targetObj)) {
+        AnimationType anim;
+        ObjectType objectType = FrmId(targetObj).objectType();
+        if (objectType == OBJ_TYPE_CRITTER && critterIsProne(targetObj)) {
             anim = ANIM_MAGIC_HANDS_GROUND;
-        } else if (objectType == OBJ_TYPE_SCENERY && (proto->scenery.extendedFlags & 0x01) != 0) {
+        } else if (objectType == OBJ_TYPE_SCENERY && (proto->scenery.extendedFlags & PROTO_EXT_FLAG_MAGIC_HANDS_GROUND) != PROTO_EXT_FLAG_NONE) {
             anim = ANIM_MAGIC_HANDS_GROUND;
         } else {
             anim = ANIM_MAGIC_HANDS_MIDDLE;
         }
 
-        if (sceneryType != SCENERY_TYPE_STAIRS && item == nullptr) {
-            animationRegisterAnimate(user, anim, -1);
+        // SFALL: Play magic hands for item use too, with the same sequence as pickup.
+        if (sceneryType != SCENERY_TYPE_STAIRS) {
+            actionRegisterUseAnimObj(user, targetObj, &anim, 0);
         }
 
         if (item != nullptr) {
             // TODO: Get rid of cast.
-            animationRegisterCallback3(user, targetObj, item, (AnimationCallback3*)_obj_use_item_on, -1);
+            animationRegisterCallback3(user, targetObj, item, (AnimationCallback3*)objectUseItemOn, -1);
         } else {
-            animationRegisterCallback(user, targetObj, (AnimationCallback*)_obj_use, -1);
+            animationRegisterCallback(user, targetObj, (AnimationCallback*)objectUse, -1);
         }
 
-        if (weaponAnimCode != 0) {
+        if (weaponAnimCode != WeaponAnimation::None) {
             animationRegisterTakeOutWeapon(user, weaponAnimCode, -1);
         }
 
@@ -1542,18 +1607,18 @@ int _action_use_an_object(Object* user, Object* targetObj)
 // 0x412134
 int actionPickUp(Object* critter, Object* item)
 {
-    if (FID_TYPE(item->fid) != OBJ_TYPE_ITEM) {
+    if (FrmId(item).objectType() != OBJ_TYPE_ITEM) {
         return -1;
     }
 
     Proto* itemProto;
-    protoGetProto(item->pid, &itemProto);
-    bool canPickup = itemProto->item.type != ITEM_TYPE_CONTAINER || _proto_action_can_pickup(item->pid);
+    protoGetProto(item, &itemProto);
+    bool canPickup = itemProto->item.type != ITEM_TYPE_CONTAINER || _proto_action_can_pickup(item);
 
     // PRESENTATION-RECORD (pickup gesture): on the dedicated server IN COMBAT, RUN the
     // normally-skipped animate branch — the walk to the item + the crouch-and-grab
     // ANIM_MAGIC_HANDS_GROUND — inside a record section so it streams as EVENT_PRES_SEQ,
-    // then apply the pickup outcome authoritatively below (the animate branch's _obj_pickup
+    // then apply the pickup outcome authoritatively below (the animate branch's objectPickup
     // callback DROPs under record). Ground items only (a container pickup opens a modal not
     // driven here). Flag off / SP / out of combat → the state-only fast path below (goldens
     // unchanged). See COMBAT_MOVE_RECORD_DESIGN.md.
@@ -1577,8 +1642,8 @@ int actionPickUp(Object* critter, Object* item)
             // pickup is decided. Honoring the refusal on either side alone makes
             // record mode observable in the simulation, which the record-purity
             // melee gate catches immediately (verified 2026-07-20).
-            _check_scenery_ap_cost(critter, item);
-            return _obj_pickup(critter, item);
+            checkSceneryUseActionPointCost(critter, item);
+            return objectPickup(critter, item);
         }
         return -1;
     }
@@ -1606,7 +1671,7 @@ int actionPickUp(Object* critter, Object* item)
     }
 
     if (critter == gDude) {
-        int animationCode = FID_ANIM_TYPE(gDude->fid);
+        AnimationType animationCode = FrmId(gDude).animationType();
         if (animationCode == ANIM_WALK || animationCode == ANIM_RUNNING) {
             reg_anim_clear(gDude);
         }
@@ -1617,7 +1682,7 @@ int actionPickUp(Object* critter, Object* item)
         animationRegisterMoveToObject(critter, item, critter->data.critter.combat.ap, 0);
     } else {
         reg_anim_begin(critter == gDude ? ANIMATION_REQUEST_RESERVED : ANIMATION_REQUEST_UNRESERVED);
-        if (objectGetDistanceBetween(critter, item) >= 5) {
+        if (!objectWithinWalkDistance(critter, item)) {
             animationRegisterRunToObject(critter, item, -1, 0);
         } else {
             animationRegisterMoveToObject(critter, item, -1, 0);
@@ -1625,7 +1690,7 @@ int actionPickUp(Object* critter, Object* item)
     }
 
     animationRegisterCallbackForced(critter, item, (AnimationCallback*)_is_next_to, -1);
-    animationRegisterCallback(critter, item, (AnimationCallback*)_check_scenery_ap_cost, -1);
+    animationRegisterCallback(critter, item, (AnimationCallback*)checkSceneryUseActionPointCost, -1);
 
     if (canPickup) {
         // Recorded playback omits the server-only callbacks above. Keep an
@@ -1633,11 +1698,11 @@ int actionPickUp(Object* critter, Object* item)
         // starts; otherwise both tasks advance the same object's frames.
         animationRegisterAnimate(critter, ANIM_MAGIC_HANDS_GROUND, -1);
 
-        int fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, ANIM_MAGIC_HANDS_GROUND, (critter->fid & 0xF000) >> 12, critter->rotation + 1);
+        const FrmId frmId = FrmId(critter, ANIM_MAGIC_HANDS_GROUND, critter->rotation + 1);
 
         int actionFrame;
         CacheEntry* cacheEntry;
-        Art* art = artLock(fid, &cacheEntry);
+        Art* art = artLock(frmId, &cacheEntry);
         if (art != nullptr) {
             actionFrame = artGetActionFrame(art);
         } else {
@@ -1645,43 +1710,43 @@ int actionPickUp(Object* critter, Object* item)
         }
 
         char sfx[16];
-        if (artCopyFileName(FID_TYPE(item->fid), item->fid & 0xFFF, sfx) == 0) {
+        if (artCopyFileName(FrmId(item), sfx) == 0) {
             // NOTE: looks like they copy sfx one more time, what for?
             animationRegisterPlaySoundEffect(item, sfx, actionFrame);
         }
 
-        animationRegisterCallback(critter, item, (AnimationCallback*)_obj_pickup, actionFrame);
+        animationRegisterCallback(critter, item, (AnimationCallback*)objectPickup, actionFrame);
     } else {
-        int weaponAnimationCode = (critter->fid & 0xF000) >> 12;
-        if (weaponAnimationCode != 0) {
-            const char* sfx = sfxBuildCharName(critter, ANIM_PUT_AWAY, CHARACTER_SOUND_EFFECT_UNUSED);
+        WeaponAnimation weaponAnimationCode = FrmId(critter).weaponAnimation();
+        if (weaponAnimationCode != WeaponAnimation::None) {
+            const char* sfx = sfxBuildCharName(critter, ANIM_PUT_AWAY, CharacterSoundEffect::Unused);
             animationRegisterPlaySoundEffect(critter, sfx, -1);
             animationRegisterAnimate(critter, ANIM_PUT_AWAY, -1);
         }
 
         // ground vs middle animation
-        int anim = (itemProto->item.data.container.openFlags & 0x01) == 0
+        AnimationType anim = (itemProto->item.data.container.openFlags & CONTAINER_FLAG_OPEN) == 0
             ? ANIM_MAGIC_HANDS_MIDDLE
             : ANIM_MAGIC_HANDS_GROUND;
-        animationRegisterAnimate(critter, anim, 0);
+        bool animateUse = actionRegisterUseAnimObj(critter, item, &anim, 0);
 
-        int fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, anim, 0, critter->rotation + 1);
+        const FrmId frmId = FrmId(critter, anim, WeaponAnimation::None, critter->rotation + 1);
 
-        int actionFrame;
+        int actionFrame = -1;
         CacheEntry* cacheEntry;
-        Art* art = artLock(fid, &cacheEntry);
-        if (art == nullptr) {
-            actionFrame = artGetActionFrame(art);
-            artUnlock(cacheEntry);
-        } else {
-            actionFrame = -1;
+        if (animateUse) {
+            Art* art = artLock(frmId, &cacheEntry);
+            if (art != nullptr) {
+                actionFrame = artGetActionFrame(art);
+                artUnlock(cacheEntry);
+            }
         }
 
         if (item->frame != 1) {
-            animationRegisterCallback(critter, item, (AnimationCallback*)_obj_use_container, actionFrame);
+            animationRegisterCallback(critter, item, (AnimationCallback*)objectUseContainer, actionFrame);
         }
 
-        if (weaponAnimationCode != 0) {
+        if (weaponAnimationCode != WeaponAnimation::None) {
             animationRegisterTakeOutWeapon(critter, weaponAnimationCode, -1);
         }
 
@@ -1701,7 +1766,7 @@ int actionPickUp(Object* critter, Object* item)
         }
         int itemTileBefore = item->tile;
         // ►►►► THE WALK, AND THEN THE PICKUP ONLY IF THE WALK REACHED IT (GitHub issue 13,
-        // bugs/042). The recorder applies the registered _obj_pickup itself, and it used to
+        // bugs/042). The recorder applies the registered objectPickup itself, and it used to
         // do so the moment it was REGISTERED, before this commit had moved the critter at
         // all and without asking the forced _is_next_to between them: an NPC twenty hexes
         // off took a thrown spear from under the player's feet. The recorder now holds the
@@ -1710,7 +1775,7 @@ int actionPickUp(Object* critter, Object* item)
         // of the item, nothing is taken; rc stays the registration's, as in vanilla, so the
         // AI records the item as its next-turn goal (_ai_retrieve_object) and walks on.
         //
-        // This used to apply _obj_pickup a SECOND time here, from before the recorder ran
+        // This used to apply objectPickup a SECOND time here, from before the recorder ran
         // state callbacks at all. itemAdd refused the duplicate, but the item's pickup
         // script ran twice; gone.
         presRecordCommitDeferred();
@@ -1731,32 +1796,30 @@ int actionPickUp(Object* critter, Object* item)
         // pickup respect AP properly means removing the walk asymmetry first —
         // banked, not done here. Charged only for a pickup that happened.
         if (taken) {
-            _check_scenery_ap_cost(critter, item);
+            checkSceneryUseActionPointCost(critter, item);
         }
     }
 
     return rc;
 }
 
-// TODO: Looks like the name is a little misleading, container can only be a
-// critter, which is enforced by this function as well as at the call sites.
-// Used to loot corpses, so probably should be something like actionLootCorpse.
-// Check if it can be called with a living critter.
+// This is primarily used to loot critters, namely corpses.  I don't believe it can
+// be called with a living creature, but am not 100% certain.
 //
-// 0x4123E8
-int _action_loot_container(Object* critter, Object* container)
+// 0x4123E8 was _action_loot_container
+int actionLootCritter(Object* critter, Object* target)
 {
-    if (FID_TYPE(container->fid) != OBJ_TYPE_CRITTER) {
+    if (FrmId(target).objectType() != OBJ_TYPE_CRITTER) {
         return -1;
     }
 
     // SFALL: Fix for trying to loot corpses with the "NoSteal" flag.
-    if (_critter_flag_check(container->pid, CRITTER_NO_STEAL)) {
+    if (critterFlagCheck(target, CRITTER_NO_STEAL)) {
         return -1;
     }
 
     if (critter == gDude) {
-        int anim = FID_ANIM_TYPE(gDude->fid);
+        AnimationType anim = FrmId(gDude).animationType();
         if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
             reg_anim_clear(gDude);
         }
@@ -1764,25 +1827,25 @@ int _action_loot_container(Object* critter, Object* container)
 
     if (isInCombat()) {
         reg_anim_begin(ANIMATION_REQUEST_RESERVED);
-        animationRegisterMoveToObject(critter, container, critter->data.critter.combat.ap, 0);
+        animationRegisterMoveToObject(critter, target, critter->data.critter.combat.ap, 0);
     } else {
         reg_anim_begin(critter == gDude ? ANIMATION_REQUEST_RESERVED : ANIMATION_REQUEST_UNRESERVED);
 
-        if (objectGetDistanceBetween(critter, container) < 5) {
-            animationRegisterMoveToObject(critter, container, -1, 0);
+        if (objectWithinWalkDistance(critter, target)) {
+            animationRegisterMoveToObject(critter, target, -1, 0);
         } else {
-            animationRegisterRunToObject(critter, container, -1, 0);
+            animationRegisterRunToObject(critter, target, -1, 0);
         }
     }
 
-    animationRegisterCallbackForced(critter, container, (AnimationCallback*)_is_next_to, -1);
-    animationRegisterCallback(critter, container, (AnimationCallback*)_check_scenery_ap_cost, -1);
-    animationRegisterCallback(critter, container, (AnimationCallback*)scriptsRequestLooting, -1);
+    animationRegisterCallbackForced(critter, target, (AnimationCallback*)_is_next_to, -1);
+    animationRegisterCallback(critter, target, (AnimationCallback*)checkSceneryUseActionPointCost, -1);
+    animationRegisterCallback(critter, target, (AnimationCallback*)scriptsRequestLooting, -1);
     return reg_anim_end();
 }
 
 // 0x4124E0
-int _action_skill_use(int skill)
+int _action_skill_use(Skill skill)
 {
     if (skill == SKILL_SNEAK) {
         reg_anim_clear(gDude);
@@ -1800,7 +1863,7 @@ static int _action_use_skill_in_combat_error(Object* critter)
 {
     MessageListItem messageListItem;
 
-    // Any player actor, addressed to them — see _check_scenery_ap_cost for why
+    // Any player actor, addressed to them — see checkSceneryUseActionPointCost for why
     // the gDude test had to be generalized and why a refusal is not broadcast.
     if (playerActorIs(critter)) {
         messageListItem.num = 902;
@@ -1814,38 +1877,44 @@ static int _action_use_skill_in_combat_error(Object* critter)
 
 // skill_use
 // 0x41255C
-int actionUseSkill(Object* user, Object* target, int skill)
+int actionUseSkill(Object* user, Object* target, Skill skill)
 {
+    UseSkillOnHookResult hookResult = scriptHooks_UseSkillOn(&user, target, skill);
+    if (!hookResult.shouldContinue) {
+        return -1;
+    }
+
+    ObjectType targetObjectType = ProtoId(target).objectType();
     switch (skill) {
     case SKILL_FIRST_AID:
     case SKILL_DOCTOR:
-        if (isInCombat()) {
+        if (isInCombat() && !hookResult.allowInCombat) {
             // NOTE: Uninline.
             return _action_use_skill_in_combat_error(user);
         }
 
-        if (PID_TYPE(target->pid) != OBJ_TYPE_CRITTER) {
+        if (targetObjectType != OBJ_TYPE_CRITTER) {
             return -1;
         }
         break;
     case SKILL_LOCKPICK:
-        if (isInCombat()) {
+        if (isInCombat() && !hookResult.allowInCombat) {
             // NOTE: Uninline.
             return _action_use_skill_in_combat_error(user);
         }
 
-        if (PID_TYPE(target->pid) != OBJ_TYPE_ITEM && PID_TYPE(target->pid) != OBJ_TYPE_SCENERY) {
+        if (targetObjectType != OBJ_TYPE_ITEM && targetObjectType != OBJ_TYPE_SCENERY) {
             return -1;
         }
 
         break;
     case SKILL_STEAL:
-        if (isInCombat()) {
+        if (isInCombat() && !hookResult.allowInCombat) {
             // NOTE: Uninline.
             return _action_use_skill_in_combat_error(user);
         }
 
-        if (PID_TYPE(target->pid) != OBJ_TYPE_ITEM && PID_TYPE(target->pid) != OBJ_TYPE_CRITTER) {
+        if (targetObjectType != OBJ_TYPE_ITEM && targetObjectType != OBJ_TYPE_CRITTER) {
             return -1;
         }
 
@@ -1855,24 +1924,24 @@ int actionUseSkill(Object* user, Object* target, int skill)
 
         break;
     case SKILL_TRAPS:
-        if (isInCombat()) {
+        if (isInCombat() && !hookResult.allowInCombat) {
             // NOTE: Uninline.
             return _action_use_skill_in_combat_error(user);
         }
 
-        if (PID_TYPE(target->pid) == OBJ_TYPE_CRITTER) {
+        if (targetObjectType == OBJ_TYPE_CRITTER) {
             return -1;
         }
 
         break;
     case SKILL_SCIENCE:
     case SKILL_REPAIR:
-        if (isInCombat()) {
+        if (isInCombat() && !hookResult.allowInCombat) {
             // NOTE: Uninline.
             return _action_use_skill_in_combat_error(user);
         }
 
-        if (PID_TYPE(target->pid) != OBJ_TYPE_CRITTER) {
+        if (targetObjectType != OBJ_TYPE_CRITTER) {
             break;
         }
 
@@ -1887,8 +1956,8 @@ int actionUseSkill(Object* user, Object* target, int skill)
 
         // SFALL: Science on critters patch.
         if (1) {
-            int targetType = SCIENCE_REPAIR_TARGET_TYPE_DEFAULT;
-            configGetInt(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_SCIENCE_REPAIR_TARGET_TYPE_KEY, &targetType);
+            ScienceRepairTargetType targetType = SCIENCE_REPAIR_TARGET_TYPE_DEFAULT;
+            configGetEnum<ScienceRepairTargetType>(&gContentConfig, CONTENT_CONFIG_COMBAT_SECTION, "science_on_critters", &targetType, SCIENCE_REPAIR_TARGET_TYPE_DEFAULT);
             if (targetType == SCIENCE_REPAIR_TARGET_TYPE_DUDE) {
                 if (target == gDude) {
                     break;
@@ -1912,7 +1981,7 @@ int actionUseSkill(Object* user, Object* target, int skill)
     // specified skill in the entire party, and this skill is his/her own best.
     Object* performer = user != nullptr ? user : gDude;
 
-    if (playerActorIs(user)) {
+    if (playerActorIs(user) && !hookResult.userOverridden) {
         Object* partyMember = partyMemberGetBestInSkill(skill, user);
 
         if (partyMember == user) {
@@ -1932,7 +2001,7 @@ int actionUseSkill(Object* user, Object* target, int skill)
 
         if (partyMember != nullptr) {
             performer = partyMember;
-            int anim = FID_ANIM_TYPE(partyMember->fid);
+            AnimationType anim = FrmId(partyMember).animationType();
             if (anim != ANIM_WALK && anim != ANIM_RUNNING) {
                 if (anim != ANIM_STAND) {
                     performer = user;
@@ -1953,7 +2022,7 @@ int actionUseSkill(Object* user, Object* target, int skill)
 
             char* msg = skillsGetGenericResponse(partyMember, isDude);
 
-            presenter()->floatText(partyMember, msg, 101, _colorTable[32747], _colorTable[0]);
+            presenter()->floatText(partyMember, msg, 101, COLOR_LIGHT_YELLOW, COLOR_BLACK);
 
             if (isDude) {
                 performer = user;
@@ -1962,7 +2031,7 @@ int actionUseSkill(Object* user, Object* target, int skill)
         }
 
         if (partyMember == nullptr) {
-            int anim = FID_ANIM_TYPE(performer->fid);
+            AnimationType anim = FrmId(performer).animationType();
             if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
                 reg_anim_clear(performer);
             }
@@ -1970,17 +2039,17 @@ int actionUseSkill(Object* user, Object* target, int skill)
     }
 
     if (serverLoopActive()) {
-        // Headless: the skill outcome (_obj_use_skill_on) is welded to a reg_anim
+        // Headless: the skill outcome (objectUseSkillOn) is welded to a reg_anim
         // completion callback (animationRegisterCallback3 at the tail of this
         // function) that never fires with no animation to drive it, so on the
         // server path actionUseSkill was a silent no-op. Apply the outcome
         // directly with the selected performer, mirroring the doors/pickup/
-        // use-object fast-paths and _combat_apply_attack_results. _obj_use_skill_on
+        // use-object fast-paths and _combat_apply_attack_results. objectUseSkillOn
         // runs the target's SCRIPT_PROC_USE_SKILL_ON (lockpick/science/traps lock +
         // gvar effects) and then skillUse (first-aid/doctor/repair HP + cripple
         // clears) in the correct order, so it is the single call to make. Adjacency
-        // (_is_next_to) is intentionally not gated, matching actionPickUp / _obj_use.
-        return _obj_use_skill_on(performer, target, skill);
+        // (_is_next_to) is intentionally not gated, matching actionPickUp / objectUse.
+        return objectUseSkillOn(performer, target, skill);
     }
 
     if (isInCombat()) {
@@ -1989,7 +2058,7 @@ int actionUseSkill(Object* user, Object* target, int skill)
     } else {
         reg_anim_begin(user == gDude ? ANIMATION_REQUEST_RESERVED : ANIMATION_REQUEST_UNRESERVED);
         if (target != gDude) {
-            if (objectGetDistanceBetween(performer, target) >= 5) {
+            if (!objectWithinWalkDistance(performer, target)) {
                 animationRegisterRunToObject(performer, target, -1, 0);
             } else {
                 animationRegisterMoveToObject(performer, target, -1, 0);
@@ -1999,11 +2068,11 @@ int actionUseSkill(Object* user, Object* target, int skill)
 
     animationRegisterCallbackForced(performer, target, (AnimationCallback*)_is_next_to, -1);
 
-    int anim = (FID_TYPE(target->fid) == OBJ_TYPE_CRITTER && _critter_is_prone(target)) ? ANIM_MAGIC_HANDS_GROUND : ANIM_MAGIC_HANDS_MIDDLE;
-    int fid = buildFid(OBJ_TYPE_CRITTER, performer->fid & 0xFFF, anim, 0, performer->rotation + 1);
+    AnimationType anim = (FrmId(target).objectType() == OBJ_TYPE_CRITTER && critterIsProne(target)) ? ANIM_MAGIC_HANDS_GROUND : ANIM_MAGIC_HANDS_MIDDLE;
+    const FrmId frmId = FrmId(performer, anim, WeaponAnimation::None, performer->rotation + 1);
 
     CacheEntry* artHandle;
-    Art* art = artLock(fid, &artHandle);
+    Art* art = artLock(frmId, &artHandle);
     if (art != nullptr) {
         artGetActionFrame(art);
         artUnlock(artHandle);
@@ -2011,14 +2080,14 @@ int actionUseSkill(Object* user, Object* target, int skill)
 
     animationRegisterAnimate(performer, anim, -1);
     // TODO: Get rid of casts.
-    animationRegisterCallback3(performer, target, (void*)skill, (AnimationCallback3*)_obj_use_skill_on, -1);
+    animationRegisterCallback3(performer, target, (void*)(uintptr_t)skill, (AnimationCallback3*)objectUseSkillOn, -1);
     return reg_anim_end();
 }
 
 // 0x412BC4
-bool _is_hit_from_front(Object* a1, Object* a2)
+bool _is_hit_from_front(const Object* attacker, const Object* defender)
 {
-    int diff = a1->rotation - a2->rotation;
+    int diff = attacker->rotation - defender->rotation;
     if (diff < 0) {
         diff = -diff;
     }
@@ -2028,28 +2097,28 @@ bool _is_hit_from_front(Object* a1, Object* a2)
 
 // The knocked-down branch of _show_damage_to_object, without the showing: a blow from
 // the front drops a critter on its back; with knockback the fall is only swapped for
-// want of art (actionKnockdown), without it also for want of room (_pick_fall).
+// want of art (actionKnockdown), without it also for want of room (pickFallAnim).
 int actionKnockdownFall(Object* critter, bool hitFromFront, int knockbackDistance)
 {
-    int anim = hitFromFront ? ANIM_FALL_BACK : ANIM_FALL_FRONT;
-    if (knockbackDistance != 0 && !_critter_flag_check(critter->pid, CRITTER_NO_KNOCKBACK)) {
+    AnimationType anim = hitFromFront ? ANIM_FALL_BACK : ANIM_FALL_FRONT;
+    if (knockbackDistance != 0 && !critterFlagCheck(critter, CRITTER_NO_KNOCKBACK)) {
         if (anim == ANIM_FALL_FRONT) {
-            int fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, anim, (critter->fid & 0xF000) >> 12, critter->rotation + 1);
-            if (!artExists(fid)) {
+            const FrmId frmId = FrmId(critter, anim, critter->rotation + 1);
+            if (!frmId.exist()) {
                 anim = ANIM_FALL_BACK;
             }
         }
         return anim;
     }
-    return _pick_fall(critter, anim);
+    return pickFallAnim(critter, anim);
 }
 
 // 0x412BEC
-bool _can_see(Object* a1, Object* a2)
+bool _can_see(Object* source, Object* target)
 {
     int diff;
 
-    diff = a1->rotation - tileGetRotationTo(a1->tile, a2->tile);
+    diff = source->rotation - tileGetRotationTo(source->tile, target->tile);
     if (diff < 0) {
         diff = -diff;
     }
@@ -2057,14 +2126,15 @@ bool _can_see(Object* a1, Object* a2)
     return diff == 0 || diff == 1 || diff == 5;
 }
 
-// looks like it tries to change fall animation depending on object's current rotation
-// 0x412C1C
-int _pick_fall(Object* obj, int anim)
+// Tries to change between ANIM_FALL_FRONT and ANIM_FALL_BACK based on available free space in front or behind and presence of art frames.
+//
+// 0x412C1C pick_fall
+AnimationType pickFallAnim(Object* obj, AnimationType anim)
 {
     int i;
-    int rotation;
+    Rotation rotation;
     int tile_num;
-    int fid;
+    FrmId frmId;
 
     if (anim == ANIM_FALL_FRONT) {
         rotation = obj->rotation;
@@ -2087,8 +2157,8 @@ int _pick_fall(Object* obj, int anim)
     }
 
     if (anim == ANIM_FALL_FRONT) {
-        fid = buildFid(OBJ_TYPE_CRITTER, obj->fid & 0xFFF, ANIM_FALL_FRONT, (obj->fid & 0xF000) >> 12, obj->rotation + 1);
-        if (!artExists(fid)) {
+        frmId = FrmId(obj, ANIM_FALL_FRONT, obj->rotation + 1);
+        if (!frmId.exist()) {
             anim = ANIM_FALL_BACK;
         }
     }
@@ -2104,7 +2174,7 @@ bool _action_explode_running()
 
 // action_explode
 // 0x412CF4
-int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object* sourceObj, bool animate)
+int actionExplode(int tile, MapElevation elevation, int minDamage, int maxDamage, Object* sourceObj, bool animate)
 {
     if (animate && _action_in_explode) {
         return -2;
@@ -2116,8 +2186,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
     }
 
     Object* explosion;
-    int fid = buildFid(OBJ_TYPE_MISC, 10, 0, 0, 0);
-    if (objectCreateWithFidPid(&explosion, fid, -1) == -1) {
+    if (objectCreateWithFrmIdProtoId(&explosion, MiscFrameId::RocketExplosion, ProtoId::Empty()) == -1) {
         internal_free(attack);
         return -1;
     }
@@ -2128,10 +2197,9 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
     objectSetLocation(explosion, tile, elevation, nullptr);
 
     Object* adjacentExplosions[ROTATION_COUNT];
-    for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
-        int fid = buildFid(OBJ_TYPE_MISC, 10, 0, 0, 0);
-        if (objectCreateWithFidPid(&(adjacentExplosions[rotation]), fid, -1) == -1) {
-            while (--rotation >= 0) {
+    for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
+        if (objectCreateWithFrmIdProtoId(&(adjacentExplosions[rotation]), MiscFrameId::RocketExplosion, ProtoId::Empty()) == -1) {
+            while (--rotation >= ROTATION_FIRST) {
                 objectDestroy(adjacentExplosions[rotation], nullptr);
             }
 
@@ -2149,7 +2217,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
 
     Object* critter = _obj_blocking_at(nullptr, tile, elevation);
     if (critter != nullptr) {
-        if (FID_TYPE(critter->fid) != OBJ_TYPE_CRITTER || (critter->data.critter.combat.results & DAM_DEAD) != 0) {
+        if (FrmId(critter).objectType() != OBJ_TYPE_CRITTER || (critter->data.critter.combat.results & DAM_DEAD) != DAM_NONE) {
             critter = nullptr;
         }
     }
@@ -2207,9 +2275,9 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
         animationRegisterPlaySoundEffect(explosion, "whn1xxx1", 0);
         animationRegisterUnsetFlag(explosion, OBJECT_HIDDEN, 0);
         animationRegisterAnimateAndHide(explosion, ANIM_STAND, 0);
-        _show_damage(attack, 0, 1);
+        showDamage(attack, ANIM_STAND, 1);
 
-        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+        for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
             animationRegisterUnsetFlag(adjacentExplosions[rotation], OBJECT_HIDDEN, 0);
             animationRegisterAnimateAndHide(adjacentExplosions[rotation], ANIM_STAND, 0);
         }
@@ -2217,7 +2285,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
         animationRegisterCallbackForced(explosion, nullptr, (AnimationCallback*)_combat_explode_scenery, -1);
         animationRegisterHideObjectForced(explosion);
 
-        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+        for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
             animationRegisterHideObjectForced(adjacentExplosions[rotation]);
         }
 
@@ -2231,7 +2299,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
 
             objectDestroy(explosion, nullptr);
 
-            for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
                 objectDestroy(adjacentExplosions[rotation], nullptr);
             }
 
@@ -2241,7 +2309,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
             return -1;
         }
 
-        _show_damage_extras(attack);
+        showDamageToExtras(attack);
 
         if (recording) {
             // Close the section (restore RNG so the sim stream is untouched) and
@@ -2288,7 +2356,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
         // _apply_damage. The animated path completes the actionKnockdown tile
         // moves before _apply_damage, so the knockback/prone decision must see
         // each critter's PRE-damage state; running it after _report_explosion
-        // would let the freshly-ORed DAM_KNOCKED_DOWN make _critter_is_prone
+        // would let the freshly-ORed DAM_KNOCKED_DOWN make critterIsProne
         // suppress the knockback. Death flags were set by attackComputeDeathFlags
         // above; _combat_apply_knockback skips DAM_DEAD victims itself.
         // Mirror of the _combat_apply_attack_results knockback block.
@@ -2297,18 +2365,23 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
         _report_explosion(attack, sourceObj);
 
         for (int index = 0; index < deadTargetsLength; index++) {
-            critterKill(deadTargets[index], -1, false);
+            critterKill(deadTargets[index], ANIM_INVALID, false);
         }
     } else {
+        // SFALL: Fix for destroy_p_proc not being called if the critter is
+        // killed by explosives when you leave the map: run it before
+        // critterKill removes the critter's script.
         if (critter != nullptr) {
-            if ((attack->defenderFlags & DAM_DEAD) != 0) {
-                critterKill(critter, -1, false);
+            if ((attack->defenderFlags & DAM_DEAD) != DAM_NONE) {
+                scriptExecProc(critter->sid, SCRIPT_PROC_DESTROY);
+                critterKill(critter, ANIM_INVALID, false);
             }
         }
 
         for (int index = 0; index < attack->extrasLength; index++) {
-            if ((attack->extrasFlags[index] & DAM_DEAD) != 0) {
-                critterKill(attack->extras[index], -1, false);
+            if ((attack->extrasFlags[index] & DAM_DEAD) != DAM_NONE) {
+                scriptExecProc(attack->extras[index]->sid, SCRIPT_PROC_DESTROY);
+                critterKill(attack->extras[index], ANIM_INVALID, false);
             }
         }
 
@@ -2323,7 +2396,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
 
     objectDestroy(explosion, nullptr);
 
-    for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+    for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
         objectDestroy(adjacentExplosions[rotation], nullptr);
     }
 
@@ -2336,7 +2409,7 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
 // _combat_explode_scenery / _finished_explosion — the server ran those and streamed the
 // results). It creates the 7 transient cloud objects, points attack->attacker at the
 // center cloud (so _show_damage_to_object's fid check picks ANIM_EXPLODED_TO_NOTHING),
-// and registers the REAL _show_damage / _show_damage_extras for the victims. The caller
+// and registers the REAL showDamage / showDamageToExtras for the victims. The caller
 // fills attack->defender/extras + damage/flags from the wire with knockbacks ZEROED (the
 // server applied them; they ride MOVE — replaying would fight the authoritative tile,
 // same rule as the combat attack replay). Pure anim registration, ticked by the viewer's
@@ -2344,26 +2417,24 @@ int actionExplode(int tile, int elevation, int minDamage, int maxDamage, Object*
 // combat — the C4'd Temple door). See PRESENTATION_SEAM_DESIGN.md Stage 1/1b.
 void actionExplodeReplay(int tile, int elevation, Attack* attack)
 {
-    int fid = buildFid(OBJ_TYPE_MISC, 10, 0, 0, 0);
-
     Object* explosion = nullptr;
-    if (objectCreateWithFidPid(&explosion, fid, -1) == -1) {
+    if (objectCreateWithFrmIdProtoId(&explosion, MiscFrameId::RocketExplosion, ProtoId::Empty()) == -1) {
         return;
     }
     objectHide(explosion, nullptr);
     explosion->flags |= OBJECT_NO_SAVE;
-    objectSetLocation(explosion, tile, elevation, nullptr);
+    objectSetLocation(explosion, tile, static_cast<MapElevation>(elevation), nullptr);
 
     Object* adjacentExplosions[ROTATION_COUNT];
     int adjacentCount = 0;
-    for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+    for (Rotation rotation = ROTATION_FIRST; rotation < ROTATION_COUNT; rotation++) {
         Object* obj = nullptr;
-        if (objectCreateWithFidPid(&obj, fid, -1) == -1) {
+        if (objectCreateWithFrmIdProtoId(&obj, MiscFrameId::RocketExplosion, ProtoId::Empty()) == -1) {
             break;
         }
         objectHide(obj, nullptr);
         obj->flags |= OBJECT_NO_SAVE;
-        objectSetLocation(obj, tileGetTileInDirection(tile, rotation, 1), elevation, nullptr);
+        objectSetLocation(obj, tileGetTileInDirection(tile, rotation, 1), static_cast<MapElevation>(elevation), nullptr);
         adjacentExplosions[adjacentCount++] = obj;
     }
 
@@ -2376,7 +2447,7 @@ void actionExplodeReplay(int tile, int elevation, Attack* attack)
     animationRegisterPlaySoundEffect(explosion, "whn1xxx1", 0);
     animationRegisterUnsetFlag(explosion, OBJECT_HIDDEN, 0);
     animationRegisterAnimateAndHide(explosion, ANIM_STAND, 0);
-    _show_damage(attack, 0, 1); // defender reaction (no-op when attack->defender == null)
+    showDamage(attack, ANIM_STAND, 1); // defender reaction (no-op when attack->defender == null)
 
     for (int rotation = 0; rotation < adjacentCount; rotation++) {
         animationRegisterUnsetFlag(adjacentExplosions[rotation], OBJECT_HIDDEN, 0);
@@ -2397,7 +2468,7 @@ void actionExplodeReplay(int tile, int elevation, Attack* attack)
         return;
     }
 
-    _show_damage_extras(attack); // ring victims (each its own reg_anim sequence)
+    showDamageToExtras(attack); // ring victims (each its own reg_anim sequence)
 }
 
 // 0x413144
@@ -2405,14 +2476,14 @@ int _report_explosion(Attack* attack, Object* sourceObj)
 {
     bool mainTargetWasDead;
     if (attack->defender != nullptr) {
-        mainTargetWasDead = (attack->defender->data.critter.combat.results & DAM_DEAD) != 0;
+        mainTargetWasDead = (attack->defender->data.critter.combat.results & DAM_DEAD) != DAM_NONE;
     } else {
         mainTargetWasDead = false;
     }
 
-    bool extrasWasDead[6];
+    bool extrasWasDead[EXPLOSION_TARGET_COUNT] = {};
     for (int index = 0; index < attack->extrasLength; index++) {
-        extrasWasDead[index] = (attack->extras[index]->data.critter.combat.results & DAM_DEAD) != 0;
+        extrasWasDead[index] = (attack->extras[index]->data.critter.combat.results & DAM_DEAD) != DAM_NONE;
     }
 
     attackComputeDeathFlags(attack);
@@ -2423,12 +2494,12 @@ int _report_explosion(Attack* attack, Object* sourceObj)
     int xp = 0;
     if (sourceObj != nullptr) {
         if (attack->defender != nullptr && attack->defender != sourceObj) {
-            if ((attack->defender->data.critter.combat.results & DAM_DEAD) != 0) {
+            if ((attack->defender->data.critter.combat.results & DAM_DEAD) != DAM_NONE) {
                 if (sourceObj == gDude && !mainTargetWasDead) {
                     xp += critterGetExp(attack->defender);
                 }
             } else {
-                _critter_set_who_hit_me(attack->defender, sourceObj);
+                critterSetWhoHitMe(attack->defender, sourceObj);
                 anyDefender = attack->defender;
             }
         }
@@ -2436,12 +2507,12 @@ int _report_explosion(Attack* attack, Object* sourceObj)
         for (int index = 0; index < attack->extrasLength; index++) {
             Object* critter = attack->extras[index];
             if (critter != sourceObj) {
-                if ((critter->data.critter.combat.results & DAM_DEAD) != 0) {
+                if ((critter->data.critter.combat.results & DAM_DEAD) != DAM_NONE) {
                     if (sourceObj == gDude && !extrasWasDead[index]) {
                         xp += critterGetExp(critter);
                     }
                 } else {
-                    _critter_set_who_hit_me(critter, sourceObj);
+                    critterSetWhoHitMe(critter, sourceObj);
 
                     if (anyDefender == nullptr) {
                         anyDefender = critter;
@@ -2479,7 +2550,7 @@ int _report_explosion(Attack* attack, Object* sourceObj)
 }
 
 // 0x4132C0
-int _finished_explosion(Object* a1, Object* a2)
+int _finished_explosion(Object* _, Object* __)
 {
     _action_in_explode = false;
     return 0;
@@ -2499,7 +2570,7 @@ int _compute_explosion_damage(int min, int max, Object* defender, int* knockback
     }
 
     if (knockbackDistancePtr != nullptr) {
-        if ((defender->flags & OBJECT_MULTIHEX) == 0) {
+        if ((defender->flags & OBJECT_MULTIHEX) == OBJECT_NONE) {
             *knockbackDistancePtr = damage / 10;
         }
     }
@@ -2508,42 +2579,42 @@ int _compute_explosion_damage(int min, int max, Object* defender, int* knockback
 }
 
 // 0x413330
-int actionTalk(Object* a1, Object* a2)
+int actionTalk(Object* obj, Object* critter)
 {
-    if (a1 != gDude) {
+    if (obj != gDude) {
         return -1;
     }
 
-    if (FID_TYPE(a2->fid) != OBJ_TYPE_CRITTER) {
+    if (FrmId(critter).objectType() != OBJ_TYPE_CRITTER) {
         return -1;
     }
 
-    int anim = FID_ANIM_TYPE(gDude->fid);
+    AnimationType anim = FrmId(gDude).animationType();
     if (anim == ANIM_WALK || anim == ANIM_RUNNING) {
         reg_anim_clear(gDude);
     }
 
     if (isInCombat()) {
         reg_anim_begin(ANIMATION_REQUEST_RESERVED);
-        animationRegisterMoveToObject(a1, a2, a1->data.critter.combat.ap, 0);
+        animationRegisterMoveToObject(obj, critter, obj->data.critter.combat.ap, 0);
     } else {
-        reg_anim_begin(a1 == gDude ? ANIMATION_REQUEST_RESERVED : ANIMATION_REQUEST_UNRESERVED);
+        reg_anim_begin(obj == gDude ? ANIMATION_REQUEST_RESERVED : ANIMATION_REQUEST_UNRESERVED);
 
-        if (objectGetDistanceBetween(a1, a2) >= 9 || _combat_is_shot_blocked(a1, a1->tile, a2->tile, a2, nullptr)) {
-            animationRegisterRunToObject(a1, a2, -1, 0);
+        if (objectGetDistanceBetween(obj, critter) >= 9 || _combat_is_shot_blocked(obj, obj->tile, critter->tile, critter, nullptr)) {
+            animationRegisterRunToObject(obj, critter, -1, 0);
         }
     }
 
-    animationRegisterCallbackForced(a1, a2, (AnimationCallback*)_can_talk_to, -1);
-    animationRegisterCallback(a1, a2, (AnimationCallback*)_talk_to, -1);
+    animationRegisterCallbackForced(obj, critter, (AnimationCallback*)_can_talk_to, -1);
+    animationRegisterCallback(obj, critter, (AnimationCallback*)_talk_to, -1);
     return reg_anim_end();
 }
 
 // 0x413420
-int _can_talk_to(Object* a1, Object* a2)
+int _can_talk_to(Object* obj, Object* critter)
 {
-    if (_combat_is_shot_blocked(a1, a1->tile, a2->tile, a2, nullptr) || objectGetDistanceBetween(a1, a2) >= 9) {
-        if (a1 == gDude) {
+    if (_combat_is_shot_blocked(obj, obj->tile, critter->tile, critter, nullptr) || objectGetDistanceBetween(obj, critter) >= 9) {
+        if (obj == gDude) {
             // You cannot get there. (used in actions.c)
             MessageListItem messageListItem;
             messageListItem.num = 2000;
@@ -2559,14 +2630,14 @@ int _can_talk_to(Object* a1, Object* a2)
 }
 
 // 0x413488
-int _talk_to(Object* a1, Object* a2)
+int _talk_to(Object* _, Object* critter)
 {
-    scriptsRequestDialog(a2);
+    scriptsRequestDialog(critter);
     return 0;
 }
 
 // 0x413494
-void actionDamage(int tile, int elevation, int minDamage, int maxDamage, int damageType, bool animated, bool bypassArmor)
+void actionDamage(int tile, MapElevation elevation, int minDamage, int maxDamage, DamageType damageType, bool animated, bool bypassArmor)
 {
     Attack* attack = (Attack*)internal_malloc(sizeof(*attack));
     if (attack == nullptr) {
@@ -2574,7 +2645,7 @@ void actionDamage(int tile, int elevation, int minDamage, int maxDamage, int dam
     }
 
     Object* attacker;
-    if (objectCreateWithFidPid(&attacker, FID_0x20001F5, -1) == -1) {
+    if (objectCreateWithFrmIdProtoId(&attacker, SceneryFrameId::ForceField3, ProtoId::Empty()) == -1) {
         internal_free(attack);
         return;
     }
@@ -2634,7 +2705,7 @@ void actionDamage(int tile, int elevation, int minDamage, int maxDamage, int dam
 
         reg_anim_begin(ANIMATION_REQUEST_RESERVED);
         animationRegisterPlaySoundEffect(attacker, "whc1xxx1", 0);
-        _show_damage(attack, gMaximumBloodDeathAnimations[damageType], 0);
+        showDamage(attack, gMaximumBloodDeathAnimations[damageType], 0);
         animationRegisterCallbackForced(attack, nullptr, (AnimationCallback*)_report_dmg, 0);
         animationRegisterHideObjectForced(attacker);
 
@@ -2676,14 +2747,14 @@ void actionDamage(int tile, int elevation, int minDamage, int maxDamage, int dam
         _report_dmg(attack, nullptr);
 
         if (deadDefender != nullptr) {
-            critterKill(deadDefender, -1, 1);
+            critterKill(deadDefender, ANIM_INVALID, 1);
         }
 
         objectDestroy(attacker, nullptr);
     } else {
         if (defender != nullptr) {
-            if ((attack->defenderFlags & DAM_DEAD) != 0) {
-                critterKill(defender, -1, 1);
+            if ((attack->defenderFlags & DAM_DEAD) != DAM_NONE) {
+                critterKill(defender, ANIM_INVALID, 1);
             }
         }
 
@@ -2697,7 +2768,7 @@ void actionDamage(int tile, int elevation, int minDamage, int maxDamage, int dam
 }
 
 // 0x41363C
-int _report_dmg(Attack* attack, Object* a2)
+int _report_dmg(Attack* attack, Object* _)
 {
     combatNarrateAttack(attack);
     _apply_damage(attack, false);
@@ -2709,9 +2780,9 @@ int _report_dmg(Attack* attack, Object* a2)
 // Calculate damage by applying threshold and resistances.
 //
 // 0x413660
-int _compute_dmg_damage(int min, int max, Object* obj, int* knockbackDistancePtr, int damageType)
+int _compute_dmg_damage(int min, int max, Object* obj, int* knockbackDistancePtr, DamageType damageType)
 {
-    if (!_critter_flag_check(obj->pid, CRITTER_NO_KNOCKBACK)) {
+    if (critterFlagCheck(obj, CRITTER_NO_KNOCKBACK)) {
         knockbackDistancePtr = nullptr;
     }
 
@@ -2725,7 +2796,7 @@ int _compute_dmg_damage(int min, int max, Object* obj, int* knockbackDistancePtr
     }
 
     if (knockbackDistancePtr != nullptr) {
-        if ((obj->flags & OBJECT_MULTIHEX) == 0 && damageType != DAMAGE_TYPE_ELECTRICAL) {
+        if ((obj->flags & OBJECT_MULTIHEX) == OBJECT_NONE && damageType != DAMAGE_TYPE_ELECTRICAL) {
             *knockbackDistancePtr = damage / 10;
         }
     }
@@ -2734,24 +2805,24 @@ int _compute_dmg_damage(int min, int max, Object* obj, int* knockbackDistancePtr
 }
 
 // 0x4136EC
-bool actionCheckPush(Object* a1, Object* a2)
+bool actionCheckPush(Object* obj, Object* target)
 {
     // Cannot push anything but critters.
-    if (FID_TYPE(a2->fid) != OBJ_TYPE_CRITTER) {
+    if (FrmId(target).objectType() != OBJ_TYPE_CRITTER) {
         return false;
     }
 
     // Cannot push itself.
-    if (a1 == a2) {
+    if (obj == target) {
         return false;
     }
 
     // Cannot push inactive critters.
-    if (!critterIsActive(a2)) {
+    if (!critterIsActive(target)) {
         return false;
     }
 
-    if (_action_can_talk_to(a1, a2) != 0) {
+    if (_action_can_talk_to(obj, target) != 0) {
         return false;
     }
 
@@ -2759,20 +2830,20 @@ bool actionCheckPush(Object* a1, Object* a2)
     // The wire viewer never loads script procedure tables (scripts are not
     // executed there), so this test hid Push for every companion in co-op.
     // The server re-runs this check with real scripts before it pushes.
-    if (!clientViewerActive() && !scriptHasProc(a2->sid, SCRIPT_PROC_PUSH)) {
+    if (!clientViewerActive() && !scriptHasProc(target->sid, SCRIPT_PROC_PUSH)) {
         return false;
     }
 
     if (isInCombat()) {
-        if (a2->data.critter.combat.team == a1->data.critter.combat.team
-            && a2 == a1->data.critter.combat.whoHitMe) {
+        if (target->data.critter.combat.team == obj->data.critter.combat.team
+            && target == obj->data.critter.combat.whoHitMe) {
             return false;
         }
 
         // TODO: Check.
-        Object* whoHitMe = a2->data.critter.combat.whoHitMe;
+        Object* whoHitMe = target->data.critter.combat.whoHitMe;
         if (whoHitMe != nullptr
-            && whoHitMe->data.critter.combat.team == a1->data.critter.combat.team) {
+            && whoHitMe->data.critter.combat.team == obj->data.critter.combat.team) {
             return false;
         }
     }
@@ -2781,15 +2852,15 @@ bool actionCheckPush(Object* a1, Object* a2)
 }
 
 // 0x413790
-int actionPush(Object* a1, Object* a2)
+int actionPush(Object* obj, Object* target)
 {
-    if (!actionCheckPush(a1, a2)) {
+    if (!actionCheckPush(obj, target)) {
         return -1;
     }
 
     int sid;
-    if (_obj_sid(a2, &sid) == 0) {
-        scriptSetObjects(sid, a1, a2);
+    if (objectGetSid(target, &sid) == 0) {
+        scriptSetObjects(sid, obj, target);
         scriptExecProc(sid, SCRIPT_PROC_PUSH);
 
         bool scriptOverrides = false;
@@ -2804,36 +2875,36 @@ int actionPush(Object* a1, Object* a2)
         }
     }
 
-    int rotation = tileGetRotationTo(a1->tile, a2->tile);
+    Rotation rotation = tileGetRotationTo(obj->tile, target->tile);
     int tile;
     do {
-        tile = tileGetTileInDirection(a2->tile, rotation, 1);
-        if (_obj_blocking_at(a2, tile, a2->elevation) == nullptr) {
+        tile = tileGetTileInDirection(target->tile, rotation, 1);
+        if (_obj_blocking_at(target, tile, target->elevation) == nullptr) {
             break;
         }
 
-        tile = tileGetTileInDirection(a2->tile, (rotation + 1) % ROTATION_COUNT, 1);
-        if (_obj_blocking_at(a2, tile, a2->elevation) == nullptr) {
+        tile = tileGetTileInDirection(target->tile, (rotation + 1) % ROTATION_COUNT, 1);
+        if (_obj_blocking_at(target, tile, target->elevation) == nullptr) {
             break;
         }
 
-        tile = tileGetTileInDirection(a2->tile, (rotation + 5) % ROTATION_COUNT, 1);
-        if (_obj_blocking_at(a2, tile, a2->elevation) == nullptr) {
+        tile = tileGetTileInDirection(target->tile, (rotation + 5) % ROTATION_COUNT, 1);
+        if (_obj_blocking_at(target, tile, target->elevation) == nullptr) {
             break;
         }
 
-        tile = tileGetTileInDirection(a2->tile, (rotation + 2) % ROTATION_COUNT, 1);
-        if (_obj_blocking_at(a2, tile, a2->elevation) == nullptr) {
+        tile = tileGetTileInDirection(target->tile, (rotation + 2) % ROTATION_COUNT, 1);
+        if (_obj_blocking_at(target, tile, target->elevation) == nullptr) {
             break;
         }
 
-        tile = tileGetTileInDirection(a2->tile, (rotation + 4) % ROTATION_COUNT, 1);
-        if (_obj_blocking_at(a2, tile, a2->elevation) == nullptr) {
+        tile = tileGetTileInDirection(target->tile, (rotation + 4) % ROTATION_COUNT, 1);
+        if (_obj_blocking_at(target, tile, target->elevation) == nullptr) {
             break;
         }
 
-        tile = tileGetTileInDirection(a2->tile, (rotation + 3) % ROTATION_COUNT, 1);
-        if (_obj_blocking_at(a2, tile, a2->elevation) == nullptr) {
+        tile = tileGetTileInDirection(target->tile, (rotation + 3) % ROTATION_COUNT, 1);
+        if (_obj_blocking_at(target, tile, target->elevation) == nullptr) {
             break;
         }
 
@@ -2842,14 +2913,14 @@ int actionPush(Object* a1, Object* a2)
 
     int actionPoints;
     if (isInCombat()) {
-        actionPoints = a2->data.critter.combat.ap;
+        actionPoints = target->data.critter.combat.ap;
     } else {
         actionPoints = -1;
     }
 
     reg_anim_begin(ANIMATION_REQUEST_RESERVED);
-    animationRegisterRotateToTile(a2, tile);
-    animationRegisterMoveToTile(a2, tile, a2->elevation, actionPoints, 0);
+    animationRegisterRotateToTile(target, tile);
+    animationRegisterMoveToTile(target, tile, target->elevation, actionPoints, 0);
     return reg_anim_end();
 }
 
@@ -2874,8 +2945,8 @@ void actionResolveDroppedExplosive(Object* dropper)
         Object* critter = attack.extras[index];
         if (critter != dropper
             && critter->data.critter.combat.team != dropper->data.critter.combat.team
-            && statRoll(critter, STAT_PERCEPTION, 0, nullptr) >= ROLL_SUCCESS) {
-            _critter_set_who_hit_me(critter, dropper);
+            && statRoll(critter, STAT_PERCEPTION, 0, nullptr) >= Roll::Success) {
+            critterSetWhoHitMe(critter, dropper);
 
             if (watcher == nullptr) {
                 watcher = critter;
@@ -2930,29 +3001,29 @@ int actionUseItemOnObjectWithApCost(Object* user, Object* targetObj, Object* ite
     return _action_use_an_item_on_object(user, targetObj, item);
 }
 
-int _action_can_talk_to(Object* a1, Object* a2)
+int _action_can_talk_to(Object* obj, Object* target)
 {
-    if (pathfinderFindPath(a1, a1->tile, a2->tile, nullptr, 0, _obj_sight_blocking_at) == 0) {
+    if (pathfinderFindPath(obj, obj->tile, target->tile, nullptr, 0, _obj_sight_blocking_at) == 0) {
         return -1;
     }
 
-    if (tileDistanceBetween(a1->tile, a2->tile) > 12) {
+    if (tileDistanceBetween(obj->tile, target->tile) > 12) {
         return -2;
     }
 
     return 0;
 }
 
-static int hideProjectile(void* a1, void* a2)
+static int hideProjectile(void* _, void* projectile)
 {
-    Object* projectile = reinterpret_cast<Object*>(a2);
+    Object* proj = reinterpret_cast<Object*>(projectile);
 
     Rect rect;
-    if (objectHide(projectile, &rect) == 0) {
-        presenter()->worldInvalidateRect(&rect, projectile->elevation);
+    if (objectHide(proj, &rect) == 0) {
+        presenter()->worldInvalidateRect(&rect, proj->elevation);
     }
 
-    projectile->flags |= OBJECT_NO_SAVE;
+    proj->flags |= OBJECT_NO_SAVE;
 
     return 0;
 }

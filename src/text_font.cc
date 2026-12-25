@@ -7,6 +7,9 @@
 #include "db.h"
 #include "memory.h"
 #include "platform_compat.h"
+#include "settings.h"
+
+#include <assert.h>
 
 namespace fallout {
 
@@ -40,7 +43,7 @@ typedef struct TextFontDescriptor {
 
 static void textFontSetCurrentImpl(int font);
 static bool fontManagerFind(int font, FontManager** fontManagerPtr);
-static void textFontDrawImpl(unsigned char* buf, const char* string, int length, int pitch, int color);
+static void textFontDrawImpl(unsigned char* buf, const char* string, int length, int pitch, ColorWithFlags color);
 static int textFontGetLineHeightImpl();
 static int textFontGeStringWidthImpl(const char* string);
 static int textFontGetCharacterWidthImpl(int ch);
@@ -49,7 +52,7 @@ static int textFontGetLetterSpacingImpl();
 static int textFontGetBufferSizeImpl(const char* string);
 static int textFontGetMonospacedCharacterWidthImpl();
 
-// 0x4D5530
+// 0x4D5530 GNW_text_functions
 FontManager gTextFontManager = {
     0,
     9,
@@ -64,46 +67,46 @@ FontManager gTextFontManager = {
     textFontGetMonospacedCharacterWidthImpl,
 };
 
-// 0x51E3B0
+// 0x51E3B0 curr_font_num
 int gCurrentFont = -1;
 
-// 0x51E3B4
+// 0x51E3B4 total_managers
 int gFontManagersCount = 0;
 
-// 0x51E3B8
-FontManagerDrawTextProc* fontDrawText = nullptr;
+// 0x51E3B8 text_to_buf
+FontManagerDrawTextProc* fontDrawTextPtr = nullptr;
 
-// 0x51E3BC
+// 0x51E3BC text_height
 FontManagerGetLineHeightProc* fontGetLineHeight = nullptr;
 
-// 0x51E3C0
+// 0x51E3C0 text_width
 FontManagerGetStringWidthProc* fontGetStringWidth = nullptr;
 
-// 0x51E3C4
+// 0x51E3C4 text_char_width
 FontManagerGetCharacterWidthProc* fontGetCharacterWidth = nullptr;
 
-// 0x51E3C8
+// 0x51E3C8 text_mono_width
 FontManagerGetMonospacedStringWidthProc* fontGetMonospacedStringWidth = nullptr;
 
-// 0x51E3CC
+// 0x51E3CC text_spacing
 FontManagerGetLetterSpacingProc* fontGetLetterSpacing = nullptr;
 
-// 0x51E3D0
+// 0x51E3D0 text_size
 FontManagerGetBufferSizeProc* fontGetBufferSize = nullptr;
 
-// 0x51E3D4
+// 0x51E3D4 text_max
 FontManagerGetMonospacedCharacterWidth* fontGetMonospacedCharacterWidth = nullptr;
 
-// 0x6ADB08
+// 0x6ADB08 font
 static TextFontDescriptor gTextFontDescriptors[TEXT_FONT_MAX];
 
-// 0x6ADBD0
+// 0x6ADBD0 font_managers
 static FontManager gFontManagers[FONT_MANAGER_MAX];
 
-// 0x6ADD88
+// 0x6ADD88 curr_font
 static TextFontDescriptor* gCurrentTextFontDescriptor;
 
-// 0x4D555C
+// 0x4D555C GNW_text_init
 int textFontsInit()
 {
     int currentFont = -1;
@@ -134,7 +137,7 @@ int textFontsInit()
     return 0;
 }
 
-// 0x4D55CC
+// 0x4D55CC GNW_text_exit
 void textFontsExit()
 {
     for (int index = 0; index < TEXT_FONT_MAX; index++) {
@@ -146,25 +149,38 @@ void textFontsExit()
     }
 }
 
-// 0x4D55FC
+// 0x4D55FC load_font
 int textFontLoad(int font)
 {
     int rc = -1;
 
-    char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "font%d.fon", font);
-
-    // NOTE: Original code is slightly different. It uses deep nesting and
-    // unwinds everything from the point of failure.
     TextFontDescriptor* textFontDescriptor = &(gTextFontDescriptors[font]);
     textFontDescriptor->data = nullptr;
     textFontDescriptor->glyphs = nullptr;
 
-    File* stream = fileOpen(path, "rb");
-    int dataSize;
-    if (stream == nullptr) {
-        goto out;
+    File* stream = nullptr;
+    char path[COMPAT_MAX_PATH];
+
+    // Try set language path first
+    snprintf(path, sizeof(path), "text/%s/font%d.fon", settings.system.language.c_str(), font);
+    stream = fileOpen(path, "rb");
+
+    // Fallback to English if needed
+    if (stream == nullptr && compat_stricmp(settings.system.language.c_str(), ENGLISH) != 0) {
+        snprintf(path, sizeof(path), "text/%s/font%d.fon", ENGLISH, font);
+        stream = fileOpen(path, "rb");
     }
+
+    // fallback to original path
+    if (stream == nullptr) {
+        snprintf(path, sizeof(path), "font%d.fon", font);
+        stream = fileOpen(path, "rb");
+        if (stream == nullptr) {
+            goto out;
+        }
+    }
+
+    int dataSize;
 
     // NOTE: Original code reads entire descriptor in one go. This does not work
     // in x64 because of the two pointers.
@@ -221,7 +237,7 @@ out:
     return rc;
 }
 
-// 0x4D5780
+// 0x4D5780 text_add_manager
 int fontManagerAdd(FontManager* fontManager)
 {
     if (fontManager == nullptr) {
@@ -246,10 +262,10 @@ int fontManagerAdd(FontManager* fontManager)
     return 0;
 }
 
-// 0x4D58AC
+// 0x4D58AC GNW_text_font
 static void textFontSetCurrentImpl(int font)
 {
-    if (font >= TEXT_FONT_MAX) {
+    if (font < 0 || font >= TEXT_FONT_MAX) {
         return;
     }
 
@@ -261,19 +277,19 @@ static void textFontSetCurrentImpl(int font)
     gCurrentTextFontDescriptor = textFontDescriptor;
 }
 
-// 0x4D58D4
+// 0x4D58D4 text_curr
 int fontGetCurrent()
 {
     return gCurrentFont;
 }
 
-// 0x4D58DC
+// 0x4D58DC text_font
 void fontSetCurrent(int font)
 {
     FontManager* fontManager;
 
     if (fontManagerFind(font, &fontManager)) {
-        fontDrawText = fontManager->drawTextProc;
+        fontDrawTextPtr = fontManager->drawTextProc;
         fontGetLineHeight = fontManager->getLineHeightProc;
         fontGetStringWidth = fontManager->getStringWidthProc;
         fontGetCharacterWidth = fontManager->getCharacterWidthProc;
@@ -288,7 +304,7 @@ void fontSetCurrent(int font)
     }
 }
 
-// 0x4D595C
+// 0x4D595C text_font_exists
 static bool fontManagerFind(int font, FontManager** fontManagerPtr)
 {
     for (int index = 0; index < gFontManagersCount; index++) {
@@ -302,16 +318,16 @@ static bool fontManagerFind(int font, FontManager** fontManagerPtr)
     return false;
 }
 
-// 0x4D59B0
-static void textFontDrawImpl(unsigned char* buf, const char* string, int length, int pitch, int color)
+// 0x4D59B0 GNW_text_to_buf
+static void textFontDrawImpl(unsigned char* buf, const char* string, int length, int pitch, ColorWithFlags color)
 {
-    if ((color & FONT_SHADOW) != 0) {
-        color &= ~FONT_SHADOW;
-        fontDrawText(buf + pitch + 1, string, length, pitch, _colorTable[0]);
+    if ((color & DRAW_TEXT_FLAG_SHADOWED) != 0) {
+        color &= ~DRAW_TEXT_FLAG_SHADOWED;
+        fontDrawText(buf + pitch + 1, string, length, pitch, COLOR_BLACK);
     }
 
     int monospacedCharacterWidth;
-    if ((color & FONT_MONO) != 0) {
+    if ((color & DRAW_TEXT_FLAG_MONOSPACED) != 0) {
         monospacedCharacterWidth = fontGetMonospacedCharacterWidth();
     }
 
@@ -322,7 +338,7 @@ static void textFontDrawImpl(unsigned char* buf, const char* string, int length,
             TextFontGlyph* glyph = &(gCurrentTextFontDescriptor->glyphs[ch & 0xFF]);
 
             unsigned char* end;
-            if ((color & FONT_MONO) != 0) {
+            if ((color & DRAW_TEXT_FLAG_MONOSPACED) != 0) {
                 end = ptr + monospacedCharacterWidth;
                 ptr += (monospacedCharacterWidth - gCurrentTextFontDescriptor->letterSpacing - glyph->width) / 2;
             } else {
@@ -343,7 +359,7 @@ static void textFontDrawImpl(unsigned char* buf, const char* string, int length,
                     }
 
                     if ((*glyphData & bits) != 0) {
-                        *ptr = color & 0xFF;
+                        *ptr = color & COLOR_LAST;
                     }
 
                     bits >>= 1;
@@ -357,23 +373,23 @@ static void textFontDrawImpl(unsigned char* buf, const char* string, int length,
         }
     }
 
-    if ((color & FONT_UNDERLINE) != 0) {
+    if ((color & DRAW_TEXT_FLAG_UNDERLINED) != 0) {
         // TODO: Probably additional -1 present, check.
         int length = ptr - buf;
         unsigned char* underlinePtr = buf + pitch * (gCurrentTextFontDescriptor->lineHeight - 1);
         for (int pix = 0; pix < length; pix++) {
-            *underlinePtr++ = color & 0xFF;
+            *underlinePtr++ = color & COLOR_LAST;
         }
     }
 }
 
-// 0x4D5B54
+// 0x4D5B54 GNW_text_height
 static int textFontGetLineHeightImpl()
 {
     return gCurrentTextFontDescriptor->lineHeight;
 }
 
-// 0x4D5B60
+// 0x4D5B60 GNW_text_width
 static int textFontGeStringWidthImpl(const char* string)
 {
     int width = 0;
@@ -389,31 +405,31 @@ static int textFontGeStringWidthImpl(const char* string)
     return width;
 }
 
-// 0x4D5BA4
+// 0x4D5BA4 GNW_text_char_width
 static int textFontGetCharacterWidthImpl(int ch)
 {
     return gCurrentTextFontDescriptor->glyphs[ch & 0xFF].width;
 }
 
-// 0x4D5BB8
+// 0x4D5BB8 GNW_text_mono_width
 static int textFontGetMonospacedStringWidthImpl(const char* string)
 {
     return fontGetMonospacedCharacterWidth() * strlen(string);
 }
 
-// 0x4D5BD8
+// 0x4D5BD8 GNW_text_spacing
 static int textFontGetLetterSpacingImpl()
 {
     return gCurrentTextFontDescriptor->letterSpacing;
 }
 
-// 0x4D5BE4
+// 0x4D5BE4 GNW_text_size
 static int textFontGetBufferSizeImpl(const char* string)
 {
     return fontGetStringWidth(string) * fontGetLineHeight();
 }
 
-// 0x4D5BF8
+// 0x4D5BF8 GNW_text_max
 static int textFontGetMonospacedCharacterWidthImpl()
 {
     int width = 0;
@@ -426,6 +442,17 @@ static int textFontGetMonospacedCharacterWidthImpl()
     }
 
     return width + gCurrentTextFontDescriptor->letterSpacing;
+}
+
+void fontDrawText2D(const Buffer2D& dest, int xPos, int yPos, const char* string, int length, ColorWithFlags color)
+{
+    assert(dest.data != nullptr && dest.width > 0 && dest.height > 0);
+    assert(xPos >= 0 && xPos < dest.width && yPos >= 0 && yPos < dest.height && length >= 0 && length < dest.width - xPos);
+
+    xPos = std::clamp(xPos, 0, dest.width - 1);
+    yPos = std::clamp(yPos, 0, dest.height - 1);
+    length = std::clamp(length, 0, dest.width - xPos);
+    fontDrawText(dest.data + dest.width * yPos + xPos, string, length, dest.width, color);
 }
 
 } // namespace fallout

@@ -122,6 +122,15 @@ unsigned int inputReplayGetIteration()
     return gIteration;
 }
 
+bool inputReplayIsReplaying()
+{
+    if (!gInitialized) {
+        inputReplayInit();
+    }
+
+    return gMode == ReplayMode::kReplay;
+}
+
 bool inputReplayOverrideMouse(MouseData* data)
 {
     if (!gInitialized) {

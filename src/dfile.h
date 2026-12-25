@@ -9,17 +9,51 @@
 
 namespace fallout {
 
+enum class DBaseFormat : int {
+    DAT = 0,
+    ZIP = 1,
+};
+
+enum class DBaseErrorFlags : unsigned int {
+    None = 0,
+    Empty = 2,
+    Descriptors = 4,
+    Zip64 = 8,
+    Encrypted = 16,
+    MultiDisk = 32,
+    UnsupportedMethod = 64,
+};
+
+constexpr inline DBaseErrorFlags operator&(DBaseErrorFlags lhs, DBaseErrorFlags rhs)
+{
+    return static_cast<DBaseErrorFlags>(static_cast<unsigned int>(lhs) & static_cast<unsigned int>(rhs));
+}
+
+constexpr inline DBaseErrorFlags operator|(DBaseErrorFlags lhs, DBaseErrorFlags rhs)
+{
+    return static_cast<DBaseErrorFlags>(static_cast<unsigned int>(lhs) | static_cast<unsigned int>(rhs));
+}
+
+inline DBaseErrorFlags& operator|=(DBaseErrorFlags& lhs, DBaseErrorFlags rhs)
+{
+    lhs = lhs | rhs;
+    return lhs;
+}
+
 typedef struct DBase DBase;
 typedef struct DBaseEntry DBaseEntry;
 typedef struct DFile DFile;
 
-// A representation of .DAT file.
+// A representation of .DAT or .ZIP file.
 typedef struct DBase {
-    // The path of .DAT file that this structure represents.
+    // The path of archive file that this structure represents.
     char* path;
 
     // The offset to the beginning of data section of .DAT file.
     int dataOffset;
+
+    // The format of this archive.
+    DBaseFormat format;
 
     // The number of entries.
     int entriesLength;
@@ -110,7 +144,8 @@ typedef struct DFileFindData {
     int index;
 } DFileFindData;
 
-DBase* dbaseOpen(const char* filename);
+// Reads DAT or ZIP file header and table of entries.
+DBase* dbaseOpen(const char* filename, DBaseErrorFlags* errorFlags = nullptr);
 bool dbaseClose(DBase* dbase);
 bool dbaseFindFirstEntry(DBase* dbase, DFileFindData* findFileData, const char* pattern);
 bool dbaseFindNextEntry(DBase* dbase, DFileFindData* findFileData);

@@ -27,9 +27,10 @@ saves. Every player runs a client that shows that shared world and sends what th
 Several people, one persistent game, each with their own character, and the world keeps
 going while someone is away.
 
-Built on [Fallout 2 Community Edition](https://github.com/alexbatalov/fallout2-ce), derived
-from [Cahb/fallout2-ce-coop](https://github.com/Cahb/fallout2-ce-coop) v0.4, and developed
-here as its own project. No game files are included: bring your own Fallout 2 (Steam or GOG,
+Built on [Fallout 2 Community Edition](https://github.com/fallout2-ce/fallout2-ce) (the
+continued version of [alexbatalov/fallout2-ce](https://github.com/alexbatalov/fallout2-ce)),
+derived from [Cahb/fallout2-ce-coop](https://github.com/Cahb/fallout2-ce-coop) v0.4, and
+developed here as its own project. No game files are included: bring your own Fallout 2 (Steam or GOG,
 US 1.02d). Licence: Sustainable Use (non-commercial), inherited from Fallout 2 Community
 Edition.
 
@@ -48,6 +49,7 @@ Edition.
 | **You need** | Your own Fallout 2 (Steam or GOG, US 1.02d) and Windows 10 or 11, 64-bit |
 | **Host runs** | `f2_server.exe`, a dedicated server that owns the world |
 | **Everyone runs** | `fallout2-ce.exe`, the client that joins it |
+| **Big mods** | Restoration Project, Fallout Et Tu and Fallout Sonora load, new in 2.0 and [not played through yet](#known-limits) |
 | **Over the internet** | Through a VPN such as ZeroTier; nothing is exposed to the open internet |
 
 </div>
@@ -55,10 +57,12 @@ Edition.
 ## Download
 
 **[Latest release](https://github.com/gusmarcum/fallout2-coop/releases/latest)**: a zip with
-`f2_server.exe`, `fallout2-ce.exe`, the two launchers `start-server.cmd` and `join.cmd`, this
-README, the licence and a quick-start note. The two exes are also attached loose for people
-who only need the client.
+`f2_server.exe`, `fallout2-ce.exe`, the engine's own data file `ce.dat`, the two launchers
+`start-server.cmd` and `join.cmd`, this README, the licence and a quick-start note.
 
+- Updating from 1.4.3 or older: extract the whole zip over the old files, because `ce.dat` is
+  new and the game needs it. Everybody has to update at the same time. Your saves load, but
+  copy your world folder first anyway.
 - Windows 10 or 11, 64-bit. Both exes are statically linked; there is nothing else to install.
 - You need your own Fallout 2 (Steam or GOG, US 1.02d). The server and every client must have
   identical game data, and they must all run the same release of this project.
@@ -241,7 +245,8 @@ names the stuck animation.
 scenarios that replay fixed inputs and compare the resulting world state byte for byte, only
 ran on Linux. Headless probes now run on Windows: exempt from the single-instance locks,
 deterministic (the RNG seed no longer comes from the wall clock), and blessed against a
-Windows result set. Every commit in this repository passes both suites, and CI builds the two
+Windows result set. Every commit up to v1.4.3 passes both suites (see [Testing](#testing) for
+2.0), and CI builds the two
 shipped binaries with the same MSYS2 toolchain and flags on every push. Each feature also
 ships with a headless proof script under [`tools/`](tools) that drives a sandbox server with
 fake clients: trade and death, quicksave, armor perks, the parked body, inventory, party
@@ -255,7 +260,7 @@ experience.
    is the world; its `data\SAVEGAME` holds the co-op saves.
 2. Extract the release zip into that folder, next to `master.dat`.
 3. Double-click `start-server.cmd`. It lists the saves in the world. The first time, press
-   Enter to start a new game at the Temple of Trials; after that, Enter continues the newest
+   Enter to start a new game; after that, Enter continues the newest
    co-op save (slots 11 to 15 are the rotating autosaves, 16 the quicksave). Type a slot
    number to load a different one, or `NEW` to start over.
 4. Double-click `join.cmd`, pick your character name, and leave the address empty.
@@ -276,6 +281,17 @@ A VPN such as ZeroTier is the recommended way to play over the internet. Do not 
 game port (9300) to the internet: the wire has no authentication. If a friend cannot
 connect, check that Windows Firewall on the host allows `f2_server.exe`. The client reads
 `fallout2.cfg` from the folder the exe is in, so keep it next to the game files.
+
+**With a big mod.** Install the mod the way its own readme says, in the folder that is to be
+the co-op world, and check that it starts without co-op. Then extract the release zip into
+that folder and go on from step 3. Everybody needs the same mod, the same version, installed
+the same way.
+
+- *Restoration Project* (RPU 2.4.34): nothing else to do.
+- *Fallout Et Tu* (2.0): the folder is `Fallout1in2`, not the Fallout 2 folder around it. A new
+  game starts at Vault 13. Let the zip's `ce.dat` replace the one that comes with the mod.
+- *Fallout Sonora* (English 1.16.4): also copy what is in the zip's `extras\sonora` into the
+  folder. It holds the start date, which the mod keeps in a file only its own engine reads.
 
 **What the launchers set.** `start-server.cmd` runs `f2_server.exe` with the game port on
 9300, real-time pace, an autosave every five minutes and keepalive on, and leaves the admin
@@ -392,7 +408,9 @@ F2_GOLDEN_DIR=$PWD/tests/golden/legacy-win  tests/golden/run_golden.sh
 Copy the client exe into the game folder first: it reads its config from its own directory,
 and the Windows goldens were blessed on Hard difficulty. The Windows result sets live in
 `tests/golden/server-win` and `legacy-win`; the Linux sets are the checked-in default. Both
-suites pass on every commit of this repository.
+suites passed on every commit up to v1.4.3. They have not been recorded again for the engine
+under 2.0, which rolls its dice in another order, so no scenario matches word for word there.
+2.0 was checked with the proof scripts (`tools/release_proofs.py`) and by walking the maps.
 
 ## Known limits
 
@@ -401,8 +419,17 @@ suites pass on every commit of this repository.
 - The world is one map at a time; players travel together.
 - A companion's recruiter is not stored in saves; after a load they follow the nearest player
   until re-recruited.
-- The Restoration Project and other sfall hook-script mods are not supported: hook scripts do
-  not run in this engine. Server and every client must have identical game data.
+- Server and every client must have identical game data, mods included.
+- The Restoration Project (2.4.34) loads and runs: two automated players have been on each of
+  its maps, and its scripts run on the server. Nobody has played it from start to finish in
+  co-op yet, so expect rough edges in its quests. Its party-order hotkeys do nothing in
+  co-op, and neither do its faster robe animation for Goris and faster walk for a few
+  characters.
+- Fallout Et Tu (2.0) and Fallout Sonora load and run the same way: two automated players
+  have been on each of their maps, and through Et Tu's ending. Nobody has played either one
+  through in co-op. In Et Tu these do nothing yet: typing a question under "Tell me about",
+  the car's hotkey, the motion scanner's marks on the automap, the countdown picture in the
+  Pip-Boy. Other sfall mods have not been tried.
 
 ## More documentation
 
@@ -435,7 +462,9 @@ Reports from real play sessions help just as much: open an
 ## Credits
 
 - [Fallout 2 Community Edition](https://github.com/alexbatalov/fallout2-ce) by Alexander Batalov
-  and contributors: the engine.
+  and contributors: the engine. This version is built on its continuation,
+  [fallout2-ce/fallout2-ce](https://github.com/fallout2-ce/fallout2-ce), whose contributors
+  added most of the sfall support that lets the big mods run.
 - [Cahb/fallout2-ce-coop](https://github.com/Cahb/fallout2-ce-coop): the dedicated server, the
   network client and the wire protocol this project is derived from.
 - Fallout 2 is the work of Black Isle Studios and Interplay.

@@ -1,14 +1,18 @@
 #include "elevator.h"
 
-#include <ctype.h>
 #include <string.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <string_view>
+
+#include <SDL.h>
 
 #include "art.h"
 #include "cycle.h"
+#include "dbox.h"
 #include "debug.h"
-#include "delay.h"
 #include "draw.h"
 #include "game_mouse.h"
 #include "game_sound.h"
@@ -18,10 +22,14 @@
 #include "kb.h"
 #include "map.h"
 #include "pipboy.h"
+#include "scheduler.h"
 #include "scripts.h"
+#include "settings.h"
 #include "sfall_config.h"
 #include "svga.h"
+#include "touch.h"
 #include "window_manager.h"
+#include "worldmap.h"
 
 namespace fallout {
 
@@ -40,56 +48,53 @@ typedef enum ElevatorFrm {
 } ElevatorFrm;
 
 typedef struct ElevatorBackground {
-    int backgroundFrmId;
-    int panelFrmId;
+    InterfaceFrameId backgroundFrmId;
+    InterfaceFrameId panelFrmId;
 } ElevatorBackground;
-
 
 static int elevatorWindowInit(int elevator);
 static void elevatorWindowFree();
 static int elevatorGetLevelFromKeyCode(int elevator, int keyCode);
 
-// 0x43E950
-static const int gElevatorFrmIds[ELEVATOR_FRM_COUNT] = {
-    141, // ebut_in.frm - map elevator screen
-    142, // ebut_out.frm - map elevator screen
-    149, // gaj000.frm - map elevator screen
+// 0x43E950 grph_id_2
+static constexpr InterfaceFrmId kElevatorFrmIds[ELEVATOR_FRM_COUNT] = {
+    InterfaceFrameId::MapElevatorButtonIn,
+    InterfaceFrameId::MapElevatorButtonOut,
+    InterfaceFrameId::MapElevatorGaj000,
 };
 
-// 0x43E95C
-static ElevatorBackground gElevatorBackgrounds[ELEVATORS_MAX] = {
-    { 143, -1 },
-    { 143, 150 },
-    { 144, -1 },
-    { 144, 145 },
-    { 146, -1 },
-    { 146, 147 },
-    { 146, -1 },
-    { 146, 151 },
-    { 148, -1 },
-    { 146, -1 },
-    { 146, -1 },
-    { 146, 147 },
-    { 388, -1 },
-    { 143, 150 },
-    { 148, -1 },
-    { 148, -1 },
-    { 148, -1 },
-    { 143, 150 },
-    { 143, 150 },
-    { 143, 150 },
-    { 143, 150 },
-    { 143, 150 },
-    { 143, 150 },
-    { 143, 150 },
-};
-
-
+// 0x43E95C intotal
+static constexpr std::array<ElevatorBackground, ELEVATORS_MAX> defaultElevatorBackgrounds = { {
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorMast1, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorMast1, InterfaceFrameId::MapElevatorMast2 },
+    { InterfaceFrameId::MapElevatorMil1, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorMil1, InterfaceFrameId::MapElevatorMil2 },
+    { InterfaceFrameId::MapElevatorMil1, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorMil1, InterfaceFrameId::MapElevatorMil3 },
+    { InterfaceFrameId::MapElevatorVault, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorMil1, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorMil1, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorMil1, InterfaceFrameId::MapElevatorMil2 },
+    { InterfaceFrameId::MapElevatorSierraBase, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorVault, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorVault, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorVault, InterfaceFrameId::Invalid },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+    { InterfaceFrameId::MapElevatorBos, InterfaceFrameId::MapElevatorBos2 },
+} };
 
 // NOTE: These values are also used as key bindings.
 //
-// 0x43EEFC
-static char gElevatorLevelLabels[ELEVATORS_MAX][ELEVATOR_LEVEL_MAX] = {
+// 0x43EEFC keytable
+static constexpr std::array<std::array<char, ELEVATOR_LEVEL_MAX>, ELEVATORS_MAX> defaultElevatorLevelLabels = { {
     { '1', '2', '3', '4' },
     { 'G', '1', '\0', '\0' },
     { '1', '2', '3', '\0' },
@@ -114,9 +119,12 @@ static char gElevatorLevelLabels[ELEVATORS_MAX][ELEVATOR_LEVEL_MAX] = {
     { '1', '2', '\0', '\0' },
     { '1', '2', '\0', '\0' },
     { '1', '2', '\0', '\0' },
-};
+} };
 
-// 0x51862C
+static auto gElevatorBackgrounds = defaultElevatorBackgrounds;
+static auto gElevatorLevelLabels = defaultElevatorLevelLabels;
+
+// 0x51862C sfxtable
 static const char* gElevatorSoundEffects[ELEVATOR_LEVEL_MAX - 1][ELEVATOR_LEVEL_MAX] = {
     {
         "ELV1_1",
@@ -138,49 +146,43 @@ static const char* gElevatorSoundEffects[ELEVATOR_LEVEL_MAX - 1][ELEVATOR_LEVEL_
     },
 };
 
-// 0x570A54
+// 0x570A54 elev_win
 static int gElevatorWindow;
 
-// 0x570A6C
+// 0x570A6C win_buf_2
 static unsigned char* gElevatorWindowBuffer;
 
-// 0x570A70
+// 0x570A70 bk_enable_2
 static bool gElevatorWindowIsoWasEnabled;
-static bool gElevatorWindowScriptsWereEnabled;
 
 static FrmImage _elevatorFrmImages[ELEVATOR_FRM_COUNT];
 static FrmImage _elevatorBackgroundFrmImage;
 static FrmImage _elevatorPanelFrmImage;
 
+static bool gElevatorWindowScriptsWereEnabled;
 
-// Presents elevator dialog for player to pick a desired level.
-//
-// 0x43EF5C
-int elevatorSelectLevel(int elevator, int* mapPtr, int* elevationPtr, int* tilePtr)
+static float elevatorAdvanceGauge(float position, float target, float step)
 {
-    int startLevel = elevatorResolveStartLevel(elevator, *mapPtr, *elevationPtr);
-    int level = elevatorPickLevel(elevator, startLevel);
-    if (level < 0) {
-        return level == -2 ? -1 : 0; // -2 = could not open the screen; -1 = escaped
-    }
-
-    elevatorResolveDestination(elevator, level, mapPtr, elevationPtr, tilePtr);
-
-    return 0;
+    // Snap to the destination before drawing when the final step crosses it.
+    return step < 0.0f ? std::max(position + step, target) : std::min(position + step, target);
 }
 
-// THE PICKER, split out of elevatorSelectLevel so the co-op client can ask "which
-// button did the player press" WITHOUT resolving what that button means.
-//
-// ►► That separation is the trust boundary (elevator.h): in co-op the server owns the
-// destination table and resolves the level itself, so this returns a LEVEL INDEX and
-// nothing else. Returns -1 if the player escaped, -2 if the screen could not open.
-//
-// The gauge animation stays — it is local, already written, and it is what makes the
-// ride read as a ride. The RIDE itself is instant either way.
+// Presents elevator dialog for player to pick a desired level. Returns the button
+// index, -1 when escaped, -2 when the screen could not open.
 int elevatorPickLevel(int elevator, int startLevel)
 {
     if (elevator < 0 || elevator >= ELEVATORS_MAX) {
+        return -2;
+    }
+
+    if (elevatorLevelCount(elevator) < 2 || elevatorLevelCount(elevator) > ELEVATOR_LEVEL_MAX) {
+        char message[80];
+        snprintf(message, sizeof(message), "Elevator type %d not found.", elevator);
+        const char* body = "Check configuration";
+        showDialogBox(message, &body, 1, 192, 135, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::Large);
+        debugPrint("\nElevator select: invalid button count type=%d buttonCount=%d",
+            elevator,
+            elevatorLevelCount(elevator));
         return -2;
     }
 
@@ -189,15 +191,16 @@ int elevatorPickLevel(int elevator, int startLevel)
         return -2;
     }
 
-    int elevationValue = startLevel;
-    int* elevationPtr = &elevationValue;
+    touch_set_touchscreen_mode(true);
 
-    debugPrint("\n the start elev level %d\n", *elevationPtr);
+    int elevationValue = std::clamp(startLevel, 0, elevatorLevelCount(elevator) - 1);
 
-    int v18 = (_elevatorFrmImages[ELEVATOR_FRM_GAUGE].getWidth() * _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getHeight()) / 13;
-    float v42 = 12.0f / (float)(elevatorLevelCount(elevator) - 1);
+    debugPrint("\n the start elev level %d\n", elevationValue);
+
+    int gaugeSliceSize = (_elevatorFrmImages[ELEVATOR_FRM_GAUGE].getWidth() * _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getHeight()) / 13;
+    float gaugeUnitsPerLevel = 12.0f / (float)(elevatorLevelCount(elevator) - 1);
     blitBufferToBuffer(
-        _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getData() + v18 * (int)((float)(*elevationPtr) * v42),
+        _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getData() + gaugeSliceSize * (int)((float)(elevationValue) * gaugeUnitsPerLevel),
         _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getWidth(),
         _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getHeight() / 13,
         _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getWidth(),
@@ -206,16 +209,16 @@ int elevatorPickLevel(int elevator, int startLevel)
     windowRefresh(gElevatorWindow);
 
     bool done = false;
+    bool skipGauge = false;
     int keyCode;
     while (!done) {
-        sharedFpsLimiter.mark();
-
         keyCode = inputGetInput();
         if (keyCode == KEY_ESCAPE) {
+            skipGauge = true;
             done = true;
         }
 
-        if (keyCode >= 500 && keyCode < 504) {
+        if (keyCode >= 500 && keyCode < 500 + elevatorLevelCount(elevator)) {
             done = true;
         }
 
@@ -227,38 +230,35 @@ int elevatorPickLevel(int elevator, int startLevel)
             }
         }
 
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
 
-    if (keyCode != KEY_ESCAPE) {
+    if (!skipGauge) {
         keyCode -= 500;
 
-        if (*elevationPtr != keyCode) {
-            float v43 = (float)(elevatorLevelCount(elevator) - 1) / 12.0f;
+        if (elevationValue != keyCode) {
+            float levelStep = (float)(elevatorLevelCount(elevator) - 1) / 12.0f;
 
-            unsigned int delay = (unsigned int)(v43 * 276.92307);
+            const auto delay = static_cast<unsigned int>(std::max(static_cast<int>(levelStep * 276.92307f / settings.ui.anim_speed), 1));
 
-            if (keyCode < *elevationPtr) {
-                v43 = -v43;
+            if (keyCode < elevationValue) {
+                levelStep = -levelStep;
             }
 
-            int numberOfLevelsTravelled = keyCode - *elevationPtr;
+            int numberOfLevelsTravelled = keyCode - elevationValue;
             if (numberOfLevelsTravelled < 0) {
                 numberOfLevelsTravelled = -numberOfLevelsTravelled;
             }
 
             soundPlayFile(gElevatorSoundEffects[elevatorLevelCount(elevator) - 2][numberOfLevelsTravelled]);
 
-            float v41 = (float)keyCode * v42;
-            float v44 = (float)(*elevationPtr) * v42;
+            float targetGaugePosition = (float)keyCode * gaugeUnitsPerLevel;
+            float currentGaugePosition = (float)(elevationValue) * gaugeUnitsPerLevel;
             do {
-                sharedFpsLimiter.mark();
-
                 unsigned int tick = getTicks();
-                v44 += v43;
+                currentGaugePosition = elevatorAdvanceGauge(currentGaugePosition, targetGaugePosition, levelStep);
                 blitBufferToBuffer(
-                    _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getData() + v18 * (int)v44,
+                    _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getData() + gaugeSliceSize * (int)currentGaugePosition,
                     _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getWidth(),
                     _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getHeight() / 13,
                     _elevatorFrmImages[ELEVATOR_FRM_GAUGE].getWidth(),
@@ -267,22 +267,56 @@ int elevatorPickLevel(int elevator, int startLevel)
 
                 windowRefresh(gElevatorWindow);
 
-                delay_ms(delay - (getTicks() - tick));
+                _GNW95_process_message();
+                const auto elapsed = getTicks() - tick;
+                if (elapsed < delay) {
+                    scheduler.presentFor(std::chrono::milliseconds(delay - elapsed));
+                }
+                _GNW95_process_message();
 
-                renderPresent();
-                sharedFpsLimiter.throttle();
-            } while ((v43 <= 0.0 || v44 < v41) && (v43 > 0.0 || v44 > v41));
+                scheduler.finishUpdate();
+            } while (currentGaugePosition != targetGaugePosition);
 
             inputPauseForTocks(200);
         }
     }
 
     elevatorWindowFree();
+    touch_set_touchscreen_mode(false);
 
-    return keyCode != KEY_ESCAPE ? keyCode : -1;
+    if (skipGauge || keyCode < 0 || keyCode >= elevatorLevelCount(elevator)) {
+        return -1;
+    }
+
+    return keyCode;
 }
 
-// 0x43F324
+// 0x43EF5C elevator_select
+int elevatorSelectLevel(int elevator, int* mapPtr, int* elevationPtr, int* tilePtr)
+{
+    int startLevel = 0;
+    if (elevator >= 0 && elevator < ELEVATORS_MAX) {
+        startLevel = elevatorResolveStartLevel(elevator, *mapPtr, *elevationPtr);
+    }
+
+    int level = elevatorPickLevel(elevator, startLevel);
+    if (level == -2) {
+        return -1;
+    }
+
+    // Escape takes the exit on the current floor, when there is one.
+    if (level < 0) {
+        level = elevatorFindExitLevel(elevator, *mapPtr, gElevation);
+    }
+
+    if (level >= 0) {
+        elevatorResolveDestination(elevator, level, mapPtr, elevationPtr, tilePtr);
+    }
+
+    return 0;
+}
+
+// 0x43F324 elevator_start
 static int elevatorWindowInit(int elevator)
 {
     gElevatorWindowIsoWasEnabled = isoDisable();
@@ -297,8 +331,7 @@ static int elevatorWindowInit(int elevator)
 
     int index;
     for (index = 0; index < ELEVATOR_FRM_COUNT; index++) {
-        int fid = buildFid(OBJ_TYPE_INTERFACE, gElevatorFrmIds[index], 0, 0, 0);
-        if (!_elevatorFrmImages[index].lock(fid)) {
+        if (!_elevatorFrmImages[index].lock(kElevatorFrmIds[index])) {
             break;
         }
     }
@@ -320,11 +353,11 @@ static int elevatorWindowInit(int elevator)
     const ElevatorBackground* elevatorBackground = &(gElevatorBackgrounds[elevator]);
     bool backgroundsLoaded = true;
 
-    int backgroundFid = buildFid(OBJ_TYPE_INTERFACE, elevatorBackground->backgroundFrmId, 0, 0, 0);
-    if (_elevatorBackgroundFrmImage.lock(backgroundFid)) {
-        if (elevatorBackground->panelFrmId != -1) {
-            int panelFid = buildFid(OBJ_TYPE_INTERFACE, elevatorBackground->panelFrmId, 0, 0, 0);
-            if (!_elevatorPanelFrmImage.lock(panelFid)) {
+    const InterfaceFrmId backgroundFrmId = elevatorBackground->backgroundFrmId;
+    if (_elevatorBackgroundFrmImage.lock(backgroundFrmId)) {
+        if (elevatorBackground->panelFrmId != InterfaceFrameId::Invalid) {
+            const InterfaceFrmId panelFrmId = elevatorBackground->panelFrmId;
+            if (!_elevatorPanelFrmImage.lock(panelFrmId)) {
                 backgroundsLoaded = false;
             }
         }
@@ -356,7 +389,7 @@ static int elevatorWindowInit(int elevator)
         elevatorWindowY,
         _elevatorBackgroundFrmImage.getWidth(),
         _elevatorBackgroundFrmImage.getHeight(),
-        256,
+        static_cast<ColorWithFlags>(256),
         WINDOW_MODAL | WINDOW_DONT_MOVE_TOP);
     if (gElevatorWindow == -1) {
         _elevatorBackgroundFrmImage.unlock();
@@ -376,14 +409,14 @@ static int elevatorWindowInit(int elevator)
     }
 
     gElevatorWindowBuffer = windowGetBuffer(gElevatorWindow);
-    memcpy(gElevatorWindowBuffer, _elevatorBackgroundFrmImage.getData(), _elevatorBackgroundFrmImage.getWidth() * _elevatorBackgroundFrmImage.getHeight());
+    memcpy(gElevatorWindowBuffer, _elevatorBackgroundFrmImage.getData(), static_cast<size_t>(_elevatorBackgroundFrmImage.getWidth()) * _elevatorBackgroundFrmImage.getHeight());
 
     if (_elevatorPanelFrmImage.isLocked()) {
         blitBufferToBuffer(_elevatorPanelFrmImage.getData(),
             _elevatorPanelFrmImage.getWidth(),
             _elevatorPanelFrmImage.getHeight(),
             _elevatorPanelFrmImage.getWidth(),
-            gElevatorWindowBuffer + _elevatorBackgroundFrmImage.getWidth() * (_elevatorBackgroundFrmImage.getHeight() - _elevatorPanelFrmImage.getHeight()),
+            gElevatorWindowBuffer + static_cast<size_t>(_elevatorBackgroundFrmImage.getWidth()) * (_elevatorBackgroundFrmImage.getHeight() - _elevatorPanelFrmImage.getHeight()),
             _elevatorBackgroundFrmImage.getWidth());
     }
 
@@ -411,7 +444,7 @@ static int elevatorWindowInit(int elevator)
     return 0;
 }
 
-// 0x43F6D0
+// 0x43F6D0 elevator_end
 static void elevatorWindowFree()
 {
     windowDestroy(gElevatorWindow);
@@ -438,74 +471,126 @@ static void elevatorWindowFree()
     gameMouseSetCursor(MOUSE_CURSOR_ARROW);
 }
 
-// 0x43F73C
+// 0x43F73C Check4Keys
 static int elevatorGetLevelFromKeyCode(int elevator, int keyCode)
 {
-    // TODO: Check if result is really unused?
-    toupper(keyCode);
+    if (keyCode <= KEY_SPACE || keyCode > KEY_TILDE) {
+        return 0;
+    }
 
+    int shortcut = SDL_toupper(keyCode);
     for (int index = 0; index < ELEVATOR_LEVEL_MAX; index++) {
         char c = gElevatorLevelLabels[elevator][index];
         if (c == '\0') {
             break;
         }
 
-        if (c == (char)(keyCode & 0xFF)) {
+        if (c == shortcut) {
             return index + 1;
         }
     }
     return 0;
 }
 
-// The ART half of the sfall elevators.ini override; elevatorsDataInit()
-// (elevator_data.cc, f2_core) owns the level count and the destination table, and
-// is called from here so the one existing call site still initialises both halves.
-// The server calls the data half directly.
+static void elevatorLoadButtonKeys(Config* config, const char* section, int buttonCount, std::array<char, ELEVATOR_LEVEL_MAX>& labels)
+{
+    char* value;
+    if (!configGetString(config, section, "ButtonKeys", &value)) {
+        return;
+    }
+
+    std::string_view keys(value);
+    int keyCount = keys.empty() ? 0 : 1 + static_cast<int>(std::count(keys.begin(), keys.end(), ','));
+    if (keyCount != buttonCount) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+            "Elevator [%s]: ignoring ButtonKeys with %d entries, expected %d for the configured levels.",
+            section, keyCount, buttonCount);
+        return;
+    }
+
+    std::array<char, ELEVATOR_LEVEL_MAX> shortcuts {};
+    for (int index = 0; index < keyCount; index++) {
+        auto comma = keys.find(',');
+        auto key = keys.substr(0, comma);
+        keys.remove_prefix(comma == std::string_view::npos ? keys.size() : comma + 1);
+
+        auto first = key.find_first_not_of(" \t");
+        if (first == std::string_view::npos || first != key.find_last_not_of(" \t")
+            || key[first] <= KEY_SPACE || key[first] > KEY_TILDE) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                "Elevator [%s]: ignoring ButtonKeys because each button needs a printable character.",
+                section);
+            return;
+        }
+
+        char shortcut = static_cast<char>(SDL_toupper(key[first]));
+        if (std::find(shortcuts.begin(), shortcuts.begin() + index, shortcut) != shortcuts.begin() + index) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                "Elevator [%s]: ignoring ButtonKeys because '%c' is assigned to more than one button.",
+                section, shortcut);
+            return;
+        }
+        shortcuts[index] = shortcut;
+    }
+    labels = shortcuts;
+}
+
+static void elevatorsLoadConfig(Config* elevatorsConfig)
+{
+    gElevatorBackgrounds = defaultElevatorBackgrounds;
+    gElevatorLevelLabels = defaultElevatorLevelLabels;
+    if (elevatorsConfig == nullptr) {
+        return;
+    }
+
+    auto configuredBackgrounds = defaultElevatorBackgrounds;
+    auto configuredLevelLabels = defaultElevatorLevelLabels;
+    char sectionKey[4];
+    int imageTypes[ELEVATORS_MAX];
+    for (int index = 0; index < ELEVATORS_MAX; index++) {
+        snprintf(sectionKey, sizeof(sectionKey), "%d", index);
+
+        int type = index < ELEVATOR_COUNT ? index : 0;
+        configGetInt(elevatorsConfig, sectionKey, "Image", &type);
+        type = std::clamp(type, 0, ELEVATORS_MAX - 1);
+        imageTypes[index] = type;
+
+        if (index >= ELEVATOR_COUNT) {
+            elevatorLoadButtonKeys(elevatorsConfig, sectionKey, elevatorConfiguredLevelCount(index), configuredLevelLabels[index]);
+        }
+
+        configGetEnum<InterfaceFrameId>(elevatorsConfig, sectionKey, "MainFrm", &(configuredBackgrounds[index].backgroundFrmId));
+        configGetEnum<InterfaceFrameId>(elevatorsConfig, sectionKey, "ButtonsFrm", &(configuredBackgrounds[index].panelFrmId));
+    }
+
+    // Resolve Image from definitions, without following the target's Image.
+    for (int index = 0; index < ELEVATORS_MAX; index++) {
+        int type = imageTypes[index];
+        gElevatorBackgrounds[index] = configuredBackgrounds[type];
+        gElevatorLevelLabels[index] = configuredLevelLabels[type];
+    }
+}
+
 void elevatorsInit()
 {
     elevatorsDataInit();
 
-    char* elevatorsFileName;
+    char* elevatorsFileName = nullptr;
     configGetString(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_ELEVATORS_FILE_KEY, &elevatorsFileName);
-    if (elevatorsFileName != nullptr && *elevatorsFileName == '\0') {
-        elevatorsFileName = nullptr;
+    if (elevatorsFileName == nullptr || *elevatorsFileName == '\0') {
+        debugPrint("\nElevators init: no ElevatorsFile configured, custom elevators disabled");
+        elevatorsLoadConfig(nullptr);
+        return;
     }
 
-    if (elevatorsFileName != nullptr) {
-        Config elevatorsConfig;
-        if (configInit(&elevatorsConfig)) {
-            if (configRead(&elevatorsConfig, elevatorsFileName, false)) {
-                char sectionKey[4];
-                char key[32];
-                for (int index = 0; index < ELEVATORS_MAX; index++) {
-                    snprintf(sectionKey, sizeof(sectionKey), "%d", index);
-
-                    configGetInt(&elevatorsConfig, sectionKey, "MainFrm", &(gElevatorBackgrounds[index].backgroundFrmId));
-                    configGetInt(&elevatorsConfig, sectionKey, "ButtonsFrm", &(gElevatorBackgrounds[index].panelFrmId));
-
-                }
-
-                // NOTE: Sfall implementation is slightly different. It uses one
-                // loop and stores `type` value in a separate lookup table. This
-                // value is then used in the certain places to remap from
-                // requested elevator to the new one.
-                for (int index = 0; index < ELEVATORS_MAX; index++) {
-                    snprintf(sectionKey, sizeof(sectionKey), "%d", index);
-
-                    int type;
-                    if (configGetInt(&elevatorsConfig, sectionKey, "Image", &type)) {
-                        type = std::clamp(type, 0, ELEVATORS_MAX - 1);
-                        if (index != type) {
-                            memcpy(&(gElevatorBackgrounds[index]), &(gElevatorBackgrounds[type]), sizeof(*gElevatorBackgrounds));
-                            memcpy(&(gElevatorLevelLabels[index]), &(gElevatorLevelLabels[type]), sizeof(*gElevatorLevelLabels));
-                        }
-                    }
-                }
-            }
-
-            configFree(&elevatorsConfig);
-        }
+    ScopedConfig elevatorsConfig(elevatorsFileName, false);
+    if (!elevatorsConfig) {
+        debugPrint("\nElevators init: failed to load %s", elevatorsFileName);
+        elevatorsLoadConfig(nullptr);
+        return;
     }
+
+    elevatorsLoadConfig(elevatorsConfig.get());
 }
 
 } // namespace fallout

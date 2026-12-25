@@ -2303,6 +2303,100 @@ def prove_rotkeys():
     shutdown()
 
 
+TORN_PAPERS = (450, 451, 452)
+PASSWORD_PAPER = 453
+BEER = 124
+GVAR_ALCOHOL_ADDICT = 26
+GVAR_ENCLAVE_SENT = 730
+MAP_ENCLAVE_ENCOUNTER = 161
+
+
+def special_of(slot):
+    return dict((name, int(base)) for name, base in re.findall(r"(\w\w)  base (-?\d+), current", admin("stat %d" % slot, 0.3)))
+
+
+def prove_modscripts():
+    # Not a reported issue: sfall's global scripts (a mod's scripts\\gl_*.int) are run by the
+    # game's main loop and by its world map loop, and the server has neither. A new world
+    # never started them, and nothing ran them again after that. The Restoration Project
+    # needs them for one of its quests and for two encounters. Needs a game folder with
+    # that mod in it.
+    #
+    # Three torn papers make a password: the script looks through dude_obj's pockets, and
+    # here it is the second player who has them. Then the Enclave's patrol, which the other
+    # script forces on the party's next trip.
+    boot("arvillag.map")
+    started = re.search(r"f2_server: (\d+) of the mods' always-running scripts started", logtext())
+    fixed("a new world starts the mod's always-running scripts", started is not None,
+          started.group(0) if started else "no line in the log")
+    host, second = two_players()
+    for pid in TORN_PAPERS:
+        admin("giveto 1 %d" % pid, 0.1)
+    made = None
+    until = time.time() + 45
+    while time.time() < until and made is None:
+        made = re.search(r"pid=%d\b[^\n]*" % PASSWORD_PAPER, logtext())
+        time.sleep(0.5)
+    mark = len(logtext())
+    second.send("useitem %d" % PASSWORD_PAPER, 1.0)
+    host.send("useitem %d" % PASSWORD_PAPER, 1.0)
+    said = [t for t, _a, _c in second.console()]
+    fixed("the second player's three torn papers became the password",
+          any("password" in t.lower() for t in said) or made is not None,
+          "their console: %s; log: %s" % (said[-4:], [l[:120] for l in logtext()[mark:].splitlines() if "useitem" in l][:3]))
+
+    admin("gvar %d 1" % GVAR_ENCLAVE_SENT, 0.5)
+    mark = len(logtext())
+    admin("entermap 0", 5.0)  # map 0 in a transition is the world map
+    host.send("wmmove 320 122", 1.0)
+    entered = []
+    until = time.time() + 40
+    while time.time() < until and not entered:
+        entered = [int(n) for n in re.findall(r"\[wmsrv\] entered map=(\d+)", logtext()[mark:])]
+        time.sleep(0.5)
+    fixed("the encounter a script forces is met, and takes the party to its map",
+          entered == [MAP_ENCLAVE_ENCOUNTER], "maps entered: %s" % entered)
+    shutdown()
+
+
+def prove_moddrink():
+    # The Restoration Project's alcohol addiction takes a point of Agility and of Charisma
+    # from the player who drank and gives them back after a week. The script says dude_obj
+    # both times. With the host as dude_obj the second time, the drinker lost the points for
+    # good and the host was given two it never lost. The world is saved and loaded between.
+    boot("arvillag.map")
+    host, second = two_players()
+    before = special_of(0), special_of(1)
+    admin(NL.join(["giveto 1 %d" % BEER] * 60), 1.0)
+    addicted = False
+    for _drink in range(60):
+        second.send("useitem %d" % BEER, 0.25)
+        if _drink % 6 == 5:
+            addicted = "= 1" in admin("gvar %d" % GVAR_ALCOHOL_ADDICT, 0.1)
+            if addicted:
+                break
+    during = special_of(0), special_of(1)
+    check("the second player drank until addicted", addicted, "after %d beers" % (_drink + 1))
+    lost = lambda a, b: {name: b[name] - a[name] for name in a if b.get(name) != a[name]}
+    check("the addiction took a point of Agility and Charisma from the drinker alone",
+          lost(before[0], during[0]) == {} and lost(before[1], during[1]) == {"ch": -1, "ag": -1},
+          "host %s, drinker %s" % (lost(before[0], during[0]), lost(before[1], during[1])))
+    saved = admin("save 5", 3.0)
+    shutdown()
+    boot(None, load_slot=5)
+    host, second = two_players()
+    admin("timeskip 11520", 2.0)
+    cured = False
+    until = time.time() + 20
+    while time.time() < until and not cured:
+        cured = "= 0" in admin("gvar %d" % GVAR_ALCOHOL_ADDICT, 0.1)
+    after = special_of(0), special_of(1)
+    fixed("a week later, in the loaded world, the drinker has them back and the host is as before",
+          cured and after == before,
+          "cured %s; since the start: host %s, drinker %s; %s" % (cured, lost(before[0], after[0]), lost(before[1], after[1]), saved.strip()[:60]))
+    shutdown()
+
+
 modes = {"timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest,
          "cancel": prove_cancel, "create": prove_create, "reach": prove_reach, "retry": prove_retry,
          "lvlsfx": prove_lvlsfx, "ownline": prove_ownline, "joinfreeze": prove_joinfreeze,
@@ -2310,9 +2404,10 @@ modes = {"timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest,
          "bess": prove_bess, "bunload": prove_bunload, "gestures": prove_gestures, "pronekill": prove_pronekill, "orders": prove_orders,
          "trap": prove_trap, "orderspages": prove_orderspages, "healcap": prove_healcap,
          "deadentry": prove_deadentry, "vaultsuit": prove_vaultsuit, "horrigan": prove_horrigan,
-         "cartracks": prove_cartracks, "rotkeys": prove_rotkeys}
+         "cartracks": prove_cartracks, "rotkeys": prove_rotkeys,
+         "modscripts": prove_modscripts, "moddrink": prove_moddrink}
 try:
-    for name in (modes if what == "all" else [what]):
+    for name in ([m for m in modes if not m.startswith("mod")] if what == "all" else [what]):
         if name not in modes:
             raise SystemExit("unknown proof '%s'" % name)
         print("== " + name)

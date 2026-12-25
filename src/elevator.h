@@ -1,6 +1,7 @@
 #ifndef ELEVATOR_H
 #define ELEVATOR_H
 
+#include "enums.h"
 #include "obj_types.h"
 
 namespace fallout {
@@ -42,6 +43,10 @@ void elevatorResolveDestination(int elevator, int level, int* mapPtr, int* eleva
 // Button count — the range a level index from a client must fall inside.
 int elevatorLevelCount(int elevator);
 void elevatorsDataInit();
+// The button whose destination is this very floor, or -1.
+int elevatorFindExitLevel(int elevator, int map, int elevation);
+// ButtonCount as configured, before an Image remap (labels are sized by it).
+int elevatorConfiguredLevelCount(int elevator);
 
 // THE RIDE, shared by single-player's script-request drain and the dedicated
 // server's wire verb. Resolve the destination first (elevatorResolveDestination),

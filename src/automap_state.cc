@@ -12,18 +12,18 @@ namespace fallout {
 // by automapSaveCurrent(); this is only the small header the save file carries.
 
 // 0x41B884
-int gAutomapFlags = 0;
+AutomapFlags gAutomapFlags = AUTOMAP_NONE;
 
 // 0x41B87C
 int automapLoad(File* stream)
 {
-    return fileReadInt32(stream, &gAutomapFlags);
+    return fileReadInt32Enum<AutomapFlags>(stream, &gAutomapFlags);
 }
 
 // 0x41B898
 int automapSave(File* stream)
 {
-    return fileWriteInt32(stream, gAutomapFlags);
+    return fileWriteInt32Enum<AutomapFlags>(stream, gAutomapFlags);
 }
 
 } // namespace fallout

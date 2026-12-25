@@ -13,7 +13,8 @@ There are three ways in, smallest to largest:
 
 All binaries must run with CWD = the game dir (`FO2/`), because they read `master.dat` /
 `patch000.dat` relative to CWD. `viewer_live.sh` does the `cd` for you; the bare launches
-below assume `cd FO2` first.
+below assume `cd FO2` first. Since 2.0 that folder also needs `ce.dat`: the file from the
+release zip, or a copy of the folder `files/ce.dat` of this repository.
 
 ---
 

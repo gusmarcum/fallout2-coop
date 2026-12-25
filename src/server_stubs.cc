@@ -44,7 +44,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
+#include <SDL.h>
+#include "mainmenu.h"
+#include "map_edge.h"
+#include "script_sound.h"
+#include "skilldex.h"
+#include "tile_hires_stencil.h"
+#include "touch.h"
 #include "animation.h"
 #include "server_loop.h" // serverFeatureEnabled — features default ON for a server
 #include "object.h" // gDude — the acting player an engine-side input lock is taken for
@@ -71,7 +79,8 @@
 // "dialog-UI" stub block near the bottom of this file.
 #include "delay.h"
 #include "display_monitor.h"
-#include "fps_limiter.h"
+#include "game_speed.h"
+#include "scheduler.h"
 #include "lips.h"
 #include "game_mouse.h"
 #include "game_movie.h"
@@ -99,6 +108,9 @@
 #include "options.h"
 #include "palette.h"
 #include "pcx.h"
+#include "party_member.h"
+#include "perk.h"
+#include "stat.h"
 #include "pipboy.h"
 #include "preferences.h"
 #include "preferences_state.h"
@@ -152,7 +164,7 @@ namespace fallout {
 // reached from inside script execution, so it allocates nothing and needs no new include.
 static void serverStubHeadlessOnce(const char* symbol)
 {
-    static const char* reported[24];
+    static const char* reported[256];
     static int reportedCount = 0;
     for (int index = 0; index < reportedCount; index++) {
         if (strcmp(reported[index], symbol) == 0) {
@@ -176,7 +188,7 @@ static constexpr int kHeadlessScreenHeight = 480;
 // ---- data placeholders (globals the core names; never meaningfully read on
 // the aborting server — storage only, so the link resolves) ----
 unsigned char _cmap[768];
-unsigned char _colorTable[32768];
+Color _colorTable[COLOR_PALETTE_SIZE_15BIT];
 FontManagerGetStringWidthProc* fontGetStringWidth;
 int gCharacterEditorRemainingCharacterPoints;
 Object* gGameMouseBouncingCursor;
@@ -185,11 +197,8 @@ int gIsoWindow;
 Rect _scr_size;
 
 // ---- free-function stubs (auto-generated from the headers above) ----
-char* _colorError() { serverStubAbort("_colorError"); }
 int combatInputClient() { serverStubAbort("combatInputClient"); }
 void combatTurnRunClient() { serverStubAbort("combatTurnRunClient"); }
-int _createWindow(const char* windowName, int x, int y, int width, int height, int a6, int flags) { serverStubAbort("_createWindow"); }
-bool _deleteWindow(const char* windowName) { serverStubAbort("_deleteWindow"); }
 // Benign: the two halves of the generic dialog WIDGET's teardown (dialog.cc),
 // reached headless through _barter_end_to_talk_to — the 'T'/Talk button that
 // leaves a trade. Both are safe as no-ops because the widget itself never runs
@@ -199,20 +208,7 @@ bool _deleteWindow(const char* windowName) { serverStubAbort("_deleteWindow"); }
 // _dialogClose frees four buffers the widget allocates; headless they were never
 // allocated, so freeing nothing is the correct whole operation.
 void _dialogClose() { }
-int _dialogGetDialogDepth() { serverStubAbort("_dialogGetDialogDepth"); }
-int _dialogGetExitPoint() { serverStubAbort("_dialogGetExitPoint"); }
-int _dialogGetMediaFlag() { serverStubAbort("_dialogGetMediaFlag"); }
-int _dialogGotoReply(const char* a1) { serverStubAbort("_dialogGotoReply"); }
-int _dialogOption(const char* a1, const char* a2) { serverStubAbort("_dialogOption"); }
-int _dialogOptionProc(const char* a1, int a2) { serverStubAbort("_dialogOptionProc"); }
 int _dialogQuit() { return 0; } // see the _dialogClose note above
-int _dialogReply(const char* a1, const char* a2) { serverStubAbort("_dialogReply"); }
-int _dialogRestart() { serverStubAbort("_dialogRestart"); }
-int _dialogSetOptionFlags(int flags) { serverStubAbort("_dialogSetOptionFlags"); }
-int _dialogSetScrollDown(int a1, int a2, char* a3, char* a4, char* a5, char* a6, int a7) { serverStubAbort("_dialogSetScrollDown"); }
-int _dialogSetScrollUp(int a1, int a2, char* a3, char* a4, char* a5, char* a6, int a7) { serverStubAbort("_dialogSetScrollUp"); }
-int _dialogStart(Program* a1) { serverStubAbort("_dialogStart"); }
-int _dialogToggleMediaFlag(int a1) { serverStubAbort("_dialogToggleMediaFlag"); }
 // HEADLESS-SAFE (script opcodes `display`/`displayraw`, bugs/024): draws an image
 // file into the current managed script window. Vanilla GAME data reaches this:
 // gcfestus.int Node30a runs `display(mstr(700))`, a script typo for display_msg
@@ -230,13 +226,9 @@ void _displayFileRaw(char* fileName) { (void)fileName; serverStubHeadlessOnce("_
 // (combat re-enables fidget) — a path the combat goldens never hit (their dude dies).
 void _dude_fidget() { /* no idle animation headless */ }
 // _dude_stand / _dude_standup relocated to critter.cc (f2_core) — no longer stubs.
-void _fillBuf3x3(unsigned char* src, int srcWidth, int srcHeight, unsigned char* dest, int destWidth, int destHeight) { serverStubAbort("_fillBuf3x3"); }
-void _freeColorBlendTable(int a1) { (void)a1; /* Benign: paired with the null-returning _getColorBlendTable; render-only. */ }
 // Benign: color blend (translucency) tables are render-only. Callers store the
 // result solely for blitting (e.g. worldmap circleBlendTable) and null-check
 // before use/free, so nullptr — "no blend table headless" — is safe.
-unsigned char* _getColorBlendTable(int ch) { (void)ch; return nullptr; }
-unsigned char* _getSystemPalette() { serverStubAbort("_getSystemPalette"); }
 void _gmouse_disable(int a1) { (void)a1; /* Benign: mouse cursor gating; no mouse headless. */ }
 // Benign: clears the outline on the item under the mouse cursor
 // (gGameMouseHighlightedItem). That highlight is client-only state and is
@@ -258,8 +250,6 @@ void _obj_blend_table_exit() { serverStubAbort("_obj_blend_table_exit"); }
 void _obj_blend_table_init() { /* Benign: translucency blend tables are render-only (unused headless). */ }
 void _obj_render_table_exit() { serverStubAbort("_obj_render_table_exit"); }
 int _obj_render_table_init() { return 0; /* Benign: per-hex render list table is blit-only (unused headless). */ }
-int _popWindow() { serverStubAbort("_popWindow"); }
-int _pushWindow(const char* windowName) { serverStubAbort("_pushWindow"); }
 // Reachable ONLY inside a presentation record section (the animate branch the
 // server otherwise skips). Records the priority op; still aborts if reached on any
 // other path (that would be a genuine unsevered client reference).
@@ -278,53 +268,10 @@ int _register_priority(int a1)
 // windows at all, so false is the honest answer, not a masked failure; the ops'
 // own drawing calls (_windowOutput, _windowPlayMovie, ...) still abort loudly,
 // so a genuinely unsevered UI path keeps its tripwire.
-bool _selectWindowID(int index) { (void)index; serverStubHeadlessOnce("_selectWindowID"); return false; }
-void _setSystemPalette(unsigned char* palette) { serverStubAbort("_setSystemPalette"); }
-int _soundType(Sound* sound, int type) { serverStubAbort("_soundType"); }
-int _win_debug(char* string) { serverStubAbort("_win_debug"); }
-int _win_list_select(const char* title, char** fileList, int fileListLength, ListSelectionHandler* callback, int x, int y, int color) { serverStubAbort("_win_list_select"); }
-bool _windowActivateRegion(const char* regionName, int a2) { serverStubAbort("_windowActivateRegion"); }
-bool _windowAddButton(const char* buttonName, int x, int y, int width, int height, int flags) { serverStubAbort("_windowAddButton"); }
-bool _windowAddButtonGfx(const char* buttonName, char* pressedFileName, char* normalFileName, char* hoverFileName) { serverStubAbort("_windowAddButtonGfx"); }
-bool _windowAddButtonProc(const char* buttonName, Program* program, int mouseEnterProc, int mouseExitProc, int mouseDownProc, int mouseUpProc) { serverStubAbort("_windowAddButtonProc"); }
-bool _windowAddButtonText(const char* buttonName, const char* text) { serverStubAbort("_windowAddButtonText"); }
 // Benign: registers a per-window key/input callback (here intLibDoInput for the
 // script key_pressed opcodes). The server polls no window input, so the handler
 // never fires and dropping the registration is a no-op.
-void _windowAddInputFunc(WindowInputHandler* handler) { (void)handler; }
-bool _windowAddRegionName(const char* regionName) { serverStubAbort("_windowAddRegionName"); }
-bool _windowAddRegionPoint(int x, int y, bool a3) { serverStubAbort("_windowAddRegionPoint"); }
-bool _windowAddRegionProc(const char* regionName, Program* program, int a3, int a4, int a5, int a6) { serverStubAbort("_windowAddRegionProc"); }
-bool _windowAddRegionRightProc(const char* regionName, Program* program, int a3, int a4) { serverStubAbort("_windowAddRegionRightProc"); }
-bool _windowCheckRegionExists(const char* regionName) { serverStubAbort("_windowCheckRegionExists"); }
-bool _windowDeleteButton(const char* buttonName) { serverStubAbort("_windowDeleteButton"); }
-bool _windowDeleteRegion(const char* regionName) { serverStubAbort("_windowDeleteRegion"); }
-bool _windowDisplay(char* fileName, int x, int y, int width, int height) { serverStubAbort("_windowDisplay"); }
-bool _windowDraw() { serverStubAbort("_windowDraw"); }
-void _windowEndRegion() { serverStubAbort("_windowEndRegion"); }
-bool _windowFill(float r, float g, float b) { serverStubAbort("_windowFill"); }
-bool _windowFillRect(int x, int y, int width, int height, float r, float g, float b) { serverStubAbort("_windowFillRect"); }
-bool _windowFormatMessage(char* string, int x, int y, int width, int height, int textAlignment) { serverStubAbort("_windowFormatMessage"); }
-unsigned char* _windowGetBuffer() { serverStubAbort("_windowGetBuffer"); }
-int _windowGetXres() { serverStubAbort("_windowGetXres"); }
-int _windowGetYres() { serverStubAbort("_windowGetYres"); }
-bool _windowGotoXY(int x, int y) { serverStubAbort("_windowGotoXY"); }
-int _windowHeight() { serverStubAbort("_windowHeight"); }
-int _windowMoviePlaying() { serverStubAbort("_windowMoviePlaying"); }
-int _windowOutput(char* string) { serverStubAbort("_windowOutput"); }
-bool _windowPlayMovie(char* filePath) { serverStubAbort("_windowPlayMovie"); }
-bool _windowPlayMovieRect(char* filePath, int a2, int a3, int a4, int a5) { serverStubAbort("_windowPlayMovieRect"); }
-bool _windowPrintRect(char* string, int a2, int textAlignment) { serverStubAbort("_windowPrintRect"); }
-bool _windowRefreshRegions() { serverStubAbort("_windowRefreshRegions"); }
-bool _windowSetButtonFlag(const char* buttonName, int value) { serverStubAbort("_windowSetButtonFlag"); }
-bool _windowSetMovieFlags(int flags) { serverStubAbort("_windowSetMovieFlags"); }
-bool _windowSetRegionFlag(const char* regionName, int value) { serverStubAbort("_windowSetRegionFlag"); }
 // HEADLESS-SAFE (sfall metarule `show_window`): there is no window to show.
-bool _windowShow() { serverStubHeadlessOnce("_windowShow"); return false; }
-bool _windowShowNamed(const char* name) { (void)name; serverStubHeadlessOnce("_windowShowNamed"); return false; }
-bool _windowStartRegion(int initialCapacity) { serverStubAbort("_windowStartRegion"); }
-void _windowStopMovie() { serverStubAbort("_windowStopMovie"); }
-int _windowWidth() { serverStubAbort("_windowWidth"); }
 int ambientSoundEffectEventProcess(Object* a1, void* a2) { serverStubAbort("ambientSoundEffectEventProcess"); }
 // Benign no-ops: the automap is pure CLIENT presentation (the explored-map overlay).
 // automapSaveCurrent persists the current map's automap into the save buffer on a MAP
@@ -335,35 +282,22 @@ int ambientSoundEffectEventProcess(Object* a1, void* a2) { serverStubAbort("ambi
 // stays a LOUD abort: it opens the modal automap screen, which the server must never
 // reach (the viewer runs that locally) — hitting it would be a real bug, not this class.
 int automapSaveCurrent() { return 0; }
-void automapSetDisplayMap(int map, bool available) { (void)map; (void)available; }
 void automapShow(bool isInGame, bool isUsingScanner) { serverStubAbort("automapShow"); }
 // Benign no-op: bufferDrawLine only ever writes color indices into display
 // buffers (here, the tileInit hex-grid overlay bitmaps _tile_grid*). The server
 // never blits and no logic reads these back, so drawing them is pure waste.
-void bufferDrawLine(unsigned char* buf, int pitch, int left, int top, int right, int bottom, int color) { (void)buf; (void)pitch; (void)left; (void)top; (void)right; (void)bottom; (void)color; }
 // Benign real body: a pure in-memory rectangle fill (verbatim from draw.cc, no
 // SDL). The server only ever fills render buffers it never blits, but keeping
 // the true behavior is correct whether or not a buffer is later read.
-void bufferFill(unsigned char* buf, int width, int height, int pitch, int a5)
-{
-    for (int y = 0; y < height; y++) {
-        memset(buf, a5, width);
-        buf += pitch;
-    }
-}
-int calledShotSelectHitLocationClient(Object* critter, int* hitLocation, int hitMode) { serverStubAbort("calledShotSelectHitLocationClient"); }
+int calledShotSelectHitLocationClient(Object* critter, HitLocation* hitLocation, HitMode hitMode, int attackerTile) { serverStubAbort("calledShotSelectHitLocationClient"); }
 void characterEditorReset() { /* Benign: char-editor UI temp state; no editor headless. */ }
 // Benign, and exactly faithful: the client body is wholly guarded by
 // gColorCycleInitialized, which only colorCycleInit sets and no headless run
 // calls — so even the real implementation would do nothing here. Palette
 // animation besides. Reached through isoReset, on the load path's gameResetSim.
 void colorCycleReset() { }
-bool colorPaletteLoad(const char* path) { serverStubAbort("colorPaletteLoad"); }
-bool cursorIsHidden() { serverStubAbort("cursorIsHidden"); }
 void dialogInit() { /* Benign: empty in dialog.cc (client body is a no-op too). */ }
-int dialogSetBorder(int a1, int a2) { serverStubAbort("dialogSetBorder"); }
 int dialogSetOptionColor(float a1, float a2, float a3) { (void)a1; (void)a2; (void)a3; /* Benign (A0 flip): dialog reply/option window chrome; the headless _gdialogInitFromScript/ExitFromScript path calls these, no rendering server-side. */ return 0; }
-int dialogSetOptionSpacing(int value) { serverStubAbort("dialogSetOptionSpacing"); }
 int dialogSetOptionWindow(int a1, int a2, int a3, int a4, char* a5) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; /* Benign (A0 flip): dialog reply/option window chrome; the headless _gdialogInitFromScript/ExitFromScript path calls these, no rendering server-side. */ return 0; }
 int dialogSetReplyColor(float a1, float a2, float a3) { (void)a1; (void)a2; (void)a3; /* Benign (A0 flip): dialog reply/option window chrome; the headless _gdialogInitFromScript/ExitFromScript path calls these, no rendering server-side. */ return 0; }
 int dialogSetReplyTitle(const char* a1) { (void)a1; /* Benign (A0 flip): dialog reply/option window chrome; the headless _gdialogInitFromScript/ExitFromScript path calls these, no rendering server-side. */ return 0; }
@@ -387,7 +321,7 @@ void endgamePlayMovie()
 {
     serverStubHeadlessOnce("endgamePlayMovie");
     fprintf(stderr, "f2_server: terminal quit set by endgamePlayMovie (headless stub)\n");
-    _game_user_wants_to_quit = 2;
+    _game_user_wants_to_quit = GAME_QUIT_REQUEST_MAIN_MENU;
 }
 // Benign: selects which death-ending narration/slideshow to show — presentation
 // the server hands to clients, and it picks from gEndgameDeathEndings, which is
@@ -395,22 +329,20 @@ void endgamePlayMovie()
 // real body would early-return "No endgame death info!" regardless. The
 // sim-visible half of the dude's death (_game_user_wants_to_quit = 2) is set by
 // the core caller (critter.cc), not here.
-void endgameSetupDeathEnding(int reason) { (void)reason; }
 // Benign: no hardware cursor headless. Any non-WAIT_PLANET value is fine (the sim
 // only compares it and round-trips it through the no-op presenter cursorSet).
-int gameMouseGetCursor() { return MOUSE_CURSOR_NONE; }
+MouseCursorType gameMouseGetCursor() { return MOUSE_CURSOR_NONE; }
 // HEADLESS-SAFE (sfall metarule `get_cursor_mode`): no cursor, report mode 0.
-int gameMouseGetMode() { serverStubHeadlessOnce("gameMouseGetMode"); return 0; }
+GameMouseMode gameMouseGetMode() { serverStubHeadlessOnce("gameMouseGetMode"); return static_cast<GameMouseMode>(0); }
 // Benign: nothing is shown headless.
 bool gameMouseObjectsIsVisible() { return false; }
-// Benign: _map_init registers this as a ticker (fires every _process_bk beat).
+// Benign: mapInit registers this as a ticker (fires every _process_bk beat).
 // The real body early-returns while !gGameMouseInitialized, which is always the
 // case headless (gameMouseInit is never called), so a no-op matches exactly.
 void gameMouseRefresh() { }
 void gameMouseRefreshImmediately() { /* Benign: fileRead's load-progress cursor spin; no mouse headless. */ }
 int gameMouseReset() { serverStubAbort("gameMouseReset"); }
 // HEADLESS-SAFE (sfall metarule `set_cursor_mode`): nothing to set.
-void gameMouseSetMode(int a1) { (void)a1; serverStubHeadlessOnce("gameMouseSetMode"); }
 // Benign: movies never play headless, so none are "seen" on a fresh boot — which
 // is the correct answer for the one sim-affecting caller (_proto_dude_update_gender
 // gates the dude's native-look FID on MOVIE_VSUIT). NOTE: gGameMovieFlags is saved
@@ -421,7 +353,7 @@ void gameMouseSetMode(int a1) { (void)a1; serverStubHeadlessOnce("gameMouseSetMo
 // branch exactly (mark seen, report success). gameMovieIsSeen is no longer a
 // stub at all: game_movie_state.cc owns the ledger in f2_core, so the server
 // answers it truthfully. A future NetworkPresenter emits the movie to clients.
-int gameMoviePlay(int movie, int flags)
+int gameMoviePlay(GameMovie movie, GameMovieFlags flags)
 {
     // No longer a stub in the "lie and move on" sense. Three real steps:
     //
@@ -454,7 +386,7 @@ int gameMoviePlay(int movie, int flags)
     // false headless — so the cancel has to be explicit here.
     serverTradeCancel("a cutscene started");
 
-    presenter()->moviePlay(movie, flags);
+    presenter()->moviePlay(movie, static_cast<int>(flags));
     gameMovieServerBarrier();
     // The barrier just freed on the FIRST ack (game_movie.h — first skip ends it for
     // the room). Tell every OTHER viewer to stop its local playback NOW; without this
@@ -516,18 +448,11 @@ void interfaceBarRefresh() { }
 // value the client initializes and resets it to, so it matches the server's
 // effective state for a dude who never swapped hands. Must be relocated to
 // f2_core when hand-swapping joins the inbound protocol.
-int interfaceGetCurrentHand() { return HAND_LEFT; }
+Hand interfaceGetCurrentHand() { return HAND_LEFT; }
 // Benign: no interface bar headless. Return -1 WITHOUT writing the out-params —
 // combat.cc:3467 relies on exactly this (pre-inits `aiming=false`, treats -1 as
 // "no called-shot"). Was a LATENT server crash (abort would fire on the combat path).
-int interfaceGetCurrentHitMode(int* hitMode, bool* aiming) { return -1; }
 // Benign: no item-action buttons headless — report none.
-int interfaceGetItemActions(int* leftItemAction, int* rightItemAction)
-{
-    if (leftItemAction != nullptr) *leftItemAction = 0;
-    if (rightItemAction != nullptr) *rightItemAction = 0;
-    return 0;
-}
 // Benign HERE, but read the caveat. The body is HUD teardown (interface bar,
 // display monitor, indicator bar) which headless has none of — EXCEPT its last
 // line, `gInterfaceCurrentHand = 0`, which is sim-relevant: it is the active
@@ -541,7 +466,6 @@ void interfaceReset() { }
 // HEADLESS-SAFE (sfall `get_attack_type`): the server has no interface-bar hand, so
 // report "no current attack mode" and let the caller take its failure branch. This
 // was the latent server crash flagged in the cut-list.
-bool interface_get_current_attack_mode(int* hit_mode) { (void)hit_mode; serverStubHeadlessOnce("interface_get_current_attack_mode"); return false; }
 void isoWindowRefreshRectGame(Rect* rect) { serverStubAbort("isoWindowRefreshRectGame"); }
 void isoWindowRefreshRectMapper(Rect* rect) { serverStubAbort("isoWindowRefreshRectMapper"); }
 void keyboardReset() { /* Benign: no keyboard headless. */ }
@@ -553,10 +477,9 @@ void mouseGetPosition(int* out_x, int* out_y)
     if (out_y != nullptr) *out_y = 0;
 }
 void mouseHideCursor() { /* Benign: no hardware cursor headless (reached via _gdProcessChoice on the server dialog path). */ }
-bool mouseManagerSetMouseShape(char* fileName, int a2, int a3) { serverStubAbort("mouseManagerSetMouseShape"); }
 void mouseShowCursor() { /* Benign: no hardware cursor headless (paired with mouseHideCursor on the server dialog path). */ }
 // HEADLESS-SAFE (sfall `get_mouse_buttons`): no buttons are down.
-int mouse_get_last_buttons() { serverStubHeadlessOnce("mouse_get_last_buttons"); return 0; }
+MouseButtonEvent mouse_get_last_buttons() { serverStubHeadlessOnce("mouse_get_last_buttons"); return static_cast<MouseButtonEvent>(0); }
 unsigned char* pcxRead(const char* path, int* widthPtr, int* heightPtr, unsigned char* palette) { serverStubAbort("pcxRead"); }
 // pipboyRestHeadless is GONE, and with it one of the six live abort landmines: the
 // rest loop moved to f2_core (rest.cc), so the server drives the real simulation
@@ -571,13 +494,6 @@ int screenGetWidth() { serverStubHeadlessOnce("screenGetWidth"); return kHeadles
 // the same choice the streamed encounter prompt makes when no viewer replies.
 // ►► A prompt a PLAYER should answer must be streamed (see wmEncounterPromptBarrier),
 // not routed here; this is the backstop that keeps an unstreamed one from being fatal.
-int showDialogBox(const char* title, const char** body, int bodyLength, int x, int y, int titleColor, const char* a8, int bodyColor, int flags)
-{
-    (void)title; (void)body; (void)bodyLength; (void)x; (void)y;
-    (void)titleColor; (void)a8; (void)bodyColor; (void)flags;
-    serverStubHeadlessOnce("showDialogBox");
-    return 0;
-}
 // HEADLESS-SAFE, and it USED TO ABORT on the most common first-run mistake there is:
 // gameDbInit reports "Could not find the master datafile" through this, so an operator
 // with the wrong working directory got `FATAL - client symbol 'showMesageBox' called`
@@ -589,18 +505,7 @@ bool showMesageBox(const char* str)
     fprintf(stderr, "f2_server: %s\n", str != nullptr ? str : "(no message)");
     return false;
 }
-Sound* soundAllocate(int type, int soundFlags) { serverStubAbort("soundAllocate"); }
 void soundContinueAll() { /* Benign: no audio pump headless. */ }
-int soundDelete(Sound* sound) { serverStubAbort("soundDelete"); }
-bool soundIsPlaying(Sound* sound) { serverStubAbort("soundIsPlaying"); }
-int soundLoad(Sound* sound, char* filePath) { serverStubAbort("soundLoad"); }
-int soundPause(Sound* sound) { serverStubAbort("soundPause"); }
-int soundPlay(Sound* sound) { serverStubAbort("soundPlay"); }
-int soundResume(Sound* sound) { serverStubAbort("soundResume"); }
-int soundSetCallback(Sound* sound, SoundCallback* callback, void* userData) { serverStubAbort("soundSetCallback"); }
-int soundSetChannels(Sound* sound, int channels) { serverStubAbort("soundSetChannels"); }
-int soundSetLooping(Sound* sound, int loops) { serverStubAbort("soundSetLooping"); }
-int soundStop(Sound* sound) { serverStubAbort("soundStop"); }
 int sub_430FD4(const char* a1, const char* a2, int timeout) { serverStubAbort("sub_430FD4"); }
 int sub_431088(int a1) { serverStubAbort("sub_431088"); }
 int sub_4B7AC4(const char* windowName, int x, int y, int width, int height) { serverStubAbort("sub_4B7AC4"); }
@@ -623,15 +528,11 @@ void textObjectsRemoveByOwner(Object* object) { (void)object; }
 // gTextObjectsInitialized is false and the real function returns -1 without
 // touching anything. Callers (map.cc/object.cc) ignore the result.
 int textObjectsReset() { return -1; }
-void tileRefreshGame(Rect* rect, int elevation) { serverStubAbort("tileRefreshGame"); }
-void tileRefreshMapper(Rect* rect, int elevation) { serverStubAbort("tileRefreshMapper"); }
 void tileWindowRefresh() { /* Benign: full-window tile repaint (e.g. tileSetCenter tail); no blit headless. */ }
 // Benign: the dirty-rect screen repaint tail of the relocated _dude_stand (and
 // other tile mutators). The server never blits, so invalidating a screen rect
 // is a no-op; the sim state those mutators set has already been applied.
-void tileWindowRefreshRect(Rect* rect, int elevation) { (void)rect; (void)elevation; }
-void windowHide(int win) { (void)win; /* Benign: no GNW windows headless; nothing to hide (e.g. _map_exit teardown). */ }
-int windowSetFont(int a1) { serverStubAbort("windowSetFont"); }
+void windowHide(int win) { (void)win; /* Benign: no GNW windows headless; nothing to hide (e.g. mapExit teardown). */ }
 int windowSetHighlightColor(float a1, float a2, float a3) { serverStubAbort("windowSetHighlightColor"); }
 int windowSetTextColor(float a1, float a2, float a3) { serverStubAbort("windowSetTextColor"); }
 int windowSetTextFlags(int a1) { serverStubAbort("windowSetTextFlags"); }
@@ -661,11 +562,22 @@ int wmInterfaceScrollPixel(int stepX, int stepY, int dx, int dy, bool* success, 
 // ============================================================================
 
 // ---- data (inert) ----
-FpsLimiter sharedFpsLimiter;
-FpsLimiter::FpsLimiter(unsigned int fps) : _fps(fps), _ticks(0) {}
-void FpsLimiter::mark() { serverStubAbort("FpsLimiter::mark"); }
-void FpsLimiter::throttle() const { serverStubAbort("FpsLimiter::throttle"); }
-FontManagerDrawTextProc* fontDrawText = nullptr;
+Scheduler scheduler;
+void Scheduler::finishUpdate(const std::function<void()>&) { serverStubAbort("Scheduler::finishUpdate"); }
+void Scheduler::finishDiscreteUpdate() { serverStubAbort("Scheduler::finishDiscreteUpdate"); }
+void Scheduler::presentNow() { serverStubAbort("Scheduler::presentNow"); }
+void Scheduler::presentFor(std::chrono::milliseconds) { serverStubAbort("Scheduler::presentFor"); }
+void Scheduler::animate(std::chrono::milliseconds, const std::function<void(double)>&) { serverStubAbort("Scheduler::animate"); }
+// HEADLESS-SAFE: mapLoad installs this as its read-progress redraw, and the
+// server loads maps with no screen to redraw.
+void Scheduler::presentIfDue(const std::function<void()>&) {}
+// HEADLESS-SAFE: the server runs at normal speed on the engine clock.
+unsigned int gameSpeedGetTicks() { return getTicks(); }
+int gameSpeedGetPercent() { return 100; }
+void gameSpeedReset() {}
+ScopedGameSpeedPause::ScopedGameSpeedPause() {}
+ScopedGameSpeedPause::~ScopedGameSpeedPause() {}
+FontManagerDrawTextProc* fontDrawTextPtr = nullptr;
 FontManagerGetLineHeightProc* fontGetLineHeight = nullptr;
 int gMusicVolume = 0;
 unsigned char gLipsCurrentPhoneme = 0;
@@ -682,45 +594,31 @@ bool indicatorBarShow() { return false; }
 bool indicatorBarHide() { return false; }
 void gameMouseObjectsShow() { }
 void gameMouseObjectsHide() { }
-int gameMouseSetCursor(int cursor) { (void)cursor; return 0; }
 void _gmouse_enable() { }
 void _gmouse_enable_scrolling() { }
 void _gmouse_disable_scrolling() { }
 int _gsound_background_volume_get_set(int a1) { (void)a1; return 0; }
 void backgroundSoundDelete() { }
-void backgroundSoundRestart(int value) { (void)value; }
 void backgroundSoundSetVolume(int value) { (void)value; }
 int soundPlayFile(const char* name) { (void)name; return -1; }
 
 // ---- loud aborts (pure render/input — unreachable headless) ----
-void blitBufferToBuffer(unsigned char* src, int width, int height, int srcPitch, unsigned char* dest, int destPitch) { serverStubAbort("blitBufferToBuffer"); }
-void blitBufferToBufferTrans(unsigned char* src, int width, int height, int srcPitch, unsigned char* dest, int destPitch) { serverStubAbort("blitBufferToBufferTrans"); }
-int buttonCreate(int win, int x, int y, int width, int height, int mouseEnterEventCode, int mouseExitEventCode, int mouseDownEventCode, int mouseUpEventCode, unsigned char* up, unsigned char* dn, unsigned char* hover, int flags) { serverStubAbort("buttonCreate"); }
 int buttonDestroy(int btn) { serverStubAbort("buttonDestroy"); }
 int buttonDisable(int btn) { serverStubAbort("buttonDisable"); }
 int buttonSetCallbacks(int btn, ButtonCallback* pressSoundFunc, ButtonCallback* releaseSoundFunc) { serverStubAbort("buttonSetCallbacks"); }
 int buttonSetMouseCallbacks(int btn, ButtonCallback* mouseEnterProc, ButtonCallback* mouseExitProc, ButtonCallback* mouseDownProc, ButtonCallback* mouseUpProc) { serverStubAbort("buttonSetMouseCallbacks"); }
 int Color2RGB(Color c) { serverStubAbort("Color2RGB"); }
 void convertMouseWheelToArrowKey(int* keyCodePtr) { serverStubAbort("convertMouseWheelToArrowKey"); }
-void displayMonitorAddMessage(char* string) { serverStubAbort("displayMonitorAddMessage"); }
 int inputGetInput() { serverStubAbort("inputGetInput"); }
 int lipsFree() { serverStubAbort("lipsFree"); }
 int lipsLoad(const char* audioFileName, const char* headFileName) { serverStubAbort("lipsLoad"); }
 int lipsStart() { serverStubAbort("lipsStart"); }
 void lipsTicker() { serverStubAbort("lipsTicker"); }
 bool _mouse_click_in(int left, int top, int right, int bottom) { serverStubAbort("_mouse_click_in"); }
-int mouseGetEvent() { serverStubAbort("mouseGetEvent"); }
+MouseButtonEvent mouseGetEvent() { serverStubAbort("mouseGetEvent"); }
 bool mouseHitTestInWindow(int win, int left, int top, int right, int bottom) { serverStubAbort("mouseHitTestInWindow"); }
 int showQuitConfirmationDialog() { serverStubAbort("showQuitConfirmationDialog"); }
-int windowCreate(int x, int y, int width, int height, int color, int flags) { serverStubAbort("windowCreate"); }
 void windowDestroy(int win) { serverStubAbort("windowDestroy"); }
-void windowDrawText(int win, const char* str, int a3, int x, int y, int a6) { serverStubAbort("windowDrawText"); }
-unsigned char* windowGetBuffer(int win) { serverStubAbort("windowGetBuffer"); }
-int windowGetWidth(int win) { serverStubAbort("windowGetWidth"); }
-int windowGetHeight(int win) { serverStubAbort("windowGetHeight"); }
-int windowGetRect(int win, Rect* rect) { serverStubAbort("windowGetRect"); }
-void windowRefresh(int win) { serverStubAbort("windowRefresh"); }
-void windowRefreshRect(int win, const Rect* rect) { serverStubAbort("windowRefreshRect"); }
 int _win_register_button_disable(int btn, unsigned char* up, unsigned char* down, unsigned char* hover) { serverStubAbort("_win_register_button_disable"); }
 int _win_set_button_rest_state(int btn, bool checked, int flags) { serverStubAbort("_win_set_button_rest_state"); }
 int _win_group_radio_buttons(int buttonCount, int* btns) { serverStubAbort("_win_group_radio_buttons"); }
@@ -773,10 +671,10 @@ int preferencesLoad(File* stream)
         return -1;
     }
 
-    settings.preferences.game_difficulty = block.gameDifficulty;
-    settings.preferences.combat_difficulty = block.combatDifficulty;
-    settings.preferences.violence_level = block.violenceLevel;
-    settings.preferences.target_highlight = block.targetHighlight;
+    settings.preferences.game_difficulty = static_cast<GameDifficulty>(block.gameDifficulty);
+    settings.preferences.combat_difficulty = static_cast<CombatDifficulty>(block.combatDifficulty);
+    settings.preferences.violence_level = static_cast<ViolenceLevel>(block.violenceLevel);
+    settings.preferences.target_highlight = static_cast<TargetHighlight>(block.targetHighlight);
     settings.preferences.combat_looks = block.combatLooks;
     settings.preferences.combat_messages = block.combatMessages;
     settings.preferences.combat_taunts = block.combatTaunts;
@@ -872,7 +770,6 @@ void interfaceBarEndButtonsHide(bool animated) { (void)animated; }
 // sends verbs instead of mutating its mirror). On the server those are nonsense
 // by definition: the server IS the authority, so there is nobody to send to.
 // ============================================================================
-void artRender(int fid, unsigned char* dest, int width, int height, int pitch) { serverStubAbort("artRender"); }
 int buttonEnable(int btn) { serverStubAbort("buttonEnable"); }
 void clientViewerArmExplosive(int pid, int seconds) { serverStubAbort("clientViewerArmExplosive"); }
 bool clientViewerConsumeDudeInvDirty() { serverStubAbort("clientViewerConsumeDudeInvDirty"); }
@@ -889,12 +786,8 @@ void clientViewerUseItem(int pid) { serverStubAbort("clientViewerUseItem"); }
 void clientViewerUseItemOn(int targetNetId, int pid) { serverStubAbort("clientViewerUseItemOn"); }
 void clientViewerWield(Object* item, int hand) { serverStubAbort("clientViewerWield"); }
 int gameMouseHighlightActionMenuItemAtIndex(int menuItemIndex) { serverStubAbort("gameMouseHighlightActionMenuItemAtIndex"); }
-int gameMouseRenderActionMenuItems(int x, int y, const int* menuItems, int menuItemsCount, int width, int height) { serverStubAbort("gameMouseRenderActionMenuItems"); }
-int gameMouseRenderPrimaryAction(int x, int y, int menuItem, int width, int height) { serverStubAbort("gameMouseRenderPrimaryAction"); }
 int _gmouse_3d_pick_frame_hot(int* a1, int* a2) { serverStubAbort("_gmouse_3d_pick_frame_hot"); }
 void inputPauseForTocks(unsigned int ms) { serverStubAbort("inputPauseForTocks"); }
-void interfaceRenderArmorClass(bool animate) { serverStubAbort("interfaceRenderArmorClass"); }
-int interfaceUpdateItems(bool animated, int leftItemAction, int rightItemAction) { serverStubAbort("interfaceUpdateItems"); }
 void mouseGetPositionInWindow(int win, int* x, int* y) { serverStubAbort("mouseGetPositionInWindow"); }
 void mouseGetWheel(int* x, int* y) { serverStubAbort("mouseGetWheel"); }
 int mouseSetFrame(unsigned char* a1, int width, int height, int pitch, int a5, int a6, char a7) { serverStubAbort("mouseSetFrame"); }
@@ -931,6 +824,1251 @@ void clientDialogRenderPendingNode() { serverStubAbort("clientDialogRenderPendin
 void clientViewerDialogParty() { serverStubAbort("clientViewerDialogParty"); }
 bool clientDialogSpeakerIsPartyMember() { return false; } // never reached: gated on clientViewerActive()
 
+// Owed perk picks are per player in perk.cc; sfall's opcodes mean the acting player.
+int characterEditorGetPerkOwed() { return perkOwedPickCount(gDude); }
+void characterEditorSetPerkOwed(int value)
+{
+    // Same range rule as the client's character editor.
+    int owed = value & 0xFF;
+    if (owed <= 250) {
+        perkOwedPickAdd(gDude, owed - perkOwedPickCount(gDude));
+    }
+}
+// The level-up rates are the acting player's as well (stat.cc).
+void characterEditorSetPerkFrequency(int value) { pcSetLevelsPerPerk(gDude, value); }
+void characterEditorSetSkillPointsPerLevelModifier(int value) { pcSetSkillPointsPerLevelModifier(gDude, value); }
+// The levels owed perks were earned at, written to and read from the save.
+static std::vector<int> gServerOwedPerkLevels;
+const std::vector<int>& characterEditorGetOwedPerkLevels()
+{
+    gServerOwedPerkLevels.resize(characterEditorGetPerkOwed(), pcGetStat(PC_STAT_LEVEL));
+    return gServerOwedPerkLevels;
+}
+bool characterEditorSetOwedPerkLevels(const std::vector<int>& levels)
+{
+    if (levels.size() != static_cast<size_t>(characterEditorGetPerkOwed())) {
+        return false;
+    }
+    int previousLevel = 0;
+    for (int level : levels) {
+        if (level <= 0 || level > PC_LEVEL_MAX || level < previousLevel) {
+            return false;
+        }
+        previousLevel = level;
+    }
+    gServerOwedPerkLevels = levels;
+    return true;
+}
+// The rest rate itself is shared; only the Pip-Boy screen is client code.
+void pipboySetRestHealTime(int minutes) { restHealSetMinutes(minutes); }
+// Benign: the world map window is drawn by each client, never by the server.
+int wmInterfaceRefresh() { return 0; }
+int wmRefreshInterfaceOverlay(bool shouldRefreshWindow) { (void)shouldRefreshWindow; return 0; }
+int worldmapGetWindow() { return -1; }
+
+// Benign: voiced float lines are sound, which each client plays for itself.
+int floatSoundPlay(const char* fileName, Object* speaker)
+{
+    (void)fileName;
+    (void)speaker;
+    return -1;
+}
+
+// ---- stand-ins for the current engine base ----
+static bool gServerVaultSuitAvailable = false;
+
+void _freeColorBlendTable(Color color)
+{
+    (void)color;
+}
+
+Color*_getColorBlendTable(Color ch)
+{
+    (void)ch;
+    return nullptr;
+}
+
+int _win_debug(const char* string)
+{
+    (void)string;
+    serverStubHeadlessOnce("_win_debug");
+    return 0;
+}
+
+int _win_last_button_winID()
+{
+    serverStubHeadlessOnce("_win_last_button_winID");
+    return -1;
+}
+
+int _win_list_select(const char* title, const char* const* fileList, int fileListLength, ListSelectionHandler* callback, int x, int y, ColorWithFlags color)
+{
+    (void)title;
+    (void)fileList;
+    (void)fileListLength;
+    (void)callback;
+    (void)x;
+    (void)y;
+    (void)color;
+    serverStubHeadlessOnce("_win_list_select");
+    return -1;
+}
+
+void artRender(const FrmId& frmId, unsigned char* dest, int width, int height, int pitch)
+{
+    serverStubAbort("artRender");
+}
+
+int automapGetWindow()
+{
+    serverStubHeadlessOnce("automapGetWindow");
+    return 0;
+}
+
+void automapSetDisplayMap(Map map, bool available)
+{
+    (void)map;
+    (void)available;
+}
+
+bool backgoundSoundIsPlaying()
+{
+    return false;
+}
+
+void backgroundSoundRestart(GameSoundReadLimitMode readLimitMode)
+{
+    (void)readLimitMode;
+}
+
+void blitBuffer2D(ConstBuffer2D src, Buffer2D dst, int dstX, int dstY)
+{
+    (void)src;
+    (void)dst;
+    (void)dstX;
+    (void)dstY;
+    serverStubHeadlessOnce("blitBuffer2D");
+}
+
+void blitBuffer2D(ConstBuffer2D src, int srcX, int srcY, int width, int height, Buffer2D dst, int dstX, int dstY)
+{
+    (void)src;
+    (void)srcX;
+    (void)srcY;
+    (void)width;
+    (void)height;
+    (void)dst;
+    (void)dstX;
+    (void)dstY;
+    serverStubHeadlessOnce("blitBuffer2D");
+}
+
+void blitBufferToBuffer(const unsigned char* src, int width, int height, int srcPitch, unsigned char* dest, int destPitch)
+{
+    (void)src;
+    (void)width;
+    (void)height;
+    (void)srcPitch;
+    (void)dest;
+    (void)destPitch;
+    serverStubHeadlessOnce("blitBufferToBuffer");
+}
+
+void blitBufferToBufferStretch(const unsigned char* src, int srcWidth, int srcHeight, int srcPitch, unsigned char* dest, int destWidth, int destHeight, int destPitch)
+{
+    (void)src;
+    (void)srcWidth;
+    (void)srcHeight;
+    (void)srcPitch;
+    (void)dest;
+    (void)destWidth;
+    (void)destHeight;
+    (void)destPitch;
+    serverStubHeadlessOnce("blitBufferToBufferStretch");
+}
+
+void blitBufferToBufferStretchTrans(const unsigned char* src, int srcWidth, int srcHeight, int srcPitch, unsigned char* dest, int destWidth, int destHeight, int destPitch)
+{
+    (void)src;
+    (void)srcWidth;
+    (void)srcHeight;
+    (void)srcPitch;
+    (void)dest;
+    (void)destWidth;
+    (void)destHeight;
+    (void)destPitch;
+    serverStubHeadlessOnce("blitBufferToBufferStretchTrans");
+}
+
+void blitBufferToBufferTrans(const unsigned char* src, int width, int height, int srcPitch, unsigned char* dest, int destPitch)
+{
+    (void)src;
+    (void)width;
+    (void)height;
+    (void)srcPitch;
+    (void)dest;
+    (void)destPitch;
+    serverStubHeadlessOnce("blitBufferToBufferTrans");
+}
+
+void bufferDrawLine(unsigned char* buf, int pitch, int left, int top, int right, int bottom, Color color)
+{
+    (void)buf;
+    (void)pitch;
+    (void)left;
+    (void)top;
+    (void)right;
+    (void)bottom;
+    (void)color;
+}
+
+void bufferFill(unsigned char* buf, int width, int height, int pitch, Color value)
+{
+    for (int y = 0; y < height; y++) {
+        memset(buf, value, width);
+        buf += pitch;
+    }
+}
+
+int buttonCreate(int win, int x, int y, int width, int height, int mouseEnterEventCode, int mouseExitEventCode, int mouseDownEventCode, int mouseUpEventCode, unsigned char* normal, unsigned char* pressed, unsigned char* hover, ButtonFlags flags)
+{
+    serverStubAbort("buttonCreate");
+}
+
+int buttonCreateWithFrm(int win, int x, int y, int mouseEnterEventCode, int mouseExitEventCode, int mouseDownEventCode, int mouseUpEventCode, const InterfaceFrmId& normalId, const InterfaceFrmId& pressedId, const InterfaceFrmId& hoverId, ButtonFlags flags)
+{
+    (void)win;
+    (void)x;
+    (void)y;
+    (void)mouseEnterEventCode;
+    (void)mouseExitEventCode;
+    (void)mouseDownEventCode;
+    (void)mouseUpEventCode;
+    (void)normalId;
+    (void)pressedId;
+    (void)hoverId;
+    (void)flags;
+    serverStubHeadlessOnce("buttonCreateWithFrm");
+    return -1;
+}
+
+int buttonSetDisabledFrm(int btn, const InterfaceFrmId& normalId, const InterfaceFrmId& pressedId, const InterfaceFrmId& hoverId)
+{
+    (void)btn;
+    (void)normalId;
+    (void)pressedId;
+    (void)hoverId;
+    serverStubHeadlessOnce("buttonSetDisabledFrm");
+    return -1;
+}
+
+void characterEditorDisplayStats()
+{
+    serverStubHeadlessOnce("characterEditorDisplayStats");
+}
+
+int characterEditorGetWindow()
+{
+    serverStubHeadlessOnce("characterEditorGetWindow");
+    return 0;
+}
+
+void characterEditorMigrateLegacyPerkSelectionState()
+{
+
+}
+
+int dialogGo(int a1)
+{
+    (void)a1;
+    serverStubHeadlessOnce("dialogGo");
+    return -1;
+}
+
+int dialogMessage(const char* a1, const char* a2, int timeout)
+{
+    (void)a1;
+    (void)a2;
+    (void)timeout;
+    serverStubHeadlessOnce("dialogMessage");
+    return -1;
+}
+
+void displayMonitorAddMessage(const char* string)
+{
+    serverStubAbort("displayMonitorAddMessage");
+}
+
+void endgameSetupDeathEnding(EndgameDeathEndingReason reason)
+{
+    (void)reason;
+}
+
+bool gBlockMouseUpEvent = false;
+
+Object* gGameMouseLandingMarker = nullptr;
+
+int gInterfaceBarWindow = -1;
+
+unsigned char gPaletteBlack[256 * 3];
+
+Object*gameMouseGetObjectUnderCursor(ObjectType objectType, bool includeDude, MapElevation elevation)
+{
+    (void)objectType;
+    (void)includeDude;
+    (void)elevation;
+    serverStubHeadlessOnce("gameMouseGetObjectUnderCursor");
+    return nullptr;
+}
+
+int gameMouseRenderActionMenuItems(int x, int y, const GameMouseActionMenuItem* menuItems, int menuItemsCount, int width, int height)
+{
+    serverStubAbort("gameMouseRenderActionMenuItems");
+}
+
+int gameMouseRenderPrimaryAction(int x, int y, GameMouseActionMenuItem menuItem, int width, int height)
+{
+    serverStubAbort("gameMouseRenderPrimaryAction");
+}
+
+int gameMouseSetCursor(MouseCursorType cursor)
+{
+    (void)cursor;
+    return 0;
+}
+
+void gameMouseSetMode(GameMouseMode mode)
+{
+    (void)mode;
+    serverStubHeadlessOnce("gameMouseSetMode");
+}
+
+const char*gameMovieGetDefaultFileName(GameMovie movie)
+{
+    (void)movie;
+    return nullptr;
+}
+
+bool gameMovieSetPath(GameMovie movie, const char* fileName)
+{
+    (void)movie;
+    (void)fileName;
+    serverStubHeadlessOnce("gameMovieSetPath");
+    return false;
+}
+
+const char*gameSoundGetMusicOverride(const char* key, const char* defaultValue)
+{
+    (void)key;
+    return defaultValue; // the name goes to the clients, which apply their own override
+}
+
+void inputEventQueueReset()
+{
+
+}
+
+int interfaceBarSwapHands(bool animated)
+{
+    (void)animated;
+    serverStubHeadlessOnce("interfaceBarSwapHands");
+    return 0;
+}
+
+int interfaceGetCurrentHitMode(HitMode* hitMode, bool* aiming)
+{
+    (void)hitMode;
+    (void)aiming;
+    return -1;
+}
+
+int interfaceGetItemActions(InterfaceItemAction* leftItemAction, InterfaceItemAction* rightItemAction)
+{
+    if (leftItemAction != nullptr) *leftItemAction = static_cast<InterfaceItemAction>(0);
+    if (rightItemAction != nullptr) *rightItemAction = static_cast<InterfaceItemAction>(0);
+    return 0;
+}
+
+void interfaceRenderActionPoints(int actionPointsLeft, int bonusActionPoints)
+{
+    (void)actionPointsLeft;
+    (void)bonusActionPoints;
+}
+
+int interfaceTagAdd()
+{
+    serverStubHeadlessOnce("interfaceTagAdd");
+    return -1;
+}
+
+int interfaceTagGetMax()
+{
+    return 4; // only the built-in tags
+}
+
+bool interfaceTagHide(int tag)
+{
+    (void)tag;
+    serverStubHeadlessOnce("interfaceTagHide");
+    return false;
+}
+
+bool interfaceTagIsActive(int tag)
+{
+    (void)tag;
+    serverStubHeadlessOnce("interfaceTagIsActive");
+    return false;
+}
+
+void interfaceTagSetText(int tag, const char* text, int color)
+{
+    (void)tag;
+    (void)text;
+    (void)color;
+    serverStubHeadlessOnce("interfaceTagSetText");
+}
+
+bool interfaceTagShow(int tag)
+{
+    (void)tag;
+    serverStubHeadlessOnce("interfaceTagShow");
+    return false;
+}
+
+int interfaceUpdateItems(bool animated, InterfaceItemAction leftItemAction, InterfaceItemAction rightItemAction)
+{
+    (void)animated;
+    (void)leftItemAction;
+    (void)rightItemAction;
+    serverStubHeadlessOnce("interfaceUpdateItems");
+    return 0;
+}
+
+bool interface_get_current_attack_mode(HitMode* hitMode)
+{
+    (void)hitMode;
+    serverStubHeadlessOnce("interface_get_current_attack_mode");
+    return false;
+}
+
+void mainMenuRequestExit()
+{
+    serverStubHeadlessOnce("mainMenuRequestExit");
+}
+
+void mapEdgeFree()
+{
+
+}
+
+EdgeZone::ClipSides mapEdgeGetClipSides(MapElevation elevation)
+{
+    (void)elevation;
+    return {};
+}
+
+void mapEdgeGetSquareRect(MapElevation elevation, Rect* outRect)
+{
+    (void)elevation;
+    (void)outRect;
+}
+
+int mapEdgeGetTileXAlignment()
+{
+    return 0;
+}
+
+int mapEdgeGetTileYAlignment()
+{
+    return 0;
+}
+
+bool mapEdgeHasSquareRect(MapElevation elevation)
+{
+    (void)elevation;
+    return false;
+}
+
+bool mapEdgeIsEnabled()
+{
+    return false;
+}
+
+void mapEdgeLoad(const char* mapName)
+{
+    (void)mapName;
+}
+
+void mapEdgeSave(const char* mapName)
+{
+    (void)mapName;
+}
+
+int mapEdgeSelectZoneAndClamp(int tile, MapElevation elevation)
+{
+    (void)elevation;
+    return tile; // the server has no view to clamp
+}
+
+bool mapEdgeSetBoundaryMods(int tile)
+{
+    (void)tile;
+    return false;
+}
+
+bool mapEdgeTileInBounds(int tile)
+{
+    (void)tile;
+    return true;
+}
+
+bool mapEdgeZoneIsSelected()
+{
+    return false;
+}
+
+void mouseCancelLeftClick()
+{
+
+}
+
+int optionsGetWindow()
+{
+    serverStubHeadlessOnce("optionsGetWindow");
+    return 0;
+}
+
+void paletteFadeTo(unsigned char* palette)
+{
+    (void)palette;
+}
+
+void paletteSetEntries(unsigned char* palette)
+{
+    (void)palette;
+    serverStubHeadlessOnce("paletteSetEntries");
+}
+
+int pipboyGetWindow()
+{
+    serverStubHeadlessOnce("pipboyGetWindow");
+    return 0;
+}
+
+bool pipboyIsResting()
+{
+    return false;
+}
+
+bool pipboyIsVaultSuitAvailable()
+{
+    return gServerVaultSuitAvailable;
+}
+
+// The words are each client's (script_settings.h carries the number to them), the hours are
+// the server's own: it runs the rest.
+bool pipboyRestOptionMsgsSetBase(int baseMessageId)
+{
+    return baseMessageId > 0;
+}
+
+static int gServerRestHours[] = { 8, 12, 18, 0 };
+
+bool pipboyRestOptionSet(PipboyRestDuration restOption, int value)
+{
+    if (restOption < PIPBOY_REST_DURATION_UNTIL_MORNING || restOption > PIPBOY_REST_DURATION_UNTIL_MIDNIGHT
+        || value < 0 || value > 23) {
+        return false;
+    }
+
+    gServerRestHours[restOption - PIPBOY_REST_DURATION_UNTIL_MORNING] = value;
+    return true;
+}
+
+int pipboyRestOptionWakeHour(int restOption)
+{
+    return gServerRestHours[restOption - PIPBOY_REST_DURATION_UNTIL_MORNING];
+}
+
+void pipboySetAvailable(int value)
+{
+    // As on the client: value 1 also turns on the vault suit look until the reset.
+    if (value == 1) {
+        gServerVaultSuitAvailable = true;
+    }
+}
+
+int screenGetVisibleHeight()
+{
+    return kHeadlessScreenHeight;
+}
+
+void scriptSoundExit()
+{
+
+}
+
+int scriptSoundPlay(const char* path, ScriptSoundMode mode, int volumeReduction)
+{
+    (void)path;
+    (void)mode;
+    (void)volumeReduction;
+    serverStubHeadlessOnce("scriptSoundPlay");
+    return 0;
+}
+
+void scriptSoundReset()
+{
+
+}
+
+void scriptSoundStop(int id)
+{
+    (void)id;
+    serverStubHeadlessOnce("scriptSoundStop");
+}
+
+bool scriptWindowActivateRegion(const char* regionName, int mouseEvent)
+{
+    (void)regionName;
+    (void)mouseEvent;
+    serverStubHeadlessOnce("scriptWindowActivateRegion");
+    return false;
+}
+
+bool scriptWindowAddButton(const char* buttonName, int x, int y, int width, int height, ButtonFlags flags)
+{
+    (void)buttonName;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    (void)flags;
+    serverStubHeadlessOnce("scriptWindowAddButton");
+    return false;
+}
+
+bool scriptWindowAddButtonGfx(const char* buttonName, char* pressedFileName, char* normalFileName, char* hoverFileName)
+{
+    (void)buttonName;
+    (void)pressedFileName;
+    (void)normalFileName;
+    (void)hoverFileName;
+    serverStubHeadlessOnce("scriptWindowAddButtonGfx");
+    return false;
+}
+
+bool scriptWindowAddButtonProc(const char* buttonName, Program* program, int mouseEnterProc, int mouseExitProc, int mouseDownProc, int mouseUpProc)
+{
+    (void)buttonName;
+    (void)program;
+    (void)mouseEnterProc;
+    (void)mouseExitProc;
+    (void)mouseDownProc;
+    (void)mouseUpProc;
+    serverStubHeadlessOnce("scriptWindowAddButtonProc");
+    return false;
+}
+
+bool scriptWindowAddButtonRightProc(const char* buttonName, Program* program, int rightMouseDownProc, int rightMouseUpProc)
+{
+    (void)buttonName;
+    (void)program;
+    (void)rightMouseDownProc;
+    (void)rightMouseUpProc;
+    serverStubHeadlessOnce("scriptWindowAddButtonRightProc");
+    return false;
+}
+
+bool scriptWindowAddButtonText(const char* buttonName, const char* text)
+{
+    (void)buttonName;
+    (void)text;
+    serverStubHeadlessOnce("scriptWindowAddButtonText");
+    return false;
+}
+
+void scriptWindowAddInputFunc(WindowInputHandler* handler)
+{
+    (void)handler;
+}
+
+bool scriptWindowAddRegionName(const char* regionName)
+{
+    (void)regionName;
+    serverStubHeadlessOnce("scriptWindowAddRegionName");
+    return false;
+}
+
+bool scriptWindowAddRegionPoint(int x, int y, bool a3)
+{
+    (void)x;
+    (void)y;
+    (void)a3;
+    serverStubHeadlessOnce("scriptWindowAddRegionPoint");
+    return false;
+}
+
+bool scriptWindowAddRegionProc(const char* regionName, Program* program, int a3, int a4, int a5, int a6)
+{
+    (void)regionName;
+    (void)program;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    (void)a6;
+    serverStubHeadlessOnce("scriptWindowAddRegionProc");
+    return false;
+}
+
+bool scriptWindowAddRegionRightProc(const char* regionName, Program* program, int a3, int a4)
+{
+    (void)regionName;
+    (void)program;
+    (void)a3;
+    (void)a4;
+    serverStubHeadlessOnce("scriptWindowAddRegionRightProc");
+    return false;
+}
+
+bool scriptWindowCheckRegionExists(const char* regionName)
+{
+    (void)regionName;
+    serverStubHeadlessOnce("scriptWindowCheckRegionExists");
+    return false;
+}
+
+int scriptWindowCreate(const char* windowName, int x, int y, int width, int height, ColorWithFlags color, WindowFlags flags)
+{
+    (void)windowName;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    (void)color;
+    (void)flags;
+    serverStubHeadlessOnce("scriptWindowCreate");
+    return -1;
+}
+
+bool scriptWindowDelete(const char* windowName)
+{
+    (void)windowName;
+    serverStubHeadlessOnce("scriptWindowDelete");
+    return false;
+}
+
+bool scriptWindowDeleteButton(const char* buttonName)
+{
+    (void)buttonName;
+    serverStubHeadlessOnce("scriptWindowDeleteButton");
+    return false;
+}
+
+bool scriptWindowDeleteRegion(const char* regionName)
+{
+    (void)regionName;
+    serverStubHeadlessOnce("scriptWindowDeleteRegion");
+    return false;
+}
+
+bool scriptWindowDisplay(char* fileName, int x, int y, int width, int height)
+{
+    (void)fileName;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    serverStubHeadlessOnce("scriptWindowDisplay");
+    return false;
+}
+
+bool scriptWindowDraw()
+{
+    serverStubHeadlessOnce("scriptWindowDraw");
+    return false;
+}
+
+void scriptWindowEndRegion()
+{
+    serverStubHeadlessOnce("scriptWindowEndRegion");
+}
+
+bool scriptWindowFill(float r, float g, float b)
+{
+    (void)r;
+    (void)g;
+    (void)b;
+    serverStubHeadlessOnce("scriptWindowFill");
+    return false;
+}
+
+bool scriptWindowFillRect(int x, int y, int width, int height, float r, float g, float b)
+{
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    (void)r;
+    (void)g;
+    (void)b;
+    serverStubHeadlessOnce("scriptWindowFillRect");
+    return false;
+}
+
+bool scriptWindowFormatMessage(char* string, int x, int y, int width, int height, TextAlignment textAlignment)
+{
+    (void)string;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    (void)textAlignment;
+    serverStubHeadlessOnce("scriptWindowFormatMessage");
+    return false;
+}
+
+unsigned char*scriptWindowGetBuffer()
+{
+    serverStubHeadlessOnce("scriptWindowGetBuffer");
+    return nullptr;
+}
+
+int scriptWindowGetWindow(int index)
+{
+    (void)index;
+    serverStubHeadlessOnce("scriptWindowGetWindow");
+    return -1;
+}
+
+bool scriptWindowGotoXY(int x, int y)
+{
+    (void)x;
+    (void)y;
+    serverStubHeadlessOnce("scriptWindowGotoXY");
+    return false;
+}
+
+int scriptWindowHeight()
+{
+    serverStubHeadlessOnce("scriptWindowHeight");
+    return 0;
+}
+
+bool scriptWindowHide()
+{
+    serverStubHeadlessOnce("scriptWindowHide");
+    return false;
+}
+
+bool scriptWindowHideNamed(const char* name)
+{
+    (void)name;
+    serverStubHeadlessOnce("scriptWindowHideNamed");
+    return false;
+}
+
+int scriptWindowMoviePlaying()
+{
+    serverStubHeadlessOnce("scriptWindowMoviePlaying");
+    return 0;
+}
+
+int scriptWindowOutput(const char* string)
+{
+    (void)string;
+    serverStubHeadlessOnce("scriptWindowOutput");
+    return 0;
+}
+
+bool scriptWindowPlayMovie(char* filePath)
+{
+    (void)filePath;
+    serverStubHeadlessOnce("scriptWindowPlayMovie");
+    return false;
+}
+
+bool scriptWindowPlayMovieRect(char* filePath, int x, int y, int w, int h)
+{
+    (void)filePath;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    serverStubHeadlessOnce("scriptWindowPlayMovieRect");
+    return false;
+}
+
+bool scriptWindowPrintRect(char* string, int wrapWidth, TextAlignment textAlignment)
+{
+    (void)string;
+    (void)wrapWidth;
+    (void)textAlignment;
+    serverStubHeadlessOnce("scriptWindowPrintRect");
+    return false;
+}
+
+int scriptWindowPush(const char* windowName)
+{
+    (void)windowName;
+    serverStubHeadlessOnce("scriptWindowPush");
+    return 0;
+}
+
+bool scriptWindowRefreshRegions()
+{
+    serverStubHeadlessOnce("scriptWindowRefreshRegions");
+    return false;
+}
+
+int scriptWindowResize(const char* windowName, int x, int y, int width, int height)
+{
+    (void)windowName;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    serverStubHeadlessOnce("scriptWindowResize");
+    return 0;
+}
+
+int scriptWindowScale(const char* windowName, int x, int y, int width, int height)
+{
+    (void)windowName;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    serverStubHeadlessOnce("scriptWindowScale");
+    return 0;
+}
+
+bool scriptWindowSelectId(int index)
+{
+    (void)index;
+    serverStubHeadlessOnce("scriptWindowSelectId");
+    return false;
+}
+
+bool scriptWindowSetButtonFlag(const char* buttonName, int value)
+{
+    (void)buttonName;
+    (void)value;
+    serverStubHeadlessOnce("scriptWindowSetButtonFlag");
+    return false;
+}
+
+bool scriptWindowSetFlag(int windowId, WindowFlags bitFlag, bool enabled)
+{
+    (void)windowId;
+    (void)bitFlag;
+    (void)enabled;
+    serverStubHeadlessOnce("scriptWindowSetFlag");
+    return false;
+}
+
+int scriptWindowSetHighlightColor(float r, float g, float b)
+{
+    (void)r;
+    (void)g;
+    (void)b;
+    serverStubHeadlessOnce("scriptWindowSetHighlightColor");
+    return 0;
+}
+
+bool scriptWindowSetMovieFlags(MovieFlags flags)
+{
+    (void)flags;
+    serverStubHeadlessOnce("scriptWindowSetMovieFlags");
+    return false;
+}
+
+bool scriptWindowSetNamedFlag(const char* name, WindowFlags bitFlag, bool enabled)
+{
+    (void)name;
+    (void)bitFlag;
+    (void)enabled;
+    serverStubHeadlessOnce("scriptWindowSetNamedFlag");
+    return false;
+}
+
+bool scriptWindowSetRegionFlag(const char* regionName, int value)
+{
+    (void)regionName;
+    (void)value;
+    serverStubHeadlessOnce("scriptWindowSetRegionFlag");
+    return false;
+}
+
+int scriptWindowSetTextColor(float r, float g, float b)
+{
+    (void)r;
+    (void)g;
+    (void)b;
+    serverStubHeadlessOnce("scriptWindowSetTextColor");
+    return 0;
+}
+
+int scriptWindowSetTextFlags(DrawTextFlags flags)
+{
+    (void)flags;
+    serverStubHeadlessOnce("scriptWindowSetTextFlags");
+    return 0;
+}
+
+bool scriptWindowShow()
+{
+    serverStubHeadlessOnce("scriptWindowShow");
+    return false;
+}
+
+bool scriptWindowShowNamed(const char* name)
+{
+    (void)name;
+    serverStubHeadlessOnce("scriptWindowShowNamed");
+    return false;
+}
+
+bool scriptWindowStartRegion(int initialCapacity)
+{
+    (void)initialCapacity;
+    serverStubHeadlessOnce("scriptWindowStartRegion");
+    return false;
+}
+
+void scriptWindowStopMovie()
+{
+    serverStubHeadlessOnce("scriptWindowStopMovie");
+}
+
+void scriptWindowUpdateAll()
+{
+
+}
+
+int scriptWindowWidth()
+{
+    serverStubHeadlessOnce("scriptWindowWidth");
+    return 0;
+}
+
+bool sfall_kb_is_key_pressed(int key)
+{
+    (void)key;
+    serverStubHeadlessOnce("sfall_kb_is_key_pressed");
+    return false;
+}
+
+void sfall_kb_press_key(int key)
+{
+    (void)key;
+    serverStubHeadlessOnce("sfall_kb_press_key");
+}
+
+int showDialogBox(const char* title, const char** body, int bodyLength, int x, int y, ColorWithFlags titleColor, const char* secondaryButtonText, ColorWithFlags bodyColor, DialogBoxOptions flags)
+{
+    (void)title;
+    (void)body;
+    (void)bodyLength;
+    (void)x;
+    (void)y;
+    (void)titleColor;
+    (void)secondaryButtonText;
+    (void)bodyColor;
+    (void)flags;
+    serverStubHeadlessOnce("showDialogBox");
+    return 0;
+}
+
+bool showMessageBox(const char* str)
+{
+    (void)str;
+    serverStubHeadlessOnce("showMessageBox");
+    return false;
+}
+
+int skilldexGetWindow()
+{
+    serverStubHeadlessOnce("skilldexGetWindow");
+    return 0;
+}
+
+Sound*soundAllocate(SoundType type, SoundFlags soundFlags)
+{
+    (void)type;
+    (void)soundFlags;
+    serverStubHeadlessOnce("soundAllocate");
+    return nullptr;
+}
+
+const char*soundGetErrorDescription(SoundError err)
+{
+    (void)err;
+    return "no sound on a dedicated server";
+}
+
+bool soundIsType(Sound* sound, SoundType type)
+{
+    (void)sound;
+    (void)type;
+    serverStubHeadlessOnce("soundIsType");
+    return false;
+}
+
+int speechIsEnabled()
+{
+    return 0;
+}
+
+int speechLoad(const char* fileName, GameSoundReadLimitMode readLimitMode, GameSoundStorageType storageType, GameSoundLoopingMode loopingMode)
+{
+    (void)fileName;
+    (void)readLimitMode;
+    (void)storageType;
+    (void)loopingMode;
+    serverStubHeadlessOnce("speechLoad");
+    return -1;
+}
+
+void tileRefreshGame(Rect* rect, MapElevation elevation)
+{
+    serverStubAbort("tileRefreshGame");
+}
+
+void tileRefreshMapper(Rect* rect, MapElevation elevation)
+{
+    serverStubAbort("tileRefreshMapper");
+}
+
+void tileRenderFloor(const TileFrmId& frmId, int x, int y, Rect* rect)
+{
+    (void)frmId;
+    (void)x;
+    (void)y;
+    (void)rect;
+}
+
+void tileWindowRefreshRect(Rect* rect, MapElevation elevation)
+{
+    (void)rect;
+    (void)elevation;
+}
+
+void tile_hires_stencil_init()
+{
+
+}
+
+void tile_hires_stencil_on_center_tile_or_elevation_change()
+{
+
+}
+
+void tile_hires_stencil_on_map_load()
+{
+
+}
+
+void touch_set_pan_mode(const bool value)
+{
+    (void)value;
+}
+
+void touch_set_touchscreen_mode(const bool value)
+{
+    (void)value;
+}
+
+int windowCreate(int x, int y, int width, int height, ColorWithFlags color, WindowFlags flags)
+{
+    serverStubAbort("windowCreate");
+}
+
+void windowDrawText(int win, const char* str, int maxWidth, int x, int y, ColorWithFlags color)
+{
+    serverStubAbort("windowDrawText");
+}
+
+void windowFill(int win, int x, int y, int width, int height, ColorWithFlags color)
+{
+    (void)win;
+    (void)x;
+    (void)y;
+    (void)width;
+    (void)height;
+    (void)color;
+    serverStubHeadlessOnce("windowFill");
+}
+
+Buffer2D windowGetBuffer2D(int win)
+{
+    (void)win;
+    serverStubHeadlessOnce("windowGetBuffer2D");
+    return {};
+}
+
+Window*windowGetWindow(int win)
+{
+    (void)win;
+    serverStubHeadlessOnce("windowGetWindow");
+    return nullptr;
+}
+
+int windowGetXres()
+{
+    return kHeadlessScreenWidth;
+}
+
+int windowGetYres()
+{
+    return kHeadlessScreenHeight;
+}
+
+// ►► A script can ask for each of these, whatever screen it believes is up: Fallout Et Tu's
+// timer draws on the Pip-Boy while a player rests. There is no window here, and what to do
+// without one is every caller's own business; it is never a reason to stop everybody's game.
+char* _colorError() { serverStubHeadlessOnce("_colorError"); static char none[] = ""; return none; }
+int _dialogGetDialogDepth() { serverStubHeadlessOnce("_dialogGetDialogDepth"); return 0; }
+int _dialogGetExitPoint() { serverStubHeadlessOnce("_dialogGetExitPoint"); return 0; }
+int _dialogGetMediaFlag() { serverStubHeadlessOnce("_dialogGetMediaFlag"); return 0; }
+int _dialogGotoReply(const char* a1) { serverStubHeadlessOnce("_dialogGotoReply"); return 0; }
+int _dialogOption(const char* a1, const char* a2) { serverStubHeadlessOnce("_dialogOption"); return 0; }
+int _dialogOptionProc(const char* a1, int a2) { serverStubHeadlessOnce("_dialogOptionProc"); return 0; }
+int _dialogReply(const char* a1, const char* a2) { serverStubHeadlessOnce("_dialogReply"); return 0; }
+int _dialogRestart() { serverStubHeadlessOnce("_dialogRestart"); return 0; }
+int _dialogSetOptionFlags(int flags) { serverStubHeadlessOnce("_dialogSetOptionFlags"); return 0; }
+int _dialogSetScrollDown(int a1, int a2, char* a3, char* a4, char* a5, char* a6, int a7) { serverStubHeadlessOnce("_dialogSetScrollDown"); return 0; }
+int _dialogSetScrollUp(int a1, int a2, char* a3, char* a4, char* a5, char* a6, int a7) { serverStubHeadlessOnce("_dialogSetScrollUp"); return 0; }
+int _dialogStart(Program* a1) { serverStubHeadlessOnce("_dialogStart"); return 0; }
+int _dialogToggleMediaFlag(int a1) { serverStubHeadlessOnce("_dialogToggleMediaFlag"); return 0; }
+void _fillBuf3x3(unsigned char* src, int srcWidth, int srcHeight, unsigned char* dest, int destWidth, int destHeight) { serverStubHeadlessOnce("_fillBuf3x3"); }
+unsigned char* _getSystemPalette() { serverStubHeadlessOnce("_getSystemPalette"); static unsigned char black[768]; return black; }
+int _popWindow() { serverStubHeadlessOnce("_popWindow"); return 0; }
+void _setSystemPalette(unsigned char* palette) { serverStubHeadlessOnce("_setSystemPalette"); }
+bool colorPaletteLoad(const char* path) { serverStubHeadlessOnce("colorPaletteLoad"); return false; }
+bool cursorIsHidden() { serverStubHeadlessOnce("cursorIsHidden"); return false; }
+int dialogSetBorder(int a1, int a2) { serverStubHeadlessOnce("dialogSetBorder"); return 0; }
+int dialogSetOptionSpacing(int value) { serverStubHeadlessOnce("dialogSetOptionSpacing"); return 0; }
+void interfaceRenderArmorClass(bool animate) { serverStubHeadlessOnce("interfaceRenderArmorClass"); }
+bool mouseManagerSetMouseShape(char* fileName, int a2, int a3) { serverStubHeadlessOnce("mouseManagerSetMouseShape"); return false; }
+SoundError soundDelete(Sound* sound) { serverStubHeadlessOnce("soundDelete"); return SOUND_NOT_INITIALIZED; }
+bool soundIsPlaying(Sound* sound) { serverStubHeadlessOnce("soundIsPlaying"); return false; }
+SoundError soundLoad(Sound* sound, char* filePath) { serverStubHeadlessOnce("soundLoad"); return SOUND_NOT_INITIALIZED; }
+SoundError soundPause(Sound* sound) { serverStubHeadlessOnce("soundPause"); return SOUND_NOT_INITIALIZED; }
+SoundError soundPlay(Sound* sound) { serverStubHeadlessOnce("soundPlay"); return SOUND_NOT_INITIALIZED; }
+SoundError soundResume(Sound* sound) { serverStubHeadlessOnce("soundResume"); return SOUND_NOT_INITIALIZED; }
+SoundError soundSetCallback(Sound* sound, SoundCallback* callback, void* userData) { serverStubHeadlessOnce("soundSetCallback"); return SOUND_NOT_INITIALIZED; }
+SoundError soundSetChannels(Sound* sound, int channels) { serverStubHeadlessOnce("soundSetChannels"); return SOUND_NOT_INITIALIZED; }
+SoundError soundSetLooping(Sound* sound, int loops) { serverStubHeadlessOnce("soundSetLooping"); return SOUND_NOT_INITIALIZED; }
+SoundError soundStop(Sound* sound) { serverStubHeadlessOnce("soundStop"); return SOUND_NOT_INITIALIZED; }
+unsigned char* windowGetBuffer(int win) { serverStubHeadlessOnce("windowGetBuffer"); return nullptr; }
+int windowGetHeight(int win) { serverStubHeadlessOnce("windowGetHeight"); return -1; }
+int windowGetRect(int win, Rect* rect) { serverStubHeadlessOnce("windowGetRect"); return -1; }
+int windowGetWidth(int win) { serverStubHeadlessOnce("windowGetWidth"); return -1; }
+void windowRefresh(int win) { serverStubHeadlessOnce("windowRefresh"); }
+void windowRefreshRect(int win, const Rect* rect) { serverStubHeadlessOnce("windowRefreshRect"); }
+int windowSetFont(int a1) { serverStubHeadlessOnce("windowSetFont"); return 0; }
+
 } // namespace fallout
 
 // ---- global-namespace symbols ----
@@ -938,6 +2076,11 @@ bool clientDialogSpeakerIsPartyMember() { return false; } // never reached: gate
 void delay_ms(int ms) { (void)ms; fallout::serverStubAbort("delay_ms"); }
 // ---- sfall keyboard helpers live in the GLOBAL namespace ----
 // HEADLESS-SAFE (sfall `key_pressed`): no keyboard attached to a server.
-bool sfall_kb_is_key_pressed(int key) { (void)key; fallout::serverStubHeadlessOnce("sfall_kb_is_key_pressed"); return false; }
 // HEADLESS-SAFE (sfall `tap_key`): nothing to type into.
-void sfall_kb_press_key(int key) { (void)key; fallout::serverStubHeadlessOnce("sfall_kb_press_key"); }
+// No keyboard on a server: every key reads as up.
+extern "C" const Uint8* SDLCALL SDL_GetKeyboardState(int* numkeys)
+{
+    static const Uint8 kNoKeys[SDL_NUM_SCANCODES] = {};
+    if (numkeys != nullptr) *numkeys = SDL_NUM_SCANCODES;
+    return kNoKeys;
+}

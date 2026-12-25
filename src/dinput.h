@@ -20,9 +20,15 @@ typedef struct KeyboardData {
 
 bool directInputInit();
 void directInputFree();
+bool mouseDeviceUsesRelativeMode();
+bool mouseDeviceInitMode();
+unsigned int mouseDeviceMotionGeneration();
+void mouseDeviceRefreshWindowMapping();
+void mouseDeviceSetLogicalPosition(int x, int y);
 bool mouseDeviceAcquire();
 bool mouseDeviceUnacquire();
 bool mouseDeviceGetData(MouseData* mouseData);
+SDL_Point mouseDeviceSamplePosition();
 bool keyboardDeviceAcquire();
 bool keyboardDeviceUnacquire();
 bool keyboardDeviceReset();

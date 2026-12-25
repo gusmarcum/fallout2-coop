@@ -292,7 +292,7 @@ def reconstruct_binary(stream_path):
     if r.take(4) != NETSTREAM_MAGIC:
         raise ValueError("not a netstream (bad magic)")
     version = r.u16()
-    if version not in (1, 2, 3, 4):
+    if version not in (1, 2, 3, 4, 5):
         raise ValueError(f"unsupported netstream version {version}")
     # v2 appends an i32 sessionId: over a socket it is the receiving client's own
     # id (the one per-client field in the protocol); in a FILE log it is 0. Either

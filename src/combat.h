@@ -3,15 +3,23 @@
 
 #include "combat_defs.h"
 #include "db.h"
+#include "enums.h"
 #include "obj_types.h"
-#include "proto_types.h"
 
 namespace fallout {
 
 extern int _combatNumTurns;
-extern unsigned int gCombatState;
+extern CombatState gCombatState;
 
 extern int _combat_free_move;
+
+struct MeleeApproach {
+    int tile = -1;
+    int movementAp = 0;
+    int attackAp = 0;
+
+    bool isAffordable() const;
+};
 
 int combatInit();
 void combatReset();
@@ -19,7 +27,7 @@ void combatExit();
 int _find_cid(int a1, int a2, Object** a3, int a4);
 int combatLoad(File* stream);
 int combatSave(File* stream);
-bool _combat_safety_invalidate_weapon(Object* attacker, Object* weapon, int hitMode, Object* defender, int* safeDistancePtr);
+bool _combat_safety_invalidate_weapon(Object* attacker, Object* weapon, HitMode hitMode, Object* defender, int* safeDistancePtr);
 bool _combatTestIncidentalHit(Object* attacker, Object* defender, Object* attackerFriend, Object* weapon);
 Object* _combat_whose_turn();
 // A viewer runs no combat loop, so nothing there sets whose turn it is: it is told
@@ -45,7 +53,7 @@ Object* aiInfoGetLastTarget(Object* obj);
 int aiInfoSetLastTarget(Object* a1, Object* a2);
 Object* aiInfoGetLastItem(Object* obj);
 int aiInfoSetLastItem(Object* obj, Object* a2);
-void _combat_update_critter_outline_for_los(Object* critter, bool a2);
+void _combat_update_critter_outline_for_los(Object* critter, bool enableOutline);
 void _combat_over_from_load();
 // `earner` is the player actor the XP belongs to; nullptr means gDude (vanilla
 // behavior). Pass one wherever the caller knows who made the kill
@@ -135,7 +143,7 @@ void _combat(CombatStartData* csd);
 // a `cattack` verb; _combat_attack_this calls it at the commit point instead of
 // _combat_attack when clientViewerActive(). Null (and thus inert) everywhere else.
 void combatSetViewerAttackHook(void (*hook)(Object* target, int hitMode, int hitLocation));
-void attackInit(Attack* attack, Object* attacker, Object* defender, int hitMode, int hitLocation);
+void attackInit(Attack* attack, Object* attacker, Object* defender, HitMode hitMode, HitLocation hitLocation);
 
 // True iff an in-combat MOVE bracket should record its walk over the presentation record
 // channel (COMBAT_MOVE_RECORD_DESIGN.md). Used by combat_ai/combat_drain to wrap the
@@ -147,12 +155,12 @@ bool combatMoveRecorded();
 // deferred authoritative walk. No-op when !recording. See combat.cc.
 void combatMoveRecordClose(bool recording, Object* actor);
 
-int _combat_attack(Object* attacker, Object* defender, int hitMode, int hitLocation);
+int _combat_attack(Object* attacker, Object* defender, HitMode hitMode, HitLocation hitLocation);
 int _combat_bullet_start(const Object* attacker, const Object* target);
 void _compute_explosion_on_extras(Attack* attack, bool isFromAttacker, bool isGrenade, bool noDamage);
-int _determine_to_hit(Object* a1, Object* a2, int hitLocation, int hitMode);
-int _determine_to_hit_no_range(Object* attacker, Object* defender, int hitLocation, int hitMode, unsigned char* a5);
-int _determine_to_hit_from_tile(Object* attacker, int tile, Object* defender, int hitLocation, int hitMode);
+int _determine_to_hit(Object* a1, Object* a2, HitLocation hitLocation, HitMode hitMode);
+int _determine_to_hit_no_range(Object* attacker, Object* defender, HitLocation hitLocation, HitMode hitMode, unsigned char* a5);
+int _determine_to_hit_from_tile(Object* attacker, int tile, Object* defender, HitLocation hitLocation, HitMode hitMode);
 void attackComputeDeathFlags(Attack* attack);
 void _apply_damage(Attack* attack, bool animated);
 void _combat_display(Attack* attack);
@@ -163,9 +171,9 @@ void _combat_display(Attack* attack);
 void combatNarrateAttack(Attack* attack);
 void _combat_anim_begin();
 void _combat_anim_finished();
-int _combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool aiming);
-bool _combat_to_hit(Object* target, int* accuracy);
-void _combat_attack_this(Object* target);
+CombatBadShot _combat_check_bad_shot(Object* attacker, Object* defender, HitMode hitMode, bool aiming);
+bool _combat_to_hit(Object* target, int* accuracy, MeleeApproach* approach = nullptr);
+void _combat_attack_this(Object* target, bool allowMeleeApproach = false);
 void _combat_outline_on();
 void _combat_outline_off();
 void _combat_highlight_change();
@@ -176,29 +184,32 @@ void _combat_delete_critter(Object* obj);
 void _combatKillCritterOutsideCombat(Object* critter_obj, char* msg);
 
 int combatGetTargetHighlight();
-int criticalsGetValue(int killType, int hitLocation, int effect, int dataMember);
-void criticalsSetValue(int killType, int hitLocation, int effect, int dataMember, int value);
-void criticalsResetValue(int killType, int hitLocation, int effect, int dataMember);
-int unarmedGetDamage(int hitMode, int* minDamagePtr, int* maxDamagePtr);
-int unarmedGetBonusCriticalChance(int hitMode);
-int unarmedGetActionPointCost(int hitMode);
-bool unarmedIsPenetrating(int hitMode);
-int unarmedGetPunchHitMode(bool isSecondary);
-int unarmedGetKickHitMode(bool isSecondary);
-bool unarmedIsPenetrating(int hitMode);
+int criticalsGetValue(KillType killType, HitLocation hitLocation, CriticalEffect effect, CriticalHitDataMember dataMember);
+void criticalsSetValue(KillType killType, HitLocation hitLocation, CriticalEffect effect, CriticalHitDataMember dataMember, int value);
+void criticalsResetValue(KillType killType, HitLocation hitLocation, CriticalEffect effect, CriticalHitDataMember dataMember);
+bool criticalsNoTimeLimits();
+int unarmedGetDamage(HitMode hitMode, int* minDamagePtr, int* maxDamagePtr);
+int unarmedGetBonusCriticalChance(HitMode hitMode);
+int unarmedGetActionPointCost(HitMode hitMode);
+bool unarmedIsPenetrating(HitMode hitMode);
+HitMode unarmedGetPunchHitMode(bool isSecondary);
+HitMode unarmedGetKickHitMode(bool isSecondary);
+bool unarmedIsPenetrating(HitMode hitMode);
 bool damageModGetBonusHthDamageFix();
 bool damageModGetDisplayBonusDamage();
-int combat_get_hit_location_penalty(int hit_location);
-void combat_set_hit_location_penalty(int hit_location, int penalty);
+int combat_get_hit_location_penalty(HitLocation hitLocation);
+void combat_set_hit_location_penalty(HitLocation hitLocation, int penalty);
 void combat_reset_hit_location_penalty();
+void combatSetFo1HitChance(bool enabled);
+void combatResetFo1HitChance();
 Attack* combat_get_data();
 
 static inline bool isInCombat()
 {
-    return (gCombatState & COMBAT_STATE_0x01) != 0;
+    return (gCombatState & COMBAT_STATE_IN_COMBAT) != 0;
 }
 
-static inline bool isUnarmedHitMode(int hitMode)
+static inline bool isUnarmedHitMode(HitMode hitMode)
 {
     return hitMode == HIT_MODE_PUNCH
         || hitMode == HIT_MODE_KICK

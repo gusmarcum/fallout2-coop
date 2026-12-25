@@ -5,6 +5,7 @@
 #include "display_monitor.h"
 #include "game.h"
 #include "game_sound.h"
+#include "inventory.h"
 #include "item.h"
 #include "map.h"
 #include "memory.h"
@@ -16,12 +17,13 @@
 #include "proto_instance.h"
 #include "scripts.h"
 #include "server_players.h" // playerActorSlotOf — extras persist via the co-op appendix
+#include "sfall_global_scripts.h"
 
 namespace fallout {
 
 typedef struct QueueListNode {
     unsigned int time;
-    int type;
+    EventType type;
     Object* owner;
     void* data;
     struct QueueListNode* next;
@@ -32,50 +34,64 @@ typedef struct EventTypeDescription {
     QueueEventDataFreeProc* freeProc;
     QueueEventDataReadProc* readProc;
     QueueEventDataWriteProc* writeProc;
-    bool field_10;
-    QueueEventHandler* field_14;
+    bool clearOnMapExit; // unused
+    QueueEventHandler* mapExitHandlerProc; // unused
 } EventTypeDescription;
 
 static int flareEventProcess(Object* obj, void* data);
 static int explosionEventProcess(Object* obj, void* data);
-static int _queue_explode_exit(Object* obj, void* data);
-static int _queue_do_explosion_(Object* obj, bool animate);
+static int explosionExit(Object* obj, void* data);
+static int explosionProcess(Object* obj, bool animate);
 static int explosionFailureEventProcess(Object* obj, void* data);
 
 // Last queue list node found during [queueFindFirstEvent] and
 // [queueFindNextEvent] calls.
 //
-// 0x51C690
+// 0x51C690 tmpQNode
 static QueueListNode* gLastFoundQueueListNode = nullptr;
 
-// 0x6648C0
+// 0x6648C0 queue
 static QueueListNode* gQueueListHead;
 
-// 0x51C540
+// 0x51C540 q_func
 static EventTypeDescription gEventTypeDescriptions[EVENT_TYPE_COUNT] = {
-    { drugEffectEventProcess, internal_free, drugEffectEventRead, drugEffectEventWrite, true, _item_d_clear },
-    { knockoutEventProcess, nullptr, nullptr, nullptr, true, _critter_wake_clear },
-    { withdrawalEventProcess, internal_free, withdrawalEventRead, withdrawalEventWrite, true, _item_wd_clear },
+    // EVENT_TYPE_DRUG
+    { drugEffectEventProcess, internal_free, drugEffectEventRead, drugEffectEventWrite, true, drugItemClear },
+    // EVENT_TYPE_KNOCKOUT
+    { knockoutEventProcess, nullptr, nullptr, nullptr, true, knockoutClear },
+    // EVENT_TYPE_WITHDRAWAL
+    { withdrawalEventProcess, internal_free, withdrawalEventRead, withdrawalEventWrite, true, withdrawalClear },
+    // EVENT_TYPE_SCRIPT
     { scriptEventProcess, internal_free, scriptEventRead, scriptEventWrite, true, nullptr },
+    // EVENT_TYPE_GAME_TIME
     { gameTimeEventProcess, nullptr, nullptr, nullptr, true, nullptr },
+    // EVENT_TYPE_POISON
     { poisonEventProcess, nullptr, nullptr, nullptr, false, nullptr },
+    // EVENT_TYPE_RADIATION
     { radiationEventProcess, internal_free, radiationEventRead, radiationEventWrite, false, nullptr },
+    // EVENT_TYPE_FLARE
     { flareEventProcess, nullptr, nullptr, nullptr, true, flareEventProcess },
-    { explosionEventProcess, nullptr, nullptr, nullptr, true, _queue_explode_exit },
-    { miscItemTrickleEventProcess, nullptr, nullptr, nullptr, true, _item_m_turn_off_from_queue },
-    { sneakEventProcess, nullptr, nullptr, nullptr, true, _critter_sneak_clear },
-    { explosionFailureEventProcess, nullptr, nullptr, nullptr, true, _queue_explode_exit },
+    // EVENT_TYPE_EXPLOSION
+    { explosionEventProcess, nullptr, nullptr, nullptr, true, explosionExit },
+    // EVENT_TYPE_ITEM_TRICKLE
+    { miscItemTrickleEventProcess, nullptr, nullptr, nullptr, true, miscItemTurnOffFromQueue },
+    // EVENT_TYPE_SNEAK
+    { sneakEventProcess, nullptr, nullptr, nullptr, true, critterDisableSneak },
+    // EVENT_TYPE_EXPLOSION_FAILURE
+    { explosionFailureEventProcess, nullptr, nullptr, nullptr, true, explosionExit },
+    // EVENT_TYPE_MAP_UPDATE_EVENT
     { mapUpdateEventProcess, nullptr, nullptr, nullptr, true, nullptr },
+    // EVENT_TYPE_GSOUND_SFX_EVENT
     { ambientSoundEffectEventProcess, internal_free, nullptr, nullptr, true, nullptr },
 };
 
-// 0x4A2320
+// 0x4A2320 queue_init
 void queueInit()
 {
     gQueueListHead = nullptr;
 }
 
-// 0x4A2330
+// 0x4A2330 queue_reset
 int queueExit()
 {
     queueClear();
@@ -120,7 +136,7 @@ static Object* queueFindEventOwner(int objectId)
     return queued != nullptr ? queued : first;
 }
 
-// 0x4A2338
+// 0x4A2338 queue_load
 int queueLoad(File* stream)
 {
     int count;
@@ -147,7 +163,13 @@ int queueLoad(File* stream)
             break;
         }
 
-        if (fileReadInt32(stream, &(queueListNode->type)) == -1) {
+        if (fileReadInt32Enum<EventType>(stream, &(queueListNode->type)) == -1) {
+            internal_free(queueListNode);
+            rc = -1;
+            break;
+        }
+
+        if (queueListNode->type < EVENT_TYPE_FIRST || queueListNode->type >= EVENT_TYPE_COUNT) {
             internal_free(queueListNode);
             rc = -1;
             break;
@@ -215,7 +237,7 @@ int queueLoad(File* stream)
     return rc;
 }
 
-// 0x4A24E0
+// 0x4A24E0 queue_save
 // True for an event owned by an EXTRA player actor (registry slot >= 1). Those
 // persist ONLY through the co-op appendix (queueSaveEventsForOwner), never the
 // global queue section: queueLoad rebinds owners by id inside the save handler
@@ -363,7 +385,7 @@ int queueLoadEventsForOwner(File* stream, Object* owner)
 
         // queueAddEvent takes ownership of `data`; free it ourselves only if the
         // add fails (it never frees on failure).
-        if (queueAddEvent(delay, owner, data, type) == -1) {
+        if (queueAddEvent(delay, owner, data, static_cast<EventType>(type)) == -1) {
             if (data != nullptr && eventTypeDescription->freeProc != nullptr) {
                 eventTypeDescription->freeProc(data);
             }
@@ -374,8 +396,8 @@ int queueLoadEventsForOwner(File* stream, Object* owner)
     return 0;
 }
 
-// 0x4A258C
-int queueAddEvent(int delay, Object* obj, void* data, int eventType)
+// 0x4A258C queue_add
+int queueAddEvent(int delay, Object* obj, void* data, EventType eventType)
 {
     QueueListNode* newQueueListNode = (QueueListNode*)internal_malloc(sizeof(QueueListNode));
     if (newQueueListNode == nullptr) {
@@ -407,7 +429,7 @@ int queueAddEvent(int delay, Object* obj, void* data, int eventType)
     return 0;
 }
 
-// 0x4A25F4
+// 0x4A25F4 queue_remove
 int queueRemoveEvents(Object* owner)
 {
     QueueListNode* queueListNode = gQueueListHead;
@@ -435,8 +457,8 @@ int queueRemoveEvents(Object* owner)
     return 0;
 }
 
-// 0x4A264C
-int queueRemoveEventsByType(Object* owner, int eventType)
+// 0x4A264C queue_remove_this
+int queueRemoveEventsByType(Object* owner, EventType eventType)
 {
     QueueListNode* queueListNode = gQueueListHead;
     QueueListNode** queueListNodePtr = &gQueueListHead;
@@ -465,8 +487,8 @@ int queueRemoveEventsByType(Object* owner, int eventType)
 
 // Returns true if there is at least one event of given type scheduled.
 //
-// 0x4A26A8
-bool queueHasEvent(Object* owner, int eventType)
+// 0x4A26A8 queue_find
+bool queueHasEvent(Object* owner, EventType eventType)
 {
     QueueListNode* queueListEvent = gQueueListHead;
     while (queueListEvent != nullptr) {
@@ -480,10 +502,15 @@ bool queueHasEvent(Object* owner, int eventType)
     return false;
 }
 
-// 0x4A26D0
-int queueProcessEvents()
+// 0x4A26D0 queue_process
+int queueProcessEvents(EventType* interruption)
 {
+    if (interruption != nullptr) {
+        *interruption = EVENT_TYPE_COUNT;
+    }
+
     unsigned int time = gameTimeGetTime();
+    sfall_gl_scr_execute_due_timers(time);
     // TODO: this is 0 or 1, but in some cases -1. Probably needs to be bool.
     int stopProcess = 0;
 
@@ -497,6 +524,9 @@ int queueProcessEvents()
 
         EventTypeDescription* eventTypeDescription = &(gEventTypeDescriptions[queueListNode->type]);
         stopProcess = eventTypeDescription->handlerProc(queueListNode->owner, queueListNode->data);
+        if (stopProcess != 0 && interruption != nullptr) {
+            *interruption = queueListNode->type;
+        }
 
         if (eventTypeDescription->freeProc != nullptr) {
             eventTypeDescription->freeProc(queueListNode->data);
@@ -508,7 +538,7 @@ int queueProcessEvents()
     return stopProcess;
 }
 
-// 0x4A2748
+// 0x4A2748 queue_clear
 void queueClear()
 {
     QueueListNode* queueListNode = gQueueListHead;
@@ -528,8 +558,8 @@ void queueClear()
     gQueueListHead = nullptr;
 }
 
-// 0x4A2790
-void _queue_clear_type(int eventType, QueueEventHandler* fn, Object* owner)
+// 0x4A2790 queue_clear_type
+void queueClearByEventType(EventType eventType, QueueEventHandler* fn, Object* owner)
 {
     QueueListNode** ptr = &gQueueListHead;
     QueueListNode* curr = *ptr;
@@ -564,9 +594,14 @@ void _queue_clear_type(int eventType, QueueEventHandler* fn, Object* owner)
     }
 }
 
-// 0x4A2808
+// 0x4A2808 queue_next_time
 unsigned int queueGetNextEventTime()
 {
+    const auto scriptTimerTime = sfall_gl_scr_next_timer_time();
+    if (scriptTimerTime && (gQueueListHead == nullptr || *scriptTimerTime < gQueueListHead->time)) {
+        return *scriptTimerTime;
+    }
+
     if (gQueueListHead == nullptr) {
         return 0;
     }
@@ -574,30 +609,39 @@ unsigned int queueGetNextEventTime()
     return gQueueListHead->time;
 }
 
-// 0x4A281C
+// 0x4A281C queue_destroy
 static int flareEventProcess(Object* obj, void* data)
 {
-    _obj_destroy(obj);
+    Object* holder = objectGetOwner(obj);
+    bool wasHeld = (obj->flags & OBJECT_IN_ANY_HAND) != OBJECT_NONE;
+
+    objectDestroy(obj);
+
+    // CE: Restore the holder's light once the burnt-out flare has left their hand.
+    if (wasHeld && holder != nullptr) {
+        critterRestoreLightWithoutFlare(holder);
+    }
+
     return 1;
 }
 
-// 0x4A2828
+// 0x4A2828 queue_explode
 static int explosionEventProcess(Object* obj, void* data)
 {
-    return _queue_do_explosion_(obj, true);
+    return explosionProcess(obj, true);
 }
 
-// 0x4A2830
-static int _queue_explode_exit(Object* obj, void* data)
+// 0x4A2830 queue_explode_exit
+static int explosionExit(Object* obj, void* data)
 {
-    return _queue_do_explosion_(obj, false);
+    return explosionProcess(obj, false);
 }
 
 // 0x4A2834
-static int _queue_do_explosion_(Object* explosive, bool animate)
+static int explosionProcess(Object* explosive, bool animate)
 {
     int tile;
-    int elevation;
+    MapElevation elevation;
 
     Object* owner = objectGetOwner(explosive);
     if (owner) {
@@ -616,14 +660,14 @@ static int _queue_do_explosion_(Object* explosive, bool animate)
     int minDamage = 0;
 
     // SFALL
-    explosiveGetDamage(explosive->pid, &minDamage, &maxDamage);
+    explosiveGetDamage(explosive, &minDamage, &maxDamage);
 
     // FIXME: I guess this is a little bit wrong, dude can never be null, I
     // guess it needs to check if owner is dude.
     if (gDude != nullptr) {
         if (perkHasRank(gDude, PERK_DEMOLITION_EXPERT)) {
-            maxDamage += 10;
-            minDamage += 10;
+            maxDamage += perkGetDemolitionExpertBonus();
+            minDamage += perkGetDemolitionExpertBonus();
         }
     }
 
@@ -634,13 +678,13 @@ static int _queue_do_explosion_(Object* explosive, bool animate)
     if (actionExplode(tile, elevation, minDamage, maxDamage, gDude, animate) == -2) {
         queueAddEvent(50, explosive, nullptr, EVENT_TYPE_EXPLOSION);
     } else {
-        _obj_destroy(explosive);
+        objectDestroy(explosive);
     }
 
     return 1;
 }
 
-// 0x4A28E4
+// 0x4A28E4 queue_premature
 static int explosionFailureEventProcess(Object* obj, void* data)
 {
     MessageListItem msg;
@@ -651,28 +695,36 @@ static int explosionFailureEventProcess(Object* obj, void* data)
         presenter()->consoleMessage(msg.text);
     }
 
-    return _queue_do_explosion_(obj, true);
+    return explosionProcess(obj, true);
 }
 
-// 0x4A2920
+// SFALL: Resolve pending explosives without animation before exit scripts can
+// advance time and process their timers.
+void queueClearMapExitExplosions()
+{
+    queueClearByEventType(EVENT_TYPE_EXPLOSION, explosionExit);
+    queueClearByEventType(EVENT_TYPE_EXPLOSION_FAILURE, explosionExit);
+}
+
+// 0x4A2920 queue_leaving_map
 void _queue_leaving_map()
 {
-    for (int eventType = 0; eventType < EVENT_TYPE_COUNT; eventType++) {
+    for (EventType eventType = EVENT_TYPE_FIRST; eventType < EVENT_TYPE_COUNT; eventType++) {
         EventTypeDescription* eventTypeDescription = &(gEventTypeDescriptions[eventType]);
-        if (eventTypeDescription->field_10) {
-            _queue_clear_type(eventType, eventTypeDescription->field_14);
+        if (eventTypeDescription->clearOnMapExit) {
+            queueClearByEventType(eventType, eventTypeDescription->mapExitHandlerProc);
         }
     }
 }
 
-// 0x4A294C
+// 0x4A294C queue_is_empty
 bool queueIsEmpty()
 {
-    return gQueueListHead == nullptr;
+    return gQueueListHead == nullptr && !sfall_gl_scr_next_timer_time().has_value();
 }
 
-// 0x4A295C
-void* queueFindFirstEvent(Object* owner, int eventType)
+// 0x4A295C queue_find_first
+void* queueFindFirstEvent(Object* owner, EventType eventType)
 {
     QueueListNode* queueListNode = gQueueListHead;
     while (queueListNode != nullptr) {
@@ -687,8 +739,8 @@ void* queueFindFirstEvent(Object* owner, int eventType)
     return nullptr;
 }
 
-// 0x4A2994
-void* queueFindNextEvent(Object* owner, int eventType)
+// 0x4A2994 queue_find_next
+void* queueFindNextEvent(Object* owner, EventType eventType)
 {
     if (gLastFoundQueueListNode != nullptr) {
         QueueListNode* queueListNode = gLastFoundQueueListNode->next;
@@ -704,6 +756,21 @@ void* queueFindNextEvent(Object* owner, int eventType)
     gLastFoundQueueListNode = nullptr;
 
     return nullptr;
+}
+
+// The data of every event of [eventType], in the queue order (the order of
+// `queueSave` and `queueLoad`).
+std::vector<void*> queueGetEventsData(EventType eventType)
+{
+    std::vector<void*> data;
+    for (QueueListNode* queueListNode = gQueueListHead; queueListNode != nullptr; queueListNode = queueListNode->next) {
+        // Same subset as queueSave writes: the callers pair this list with the
+        // global save section by position.
+        if (queueListNode->type == eventType && !queueEventBelongsToExtra(queueListNode)) {
+            data.push_back(queueListNode->data);
+        }
+    }
+    return data;
 }
 
 } // namespace fallout

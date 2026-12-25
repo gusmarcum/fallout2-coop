@@ -11,7 +11,7 @@ void delay_ms(int ms)
     }
 
     // Synthetic clock (headless replay): pacing sleeps only burn wall time.
-    // NOTE: movie_lib.cc uses delay_ms for A/V sync against the real clock —
+    // NOTE: movie_lib.cc uses delay_ms for A/V sync against the real clock â€”
     // under the synthetic clock those loops busy-spin but still terminate;
     // movies are never reached in headless probes.
     if (fallout::getTicksIsSynthetic()) {

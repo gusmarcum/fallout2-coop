@@ -1,5 +1,7 @@
 #include "pipboy.h"
 
+#include <algorithm>
+#include <assert.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +15,7 @@
 #include "color.h"
 #include "combat.h"
 #include "config.h"
+#include "content_config.h"
 #include "critter.h"
 #include "cycle.h"
 #include "dbox.h"
@@ -37,13 +40,15 @@
 #include "queue.h"
 #include "random.h"
 #include "rest.h" // restPerform — the shared rest simulation
+#include "scheduler.h"
 #include "scripts.h"
 #include "server_loop.h"
 #include "settings.h"
-#include "sfall_config.h"
+#include "sfall_script_hooks.h"
 #include "stat.h"
 #include "svga.h"
 #include "text_font.h"
+#include "touch.h"
 #include "window_manager.h"
 #include "word_wrap.h"
 #include "worldmap.h"
@@ -77,7 +82,14 @@ namespace fallout {
 
 #define PIPBOY_BOMB_COUNT (16)
 
-typedef enum Holiday {
+// constants for setting lines per page in pagination functions
+const int PIPBOY_STATUS_QUEST_LINES = 19;
+const int PIPBOY_STATUS_HOLODISK_LINES = 19;
+const int PIPBOY_AUTOMAP_LINES = 19;
+const int PIPBOY_AUTOMAP_SUB_LINES = 5;
+const int PIPBOY_STATUS_QUESTLIST_LINES = 12;
+
+enum Holiday : int {
     HOLIDAY_NEW_YEAR,
     HOLIDAY_VALENTINES_DAY,
     HOLIDAY_FOOLS_DAY,
@@ -85,47 +97,73 @@ typedef enum Holiday {
     HOLIDAY_INDEPENDENCE_DAY,
     HOLIDAY_HALLOWEEN,
     HOLIDAY_THANKSGIVING_DAY,
-    HOLIDAY_CRISTMAS,
+    HOLIDAY_CHRISTMAS,
     HOLIDAY_COUNT,
-} Holiday;
+    HOLIDAY_FIRST = HOLIDAY_NEW_YEAR
+};
+
+inline Holiday operator++(Holiday& e, int)
+{
+    Holiday result = e;
+    e = static_cast<Holiday>(static_cast<int>(e) + 1);
+    return result;
+}
 
 // Options used to render Pipboy texts.
-typedef enum PipboyTextOptions {
+enum class PipboyTextOptions : unsigned int {
+    None = 0x00,
+
     // Specifies that text should be rendered in the center of the Pipboy
     // monitor.
     //
     // This option is mutually exclusive with other alignment options.
-    PIPBOY_TEXT_ALIGNMENT_CENTER = 0x02,
+    AlignmentCenter = 0x02,
 
     // Specifies that text should be rendered in the beginning of the right
     // column in two-column layout.
     //
     // This option is mutually exclusive with other alignment options.
-    PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN = 0x04,
+    AlignmentRightColumn = 0x04,
 
     // Specifies that text should be rendered in the center of the left column.
     //
     // This option is mutually exclusive with other alignment options.
-    PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER = 0x10,
+    AlignmentLeftColumnCenter = 0x10,
 
     // Specifies that text should be rendered in the center of the right
     // column.
     //
     // This option is mutually exclusive with other alignment options.
-    PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER = 0x20,
+    AlignmentRightColumnCenter = 0x20,
 
     // Specifies that text should rendered with underline.
-    PIPBOY_TEXT_STYLE_UNDERLINE = 0x08,
+    Underline = 0x08,
 
     // Specifies that text should rendered with strike-through line.
-    PIPBOY_TEXT_STYLE_STRIKE_THROUGH = 0x40,
+    StrikeThrough = 0x40,
 
     // Specifies that text should be rendered with no (minimal) indentation.
-    PIPBOY_TEXT_NO_INDENT = 0x80,
-} PipboyTextOptions;
+    NoIndent = 0x80,
+};
 
-// Ledger H-42: the PipboyRestDuration enum moved to party_member.h with the
-// rest-intent decoder.
+constexpr inline PipboyTextOptions operator&(PipboyTextOptions lhs, PipboyTextOptions rhs)
+{
+    return static_cast<PipboyTextOptions>(static_cast<unsigned int>(lhs) & static_cast<unsigned int>(rhs));
+}
+
+constexpr inline PipboyTextOptions operator|(PipboyTextOptions lhs, PipboyTextOptions rhs)
+{
+    return static_cast<PipboyTextOptions>(static_cast<unsigned int>(lhs) | static_cast<unsigned int>(rhs));
+}
+
+static constexpr int PIPBOY_REST_DURATION_WAKE_HOUR_COUNT = PIPBOY_REST_DURATION_UNTIL_MIDNIGHT - PIPBOY_REST_DURATION_UNTIL_MORNING + 1;
+static constexpr int kDefaultPipboyRestDurationWakeHours[PIPBOY_REST_DURATION_WAKE_HOUR_COUNT] = {
+    8,
+    12,
+    18,
+    0,
+};
+static constexpr int kDefaultPipboyRestDurationBaseMessageId = 302;
 
 typedef enum PipboyFrm {
     PIPBOY_FRM_LITTLE_RED_BUTTON_UP,
@@ -199,11 +237,11 @@ typedef struct HolidayDescription {
     short textId;
 } HolidayDescription;
 
-typedef struct STRUCT_664350 {
+typedef struct MapDescription {
     char* name;
-    short field_4;
-    short field_6;
-} STRUCT_664350;
+    int mapOrElevation;
+    Map map;
+} MapDescription;
 
 typedef struct PipboyBomb {
     int x;
@@ -215,38 +253,45 @@ typedef struct PipboyBomb {
 
 typedef void PipboyRenderProc(int a1);
 
-static int pipboyWindowInit(int intent);
+static PipboyOpenIntent pipboyWindowInit(PipboyOpenIntent intent);
 static void pipboyWindowFree();
 static void _pip_init_();
 static void pipboyDrawNumber(int value, int digits, int x, int y);
 static void pipboyDrawDate();
-static void pipboyDrawText(const char* text, int a2, int a3);
-static void pipboyDrawBackButton(int a1);
+
+static void pipboyDrawText(const char* text, PipboyTextOptions flags, ColorWithFlags color);
+static inline void pipboyDrawText(const char* text, PipboyTextOptions flags, Color color)
+{
+    pipboyDrawText(text, flags, color | DRAW_TEXT_FLAG_NONE);
+}
+
 static int _save_pipboy(File* stream);
-static void pipboyWindowHandleStatus(int a1);
-static void pipboyWindowRenderQuestLocationList(int a1);
+static void pipboyWindowHandleStatus(int userInput);
+static void pipboyWindowRenderQuestLocationList(int selectedQuestLocation);
+static void pipboyWindowQuestList(int selectedLocationIndex);
 static void pipboyRenderHolodiskText();
-static int pipboyWindowRenderHolodiskList(int a1);
+static void pipboyPlayHolodiskAudio();
+static int pipboyWindowRenderHolodiskList(int selectedHolodiskEntry);
 static int _qscmp(const void* a1, const void* a2);
-static void pipboyWindowHandleAutomaps(int a1);
-static int _PrintAMelevList(int a1);
-static int _PrintAMList(int a1);
-static void pipboyHandleVideoArchive(int a1);
-static int pipboyRenderVideoArchive(int a1);
+static void pipboyWindowHandleAutomaps(int userInput);
+static int _PrintAMelevList(int selectedMap);
+static int _PrintAMList(int selectedLocation);
+static void pipboyHandleVideoArchive(int eventCode);
+static int pipboyRenderVideoArchive(int selectedEntry);
 static void pipboyHandleAlarmClock(int eventCode);
-static void pipboyWindowRenderRestOptions(int a1);
+static void pipboyWindowRenderRestOptions(int selectedRestOption);
 static void pipboyDrawHitPoints();
-static void pipboyWindowCreateButtons(int a1, int a2, bool a3);
+static void pipboyWindowCreateButtons(int start, int count, bool createBottomNavigationButton);
 static void pipboyWindowDestroyButtons();
-static bool pipboyRest(int hours, int minutes, int kind);
+static bool pipboyRest(int hours, int minutes, PipboyRestDuration duration = PIPBOY_REST_DURATION_DEFAULT);
+static void pipboyRestOptionsReset();
 static int pipboyRenderScreensaver();
 static int questInit();
 static void questFree();
-static int questDescriptionCompare(const void* a1, const void* a2);
 static int holodiskInit();
 static void holodiskFree();
 
-// 0x496FC0
+// 0x496FC0 pip_rect
 const Rect gPipboyWindowContentRect = {
     PIPBOY_WINDOW_CONTENT_VIEW_X,
     PIPBOY_WINDOW_CONTENT_VIEW_Y,
@@ -254,42 +299,45 @@ const Rect gPipboyWindowContentRect = {
     PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT,
 };
 
-// 0x496FD0
-const int gPipboyFrmIds[PIPBOY_FRM_COUNT] = {
-    8,
-    9,
-    82,
-    127,
-    128,
-    129,
-    130,
-    131,
-    132,
-    133,
-    226,
+// 0x496FD0 pipgrphs
+static constexpr InterfaceFrmId kPipboyFrmIds[PIPBOY_FRM_COUNT] = {
+    InterfaceFrameId::LittleRedButtonUp,
+    InterfaceFrameId::LittleRedButtonDown,
+    InterfaceFrameId::HitPointsNumbers,
+    InterfaceFrameId::PipBoyWindow,
+    InterfaceFrameId::PipBoyNoteAboutVats,
+    InterfaceFrameId::PipBoyMonthStrings,
+    InterfaceFrameId::PipBoyNoteNumbers,
+    InterfaceFrameId::PipBoySleepAlarmIn,
+    InterfaceFrameId::PipBoySleepAlarmOut,
+    InterfaceFrameId::PipBoyLogo,
+    InterfaceFrameId::PipBoyBomb,
 };
 
-// 0x51C128
+// 0x51C128 quests
 QuestDescription* gQuestDescriptions = nullptr;
 
-// 0x51C12C
+// 0x51C12C quest_count
 int gQuestsCount = 0;
 
-// 0x51C130
+// 0x51C130 holodisks
 HolodiskDescription* gHolodiskDescriptions = nullptr;
 
-// 0x51C134
+// 0x51C134 holodisks_count
 int gHolodisksCount = 0;
 
 // Number of rest options available.
 //
-// 0x51C138
+// 0x51C138 currentAlarmTypeCount
 int gPipboyRestOptionsCount = PIPBOY_REST_DURATION_COUNT;
 
-// 0x51C13C
+static int pipboyRestDurationBaseMessageId = kDefaultPipboyRestDurationBaseMessageId;
+static int pipboyRestDurationWakeHours[PIPBOY_REST_DURATION_WAKE_HOUR_COUNT];
+
+// 0x51C13C bk_enable_5
 bool gPipboyWindowIsoWasEnabled = false;
 
-// 0x51C140
+// 0x51C140 SpclDate
 const HolidayDescription gHolidayDescriptions[HOLIDAY_COUNT] = {
     { 1, 1, 100 },
     { 2, 14, 101 },
@@ -301,7 +349,7 @@ const HolidayDescription gHolidayDescriptions[HOLIDAY_COUNT] = {
     { 12, 25, 107 },
 };
 
-// 0x51C170
+// 0x51C170 PipFnctn
 PipboyRenderProc* _PipFnctn[5] = {
     pipboyWindowHandleStatus,
     pipboyWindowHandleAutomaps,
@@ -310,13 +358,13 @@ PipboyRenderProc* _PipFnctn[5] = {
     pipboyHandleAlarmClock,
 };
 
-// 0x664338
+// 0x664338 pipmesg
 MessageListItem gPipboyMessageListItem;
 
 // pipboy.msg
 //
-// 0x664348
-MessageList gPipboyMessageList;
+// 0x664348 pipboy_message_file
+MessageList gPipboyMessageList = { 0, nullptr };
 
 // Selection indices run [0, gHolodisksCount) for vanilla disks and continue past it
 // for server disks, so ONE int keeps identifying the selected disk (`_holodisk`).
@@ -375,120 +423,216 @@ static const char* holodiskName(int disk)
     return getmsg(&gPipboyMessageList, &gPipboyMessageListItem, gHolodiskDescriptions[disk].name);
 }
 
-// 0x664350
-STRUCT_664350 _sortlist[24];
+// 0x664350 sortlist
+MapDescription _sortlist[24];
 
 // quests.msg
 //
-// 0x664410
+// 0x664410 quest_message_file
 MessageList gQuestsMessageList;
 
-// 0x664418
+// 0x664418 statcount
 int gPipboyQuestLocationsCount;
 
-// 0x66441C
+// 0x66441C scrn_buf
 unsigned char* gPipboyWindowBuffer;
 
-// 0x66444C
+// 0x66444C holocount
 int gPipboyWindowHolodisksCount;
 
-// 0x664450
+// 0x664450 mouse_y
 int gPipboyMouseY;
 
-// 0x664454
+// 0x664454 mouse_x
 int gPipboyMouseX;
 
-// 0x664458
+// 0x664458 wait_time
 unsigned int gPipboyLastEventTimestamp;
 
 // Index of the last page when rendering holodisk content.
 //
-// 0x66445C
+// 0x66445C holopages
 int gPipboyHolodiskLastPage;
 
-// 0x664460
+// 0x664460 HotLines
 int _HotLines[22];
 
-// 0x6644B8
+// 0x6644B8 button
 int _button;
 
-// 0x6644BC
+// 0x6644BC old_mouse_x
 int gPipboyPreviousMouseX;
 
-// 0x6644C0
+// 0x6644C0 old_mouse_y
 int gPipboyPreviousMouseY;
 
-// 0x6644C4
-int gPipboyWindow;
+// 0x6644C4 pip_win
+int gPipboyWindow = -1;
 
-// 0x6644F4
+// 0x6644F4 holodisk
 int _holodisk;
 
-// 0x6644F8
+// 0x6644F8 hot_line_count
 int gPipboyWindowButtonCount;
 
-// 0x6644FC
+// 0x6644FC savefont
 int gPipboyWindowOldFont;
 
-// 0x664500
+// 0x664500 proc_bail_flag
 bool _proc_bail_flag;
 
-// 0x664504
-int _amlst_mode;
+// 0x664504 amlst_mode
+int main_sub_mode;
 
-// 0x664508
+// 0x664508 crnt_func
 int gPipboyTab;
 
-// 0x66450C
-int _actcnt;
+// automap location count
+int _location_count;
 
-// 0x664510
+// automap location map count
+int _map_count;
+
+// adjusted index for pagination
+int realIndex;
+
+// 0x664510 hot_line_start
 int gPipboyWindowButtonStart;
 
-// 0x664514
+// 0x664514 cursor_line
 int gPipboyCurrentLine;
 
-// 0x664518
 
-// 0x66451C
-int _amcty_indx;
+static int restHealTime = 180;
 
-// 0x664520
+// 0x66451C amcty_indx
+Map _amcty_indx;
+
+// current page for holodisk entry pagination
 int _view_page;
 
-// 0x664524
+// current page for main automap pagination
+int _view_page_automap_main;
+
+// current page for automap maps pagination
+int _view_page_automap_sub;
+
+// current page for main status pagination
+int _view_page_quest;
+
+// current page for questlist pagination
+int _view_page_questlist;
+
+// current page for main holodisk pagination
+int _view_page_holodisk;
+
+// 0x664524 bottom_line
 int gPipboyLinesCount;
 
-// 0x664528
+// 0x664528 hot_back_line
 unsigned char _hot_back_line;
 
-// 0x664529
+// 0x664529 holo_flag
 unsigned char _holo_flag;
 
-// 0x66452A
+// 0x66452A stat_flag
 unsigned char _stat_flag;
 
+void handlePipboyPageNavigation(
+    int mouseX,
+    int threshold,
+    int* viewPage,
+    int totalPages,
+    void (*handleAutomaps)(int),
+    void (*updatePage)(void));
+
 static int gPipboyPrevTab;
-static bool pipboy_available_at_game_start = false;
+
+// Nesting depth of `pipboyRest` (it calls itself for the heal options).
+static int pipboyRestDepth = 0;
+
+static int totalPages; // for tracking between pipboyWindowHandleAutomaps and _PrintAMelevList/_PrintAMList and others for pagination
+
+static int gPipboyWindowQuestsCurrentPageCount; // kludge for tracking number of buttons for 'status' page entries
+
+enum class PipboyAvailability {
+    Default,
+    Disabled,
+    Enabled,
+};
+
+static PipboyAvailability pipboyAvailability = PipboyAvailability::Default;
+static bool vaultSuitAvailable = false;
 
 static FrmImage _pipboyFrmImages[PIPBOY_FRM_COUNT];
 
-// 0x497004
-int pipboyOpen(int intent)
+// master navigation function to handle main and sub navigation
+static void renderNavigationButtons(int _view_page, int totalPages, bool isSubPage)
 {
-    if (!wmMapPipboyActive() && !pipboy_available_at_game_start) {
+
+    if (gPipboyLinesCount >= 0) {
+        gPipboyCurrentLine = gPipboyLinesCount; // sets navigation to bottom of page
+    }
+
+    if (totalPages == 1) {
+        // Single-page layout: Show a centered "Back" button only in sub-page mode
+        if (isSubPage) {
+            const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
+            pipboyDrawText(text1, PipboyTextOptions::AlignmentCenter, COLOR_GREEN);
+        }
+        return; // no button if not subpage (default behavior)
+    }
+
+    if (isSubPage) {
+        // Sub-page navigation (Back always on left, Done/More on right)
+        const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
+        pipboyDrawText(text1, PipboyTextOptions::AlignmentLeftColumnCenter, COLOR_GREEN);
+
+        const char* text2 = (_view_page >= totalPages - 1)
+            ? getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 214) // Done
+            : getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 200); // More
+        pipboyDrawText(text2, PipboyTextOptions::AlignmentRightColumnCenter, COLOR_GREEN);
+
+    } else {
+        // Main-page navigation (Back only appears after first page, More only before last)
+        if (_view_page > 0) {
+            const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
+            pipboyDrawText(text1, PipboyTextOptions::AlignmentLeftColumnCenter, COLOR_GREEN);
+        } else {
+            // 'greyed out' buttons - not clickable - just for style
+            const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
+            pipboyDrawText(text1, PipboyTextOptions::AlignmentLeftColumnCenter, COLOR_LIGHT_GREEN_2);
+        }
+        if (_view_page < totalPages - 1) {
+            const char* text2 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 200);
+            pipboyDrawText(text2, PipboyTextOptions::AlignmentRightColumnCenter, COLOR_GREEN);
+        } else {
+            // 'greyed out' buttons - not clickable - just for style
+            const char* text2 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 200);
+            pipboyDrawText(text2, PipboyTextOptions::AlignmentRightColumnCenter, COLOR_LIGHT_GREEN_2);
+        }
+    }
+}
+
+// 0x497004
+int pipboyOpen(PipboyOpenIntent intent)
+{
+    if (!pipboyIsAvailable()) {
         // You aren't wearing the pipboy!
         const char* text = getmsg(&gMiscMessageList, &gPipboyMessageListItem, 7000);
-        showDialogBox(text, nullptr, 0, 192, 135, _colorTable[32328], nullptr, _colorTable[32328], 1);
+        showDialogBox(text, nullptr, 0, 192, 135, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::Large);
         return 0;
     }
 
-    ScopedGameMode gm(GameMode::kPipboy);
-
     intent = pipboyWindowInit(intent);
-    if (intent == -1) {
+    if (intent == PipboyOpenIntent::Invalid) {
         return -1;
     }
+
+    ScopedGameMode gm(GameMode::kPipboy);
+    windowRefresh(gPipboyWindow);
+
+    touch_set_touchscreen_mode(true);
 
     mouseGetPositionInWindow(gPipboyWindow, &gPipboyPreviousMouseX, &gPipboyPreviousMouseY);
     gPipboyLastEventTimestamp = getTicks();
@@ -500,11 +644,9 @@ int pipboyOpen(int intent)
     // Says when the screen was up and which tab it closed on, like the inventory's and
     // the character sheet's lines: a rest report is read against this.
     unsigned int openedAt = getTicks();
-    debugPrint("pipboy: screen up (intent %d)\n", intent);
+    debugPrint("pipboy: screen up (intent %d)\n", static_cast<int>(intent));
 
     while (true) {
-        sharedFpsLimiter.mark();
-
         int keyCode = inputGetInput();
 
         // Co-op: the server owns the clock and it keeps running while this screen is
@@ -533,9 +675,9 @@ int pipboyOpen(int intent)
                 hitPointsShown, critterGetStat(gDude, STAT_MAXIMUM_HIT_POINTS));
         }
 
-        if (intent == PIPBOY_OPEN_INTENT_REST) {
+        if (intent == PipboyOpenIntent::Rest) {
             keyCode = 504;
-            intent = PIPBOY_OPEN_INTENT_UNSPECIFIED;
+            intent = PipboyOpenIntent::Unspecified;
         }
 
         mouseGetPositionInWindow(gPipboyWindow, &gPipboyMouseX, &gPipboyMouseY);
@@ -559,7 +701,7 @@ int pipboyOpen(int intent)
         }
 
         // SFALL: Close with 'Z'.
-        if (keyCode == 503 || keyCode == KEY_ESCAPE || keyCode == KEY_RETURN || keyCode == KEY_UPPERCASE_P || keyCode == KEY_LOWERCASE_P || keyCode == KEY_UPPERCASE_Z || keyCode == KEY_LOWERCASE_Z || _game_user_wants_to_quit != 0) {
+        if (keyCode == 503 || keyCode == KEY_ESCAPE || keyCode == KEY_RETURN || keyCode == KEY_UPPERCASE_P || keyCode == KEY_LOWERCASE_P || keyCode == KEY_UPPERCASE_Z || keyCode == KEY_LOWERCASE_Z || _game_user_wants_to_quit != GAME_QUIT_REQUEST_NONE) {
             debugPrint("pipboy: closed after %u ms on tab %d\n", getTicksSince(openedAt), gPipboyTab);
             break;
         }
@@ -571,7 +713,13 @@ int pipboyOpen(int intent)
             // (alarm clock in particular) can fallback if something goes wrong.
             gPipboyPrevTab = gPipboyTab;
 
+            // Switching tabs leaves the holodisk, so stop its narration.
+            pipboySoundStop();
+
             gPipboyTab = keyCode - 500;
+            _view_page_automap_main = 0; // ensures button click to automaps renders first page
+            _view_page_quest = 0; // ensures button click to status renders first page
+            _view_page_holodisk = 0; // ensures button click to status renders first page
             _PipFnctn[gPipboyTab](1024);
         } else if (keyCode >= 505 && keyCode <= 527) {
             _PipFnctn[gPipboyTab](keyCode - 506);
@@ -587,17 +735,42 @@ int pipboyOpen(int intent)
             break;
         }
 
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
+
+    touch_set_touchscreen_mode(false);
 
     pipboyWindowFree();
 
     return 0;
 }
 
+int pipboyMessageListInit()
+{
+    pipboyMessageListFree();
+
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), "%s%s", gGameMsgPath, "pipboy.msg");
+
+    if (!(messageListLoad(&gPipboyMessageList, path))) {
+        return -1;
+    }
+    messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_PIPBOY, &gPipboyMessageList);
+
+    return 0;
+}
+
+void pipboyMessageListFree()
+{
+    if (gPipboyMessageList.entries != nullptr) {
+        messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_PIPBOY, nullptr);
+        messageListFree(&gPipboyMessageList);
+    }
+    messageListInit(&gPipboyMessageList);
+}
+
 // 0x497228
-static int pipboyWindowInit(int intent)
+static PipboyOpenIntent pipboyWindowInit(PipboyOpenIntent intent)
 {
     gPipboyWindowIsoWasEnabled = isoDisable();
 
@@ -626,24 +799,16 @@ static int pipboyWindowInit(int intent)
     _hot_back_line = 0;
 
     if (holodiskInit() == -1) {
-        return -1;
+        return PipboyOpenIntent::Invalid;
     }
 
-    if (!messageListInit(&gPipboyMessageList)) {
-        return -1;
-    }
-
-    char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "%s%s", asc_5186C8, "pipboy.msg");
-
-    if (!(messageListLoad(&gPipboyMessageList, path))) {
-        return -1;
+    if (pipboyMessageListInit() == -1) {
+        return PipboyOpenIntent::Invalid;
     }
 
     int index;
     for (index = 0; index < PIPBOY_FRM_COUNT; index++) {
-        int fid = buildFid(OBJ_TYPE_INTERFACE, gPipboyFrmIds[index], 0, 0, 0);
-        if (!_pipboyFrmImages[index].lock(fid)) {
+        if (!_pipboyFrmImages[index].lock(kPipboyFrmIds[index])) {
             break;
         }
     }
@@ -655,18 +820,18 @@ static int pipboyWindowInit(int intent)
             _pipboyFrmImages[index].unlock();
         }
 
-        return -1;
+        return PipboyOpenIntent::Invalid;
     }
 
     int pipboyWindowX = (screenGetWidth() - PIPBOY_WINDOW_WIDTH) / 2;
     int pipboyWindowY = (screenGetHeight() - PIPBOY_WINDOW_HEIGHT) / 2;
-    gPipboyWindow = windowCreate(pipboyWindowX, pipboyWindowY, PIPBOY_WINDOW_WIDTH, PIPBOY_WINDOW_HEIGHT, _colorTable[0], WINDOW_MODAL);
+    gPipboyWindow = windowCreate(pipboyWindowX, pipboyWindowY, PIPBOY_WINDOW_WIDTH, PIPBOY_WINDOW_HEIGHT, COLOR_BLACK, WINDOW_MODAL);
     if (gPipboyWindow == -1) {
         debugPrint("\n** Error opening pipboy window! **\n");
         for (int index = 0; index < PIPBOY_FRM_COUNT; index++) {
             _pipboyFrmImages[index].unlock();
         }
-        return -1;
+        return PipboyOpenIntent::Invalid;
     }
 
     gPipboyWindowBuffer = windowGetBuffer(gPipboyWindow);
@@ -692,8 +857,9 @@ static int pipboyWindowInit(int intent)
         buttonSetCallbacks(alarmButton, _gsound_med_butt_press, _gsound_med_butt_release);
     }
 
-    int y = 341;
+    int y = 340;
     int eventCode = 500;
+    int yOffsets[] = { 27, 27, 29, 25, 27 }; // handles slighlty misaligned buttons on background
     for (int index = 0; index < 5; index += 1) {
         if (index != 1) {
             int btn = buttonCreate(gPipboyWindow,
@@ -716,11 +882,11 @@ static int pipboyWindowInit(int intent)
             eventCode += 1;
         }
 
-        y += 27;
+        y += yOffsets[index];
     }
 
-    if (intent == PIPBOY_OPEN_INTENT_REST) {
-        if (!_critter_can_obj_dude_rest()) {
+    if (intent == PipboyOpenIntent::Rest) {
+        if (!critterCanDudeRest()) {
             blitBufferToBufferTrans(
                 _pipboyFrmImages[PIPBOY_FRM_LOGO].getData(),
                 _pipboyFrmImages[PIPBOY_FRM_LOGO].getWidth(),
@@ -734,26 +900,23 @@ static int pipboyWindowInit(int intent)
             int year;
             gameTimeGetDate(&month, &day, &year);
 
-            int holiday = 0;
-            for (; holiday < HOLIDAY_COUNT; holiday += 1) {
+            Holiday holiday = HOLIDAY_FIRST;
+            for (; holiday < HOLIDAY_COUNT; holiday++) {
                 const HolidayDescription* holidayDescription = &(gHolidayDescriptions[holiday]);
                 if (holidayDescription->month == month && holidayDescription->day == day) {
+                    const HolidayDescription* holidayDescription = &(gHolidayDescriptions[holiday]);
+                    const char* holidayName = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, holidayDescription->textId);
+                    char holidayNameCopy[256];
+                    strcpy(holidayNameCopy, holidayName);
+
+                    int len = fontGetStringWidth(holidayNameCopy);
+                    fontDrawText(gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * (_pipboyFrmImages[PIPBOY_FRM_LOGO].getHeight() + 174) + 6 + _pipboyFrmImages[PIPBOY_FRM_LOGO].getWidth() / 2 + 323 - len / 2,
+                        holidayNameCopy,
+                        350,
+                        PIPBOY_WINDOW_WIDTH,
+                        COLOR_GREEN);
                     break;
                 }
-            }
-
-            if (holiday != HOLIDAY_COUNT) {
-                const HolidayDescription* holidayDescription = &(gHolidayDescriptions[holiday]);
-                const char* holidayName = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, holidayDescription->textId);
-                char holidayNameCopy[256];
-                strcpy(holidayNameCopy, holidayName);
-
-                int len = fontGetStringWidth(holidayNameCopy);
-                fontDrawText(gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * (_pipboyFrmImages[PIPBOY_FRM_LOGO].getHeight() + 174) + 6 + _pipboyFrmImages[PIPBOY_FRM_LOGO].getWidth() / 2 + 323 - len / 2,
-                    holidayNameCopy,
-                    350,
-                    PIPBOY_WINDOW_WIDTH,
-                    _colorTable[992]);
             }
 
             windowRefresh(gPipboyWindow);
@@ -761,9 +924,9 @@ static int pipboyWindowInit(int intent)
             soundPlayFile("iisxxxx1");
 
             const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 215);
-            showDialogBox(text, nullptr, 0, 192, 135, _colorTable[32328], nullptr, _colorTable[32328], DIALOG_BOX_LARGE);
+            showDialogBox(text, nullptr, 0, 192, 135, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::Large);
 
-            intent = PIPBOY_OPEN_INTENT_UNSPECIFIED;
+            intent = PipboyOpenIntent::Unspecified;
         }
     } else {
         blitBufferToBufferTrans(
@@ -779,33 +942,30 @@ static int pipboyWindowInit(int intent)
         int year;
         gameTimeGetDate(&month, &day, &year);
 
-        int holiday;
-        for (holiday = 0; holiday < HOLIDAY_COUNT; holiday += 1) {
+        Holiday holiday;
+        for (holiday = HOLIDAY_FIRST; holiday < HOLIDAY_COUNT; holiday++) {
             const HolidayDescription* holidayDescription = &(gHolidayDescriptions[holiday]);
             if (holidayDescription->month == month && holidayDescription->day == day) {
+                const HolidayDescription* holidayDescription = &(gHolidayDescriptions[holiday]);
+                const char* holidayName = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, holidayDescription->textId);
+                char holidayNameCopy[256];
+                strcpy(holidayNameCopy, holidayName);
+
+                int length = fontGetStringWidth(holidayNameCopy);
+                fontDrawText(gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * (_pipboyFrmImages[PIPBOY_FRM_LOGO].getHeight() + 174) + 6 + _pipboyFrmImages[PIPBOY_FRM_LOGO].getWidth() / 2 + 323 - length / 2,
+                    holidayNameCopy,
+                    350,
+                    PIPBOY_WINDOW_WIDTH,
+                    COLOR_GREEN);
                 break;
             }
-        }
-
-        if (holiday != HOLIDAY_COUNT) {
-            const HolidayDescription* holidayDescription = &(gHolidayDescriptions[holiday]);
-            const char* holidayName = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, holidayDescription->textId);
-            char holidayNameCopy[256];
-            strcpy(holidayNameCopy, holidayName);
-
-            int length = fontGetStringWidth(holidayNameCopy);
-            fontDrawText(gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * (_pipboyFrmImages[PIPBOY_FRM_LOGO].getHeight() + 174) + 6 + _pipboyFrmImages[PIPBOY_FRM_LOGO].getWidth() / 2 + 323 - length / 2,
-                holidayNameCopy,
-                350,
-                PIPBOY_WINDOW_WIDTH,
-                _colorTable[992]);
         }
 
         windowRefresh(gPipboyWindow);
     }
 
     if (questInit() == -1) {
-        return -1;
+        return PipboyOpenIntent::Invalid;
     }
 
     soundPlayFile("pipon");
@@ -817,6 +977,8 @@ static int pipboyWindowInit(int intent)
 // 0x497828
 static void pipboyWindowFree()
 {
+    pipboySoundStop();
+
     if (settings.debug.show_script_messages) {
         debugPrint("\nScript <Map Update>");
     }
@@ -825,7 +987,7 @@ static void pipboyWindowFree()
 
     windowDestroy(gPipboyWindow);
 
-    messageListFree(&gPipboyMessageList);
+    pipboyMessageListFree();
 
     // NOTE: Uninline.
     holodiskFree();
@@ -856,18 +1018,47 @@ static void pipboyWindowFree()
 // 0x497918
 static void _pip_init_()
 {
-    // SFALL: Make the pipboy available at the start of the game.
-    // CE: The implementation is slightly different. SFALL has two values for
-    // making the pipboy available at the start of the game. When the option is
-    // set to (1), the `MOVIE_VSUIT` is automatically marked as viewed (the suit
-    // grants the pipboy, see `wmMapPipboyActive`). Doing so exposes that movie
-    // in the "Video Archives" section of the pipboy, which is likely an
-    // undesired side effect. When the option is set to (2), the check is simply
-    // bypassed. CE implements only the latter approach, as it does not have any
-    // side effects.
+    pipboyAvailability = PipboyAvailability::Default;
+    vaultSuitAvailable = false;
+
     int value = 0;
-    if (configGetInt(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_PIPBOY_AVAILABLE_AT_GAMESTART, &value)) {
-        pipboy_available_at_game_start = value == 1 || value == 2;
+    configGetInt(&gContentConfig, CONTENT_CONFIG_START_SECTION, "pipboy", &value, 0);
+    if (value == 1 || value == 2) {
+        pipboySetAvailable(value);
+    }
+}
+
+bool pipboyIsAvailable()
+{
+    switch (pipboyAvailability) {
+    case PipboyAvailability::Disabled:
+        return false;
+    case PipboyAvailability::Enabled:
+        return true;
+    default:
+        return wmMapPipboyActive();
+    }
+}
+
+bool pipboyIsVaultSuitAvailable()
+{
+    return vaultSuitAvailable;
+}
+
+void pipboySetAvailable(int value)
+{
+    switch (value) {
+    case 0:
+        pipboyAvailability = PipboyAvailability::Disabled;
+        break;
+    case 1:
+        // Like sfall, keep the appearance override until reset, even if a later
+        // call disables the Pip-Boy or enables it with value 2.
+        vaultSuitAvailable = true;
+        [[fallthrough]];
+    case 2:
+        pipboyAvailability = PipboyAvailability::Enabled;
+        break;
     }
 }
 
@@ -876,13 +1067,27 @@ static void _pip_init_()
 // pip_init
 void pipboyInit()
 {
+    restHealTime = 180;
+    restHealSetMinutes(restHealTime);
+    pipboyRestOptionsReset();
     _pip_init_();
 }
 
 // NOTE: Uncollapsed 0x497918.
 void pipboyReset()
 {
+    restHealTime = 180;
+    restHealSetMinutes(restHealTime);
+    pipboyRestOptionsReset();
     _pip_init_();
+}
+
+void pipboySetRestHealTime(int minutes)
+{
+    if (minutes > 0) {
+        restHealTime = minutes;
+        restHealSetMinutes(minutes);
+    }
 }
 
 // 0x49791C
@@ -913,34 +1118,34 @@ static void pipboyDrawDate()
 }
 
 // 0x497A40
-static void pipboyDrawText(const char* text, int flags, int color)
+static void pipboyDrawText(const char* text, PipboyTextOptions flags, ColorWithFlags color)
 {
-    if ((flags & PIPBOY_TEXT_STYLE_UNDERLINE) != 0) {
-        color |= FONT_UNDERLINE;
+    if ((flags & PipboyTextOptions::Underline) != PipboyTextOptions::None) {
+        color |= DRAW_TEXT_FLAG_UNDERLINED;
     }
 
     int left = 8;
-    if ((flags & PIPBOY_TEXT_NO_INDENT) != 0) {
+    if ((flags & PipboyTextOptions::NoIndent) != PipboyTextOptions::None) {
         left -= 7;
     }
 
     int length = fontGetStringWidth(text);
 
-    if ((flags & PIPBOY_TEXT_ALIGNMENT_CENTER) != 0) {
+    if ((flags & PipboyTextOptions::AlignmentCenter) != PipboyTextOptions::None) {
         left = (350 - length) / 2;
-    } else if ((flags & PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN) != 0) {
+    } else if ((flags & PipboyTextOptions::AlignmentRightColumn) != PipboyTextOptions::None) {
         left += 175;
-    } else if ((flags & PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER) != 0) {
+    } else if ((flags & PipboyTextOptions::AlignmentLeftColumnCenter) != PipboyTextOptions::None) {
         left += 86 - length + 16;
-    } else if ((flags & PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER) != 0) {
+    } else if ((flags & PipboyTextOptions::AlignmentRightColumnCenter) != PipboyTextOptions::None) {
         left += 260 - length;
     }
 
     fontDrawText(gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * (gPipboyCurrentLine * fontGetLineHeight() + PIPBOY_WINDOW_CONTENT_VIEW_Y) + PIPBOY_WINDOW_CONTENT_VIEW_X + left, text, PIPBOY_WINDOW_WIDTH, PIPBOY_WINDOW_WIDTH, color);
 
-    if ((flags & PIPBOY_TEXT_STYLE_STRIKE_THROUGH) != 0) {
+    if ((flags & PipboyTextOptions::StrikeThrough) != PipboyTextOptions::None) {
         int top = gPipboyCurrentLine * fontGetLineHeight() + 49;
-        bufferDrawLine(gPipboyWindowBuffer, PIPBOY_WINDOW_WIDTH, PIPBOY_WINDOW_CONTENT_VIEW_X + left, top, PIPBOY_WINDOW_CONTENT_VIEW_X + left + length, top, color);
+        bufferDrawLine(gPipboyWindowBuffer, PIPBOY_WINDOW_WIDTH, PIPBOY_WINDOW_CONTENT_VIEW_X + left, top, PIPBOY_WINDOW_CONTENT_VIEW_X + left + length, top, static_cast<Color>(color & COLOR_LAST));
     }
 
     if (gPipboyCurrentLine < gPipboyLinesCount) {
@@ -948,18 +1153,48 @@ static void pipboyDrawText(const char* text, int flags, int color)
     }
 }
 
-// 0x497B64
-static void pipboyDrawBackButton(int color)
+// Handles rendering the pagination text at the top-right for _PrintAMelevList and _PrintAMList and others
+static void renderPagination(int currentPage, int totalPages)
 {
-    if (gPipboyLinesCount >= 0) {
-        gPipboyCurrentLine = gPipboyLinesCount;
+    if (totalPages > 1) {
+        const char* of = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 212);
+        char formattedText[60]; // Ensure sufficient size
+        snprintf(formattedText, sizeof(formattedText), "%d %s %d", currentPage + 1, of, totalPages);
+
+        int len = fontGetStringWidth(of);
+        fontDrawText(gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 47 + 616 + 604 - len, formattedText, 350, PIPBOY_WINDOW_WIDTH, COLOR_GREEN);
+    }
+}
+
+// Function for page navigation - Back, More, Done at bottom of page
+void handlePipboyPageNavigation(
+    int mouseX,
+    int threshold,
+    int* viewPage,
+    int totalPages,
+    void (*handle_outofRange)(int),
+    void (*updatePage)(void))
+{
+    // Blit animation effect
+    blitBufferToBuffer(
+        _pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * 436 + 254,
+        350, 20, PIPBOY_WINDOW_WIDTH,
+        gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 436 + 254,
+        PIPBOY_WINDOW_WIDTH);
+
+    bool isRightButton = mouseX > threshold;
+
+    // Check boundaries and return to automap menu if in submenu (range is blocked for main navigation)
+    if ((isRightButton && *viewPage >= totalPages - 1) || (!isRightButton && *viewPage <= 0)) {
+        handle_outofRange(1024);
+        return;
     }
 
-    blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * 436 + 254, 350, 20, PIPBOY_WINDOW_WIDTH, gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 436 + 254, PIPBOY_WINDOW_WIDTH);
+    // Adjust the view page
+    *viewPage += isRightButton ? 1 : -1;
 
-    // BACK
-    const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
-    pipboyDrawText(text, PIPBOY_TEXT_ALIGNMENT_CENTER, color);
+    // Update the page content
+    updatePage();
 }
 
 // NOTE: Collapsed.
@@ -982,10 +1217,21 @@ int pipboyLoad(File* stream)
     return _save_pipboy(stream);
 }
 
-// 0x497BD8
-static void pipboyWindowHandleStatus(int a1)
+// True while the alarm clock is passing time.
+bool pipboyIsResting()
 {
-    if (a1 == 1024) {
+    return pipboyRestDepth > 0;
+}
+
+int pipboyGetWindow()
+{
+    return windowGetWindow(gPipboyWindow) != nullptr ? gPipboyWindow : -1;
+}
+
+// 0x497BD8
+static void pipboyWindowHandleStatus(int userInput)
+{
+    if (userInput == 1024) {
         pipboyWindowDestroyButtons();
         blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
             PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
@@ -999,8 +1245,11 @@ static void pipboyWindowHandleStatus(int a1)
 
         _holo_flag = 0;
         _holodisk = -1;
+        // Back to the holodisk list, so stop the narration.
+        pipboySoundStop();
         gPipboyWindowHolodisksCount = 0;
         _view_page = 0;
+        _view_page_questlist = 0;
         _stat_flag = 0;
 
         for (int index = 0; index < gHolodisksCount; index += 1) {
@@ -1012,22 +1261,53 @@ static void pipboyWindowHandleStatus(int a1)
         }
 
         pipboyWindowRenderQuestLocationList(-1);
-
-        if (gPipboyQuestLocationsCount == 0) {
-            const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 203);
-            pipboyDrawText(text, 0, _colorTable[992]);
-        }
-
         gPipboyWindowHolodisksCount = pipboyWindowRenderHolodiskList(-1);
 
         windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-        pipboyWindowCreateButtons(2, gPipboyQuestLocationsCount + gPipboyWindowHolodisksCount + 1, false);
+        pipboyWindowCreateButtons(2, gPipboyQuestLocationsCount + gPipboyWindowHolodisksCount + 1, true);
         windowRefresh(gPipboyWindow);
         return;
     }
 
-    if (_stat_flag == 0 && _holo_flag == 0) {
-        if (gPipboyQuestLocationsCount != 0 && gPipboyMouseX < 429) {
+    if (_stat_flag == 0 && _holo_flag == 0) { // handles bottom (more/back) navigation of main status page
+
+        if (userInput == 1025 || userInput <= -1) {
+            if (userInput < 1025 || userInput > 1027) {
+                return;
+            }
+            // Ensure navigation stays within valid page range
+            if ((_view_page_quest <= 0 && gPipboyMouseX < 459) || (_view_page_quest >= totalPages - 1 && gPipboyMouseX >= 459)) {
+                return; // Prevent navigation if already at min/max page (and click)
+            }
+
+            // Destroy old buttons before changing pages
+            pipboyWindowDestroyButtons();
+            soundPlayFile("ib1p1xx1");
+            handlePipboyPageNavigation( // handle changing status pages
+                gPipboyMouseX,
+                459, &_view_page_quest,
+                totalPages,
+                pipboyWindowHandleStatus,
+                []() {
+                    pipboyWindowHandleStatus(1024);
+                    windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+                });
+
+            // Destroy old buttons before changing pages
+            pipboyWindowDestroyButtons();
+            handlePipboyPageNavigation( // handle changing holodisk pages
+                gPipboyMouseX,
+                459, &_view_page_holodisk,
+                totalPages,
+                pipboyWindowHandleStatus,
+                []() {
+                    pipboyWindowCreateButtons(2, gPipboyQuestLocationsCount + gPipboyWindowHolodisksCount + 1, true); // Ensure new buttons match the new page
+                    pipboyWindowHandleStatus(1024);
+                    windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+                });
+        }
+
+        if (gPipboyQuestLocationsCount != 0 && gPipboyWindowQuestsCurrentPageCount >= userInput && gPipboyMouseX < 429) {
             soundPlayFile("ib1p1xx1");
             blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
                 PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
@@ -1035,34 +1315,34 @@ static void pipboyWindowHandleStatus(int a1)
                 PIPBOY_WINDOW_WIDTH,
                 gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
                 PIPBOY_WINDOW_WIDTH);
-            pipboyWindowRenderQuestLocationList(a1);
-            pipboyWindowRenderHolodiskList(-1);
+            pipboyWindowRenderQuestLocationList(userInput); // Keep for location choice highlighting
             windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
             inputPauseForTocks(200);
             _stat_flag = 1;
         } else {
-            if (gPipboyWindowHolodisksCount != 0 && gPipboyWindowHolodisksCount >= a1 && gPipboyMouseX > 429) {
+            if (gPipboyWindowHolodisksCount != 0 && gPipboyWindowHolodisksCount >= userInput && gPipboyMouseX > 429) {
                 soundPlayFile("ib1p1xx1");
                 _holodisk = 0;
 
                 // Walk the VISIBLE disks counting matches against the clicked row, then
                 // keep walking into the server disks — one index space, vanilla first
                 // (see holodiskIsServer). `_holodisk` ends as the absolute disk index.
+                int realIndex = (_view_page_holodisk * PIPBOY_STATUS_HOLODISK_LINES) + (userInput); // Adjust userInput for pagination
                 int index = 0;
                 for (; index < gHolodisksCount; index += 1) {
                     HolodiskDescription* holodiskDescription = &(gHolodiskDescriptions[index]);
                     if (gGameGlobalVars[holodiskDescription->gvar] > 0) {
-                        if (a1 - 1 == _holodisk) {
+                        if (realIndex - 1 == _holodisk) { // use realIndex instead of userInput
                             break;
                         }
                         _holodisk += 1;
                     }
                 }
                 if (index >= gHolodisksCount) {
-                    // Not one of the vanilla disks — it is the (a1-1 - visibleVanilla)-th
+                    // Not one of the vanilla disks — it is the (realIndex-1 - visibleVanilla)-th
                     // server disk. Every server disk is visible, so the remainder indexes
                     // them directly.
-                    int serverIndex = (a1 - 1) - _holodisk;
+                    int serverIndex = (realIndex - 1) - _holodisk;
                     if (serverIndex >= 0 && serverIndex < (int)gServerHolodisks.size()) {
                         index = gHolodisksCount + serverIndex;
                     }
@@ -1075,315 +1355,313 @@ static void pipboyWindowHandleStatus(int a1)
                     PIPBOY_WINDOW_WIDTH,
                     gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
                     PIPBOY_WINDOW_WIDTH);
-                // CE: Fix highlighting holodisk (on par with quest highlighting
-                // approach).
-                pipboyWindowRenderHolodiskList(a1);
-                pipboyWindowRenderQuestLocationList(-1);
+
+                pipboyWindowRenderHolodiskList(userInput); // Keep for holodisk choice highlighting
                 windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
                 inputPauseForTocks(200);
                 pipboyWindowDestroyButtons();
                 pipboyRenderHolodiskText();
-                pipboyWindowCreateButtons(0, 0, true);
+                pipboyPlayHolodiskAudio();
                 _holo_flag = 1;
             }
         }
     }
 
-    if (_stat_flag == 0) {
-        if (_holo_flag == 0 || a1 < 1025 || a1 > 1027) {
+    if (_stat_flag == 0) { // holodisk handling
+        if (_holo_flag == 0 || userInput < 1025 || userInput > 1027) {
             return;
         }
 
-        if ((gPipboyMouseX > 459 && a1 != 1027) || a1 == 1026) {
-            if (gPipboyHolodiskLastPage <= _view_page) {
-                if (a1 != 1026) {
-                    soundPlayFile("ib1p1xx1");
-                    blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * 436 + 254, 350, 20, PIPBOY_WINDOW_WIDTH, gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 436 + 254, PIPBOY_WINDOW_WIDTH);
-
-                    if (gPipboyLinesCount >= 0) {
-                        gPipboyCurrentLine = gPipboyLinesCount;
-                    }
-
-                    // Back
-                    const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
-                    pipboyDrawText(text1, PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER, _colorTable[992]);
-
-                    if (gPipboyLinesCount >= 0) {
-                        gPipboyCurrentLine = gPipboyLinesCount;
-                    }
-
-                    // Done
-                    const char* text2 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 214);
-                    pipboyDrawText(text2, PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER, _colorTable[992]);
-
-                    windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-                    inputPauseForTocks(200);
-                    pipboyWindowHandleStatus(1024);
-                }
-            } else {
-                soundPlayFile("ib1p1xx1");
-                blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * 436 + 254, 350, 20, PIPBOY_WINDOW_WIDTH, gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 436 + 254, PIPBOY_WINDOW_WIDTH);
-
-                if (gPipboyLinesCount >= 0) {
-                    gPipboyCurrentLine = gPipboyLinesCount;
-                }
-
-                // Back
-                const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
-                pipboyDrawText(text1, PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER, _colorTable[992]);
-
-                if (gPipboyLinesCount >= 0) {
-                    gPipboyCurrentLine = gPipboyLinesCount;
-                }
-
-                // More
-                const char* text2 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 200);
-                pipboyDrawText(text2, PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER, _colorTable[992]);
-
-                windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-                inputPauseForTocks(200);
-
-                _view_page += 1;
-
-                pipboyRenderHolodiskText();
-            }
+        if (gPipboyMouseX > 395 && gPipboyMouseX < 459 && gPipboyHolodiskLastPage != 0) { // prevents click between back/more buttons, except on one page holodisks
             return;
         }
 
-        if (a1 == 1027) {
-            soundPlayFile("ib1p1xx1");
-            blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * 436 + 254, 350, 20, PIPBOY_WINDOW_WIDTH, gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 436 + 254, PIPBOY_WINDOW_WIDTH);
-
-            if (gPipboyLinesCount >= 0) {
-                gPipboyCurrentLine = gPipboyLinesCount;
-            }
-
-            // Back
-            const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
-            pipboyDrawText(text1, PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER, _colorTable[992]);
-
-            if (gPipboyLinesCount >= 0) {
-                gPipboyCurrentLine = gPipboyLinesCount;
-            }
-
-            // More
-            const char* text2 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 200);
-            pipboyDrawText(text2, PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER, _colorTable[992]);
-
-            windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-            inputPauseForTocks(200);
-
-            _view_page -= 1;
-
-            if (_view_page < 0) {
-                pipboyWindowHandleStatus(1024);
-                return;
-            }
-        } else {
-            if (gPipboyMouseX > 395) {
-                return;
-            }
-
-            soundPlayFile("ib1p1xx1");
-            blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * 436 + 254, 350, 20, PIPBOY_WINDOW_WIDTH, gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 436 + 254, PIPBOY_WINDOW_WIDTH);
-
-            if (gPipboyLinesCount >= 0) {
-                gPipboyCurrentLine = gPipboyLinesCount;
-            }
-
-            // Back
-            const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
-            pipboyDrawText(text1, PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER, _colorTable[992]);
-
-            if (gPipboyLinesCount >= 0) {
-                gPipboyCurrentLine = gPipboyLinesCount;
-            }
-
-            // More
-            const char* text2 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 200);
-            pipboyDrawText(text2, PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER, _colorTable[992]);
-
-            windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-            inputPauseForTocks(200);
-
-            if (_view_page <= 0) {
-                pipboyWindowHandleStatus(1024);
-                return;
-            }
-
-            _view_page -= 1;
-        }
-
-        pipboyRenderHolodiskText();
-        return;
-    }
-
-    if (a1 == 1025) {
-        soundPlayFile("ib1p1xx1");
-        pipboyDrawBackButton(_colorTable[32747]);
-        windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-        inputPauseForTocks(200);
-        pipboyWindowHandleStatus(1024);
-    }
-
-    if (a1 <= gPipboyQuestLocationsCount) {
-        soundPlayFile("ib1p1xx1");
-
-        int v13 = 0;
-        int index = 0;
-        for (; index < gQuestsCount; index++) {
-            QuestDescription* questDescription = &(gQuestDescriptions[index]);
-            if (questDescription->displayThreshold <= gGameGlobalVars[questDescription->gvar]) {
-                if (v13 == a1 - 1) {
-                    break;
-                }
-
-                v13 += 1;
-
-                // Skip quests in the same location.
-                //
-                // FIXME: This code should be identical to the one in the
-                // `pipboyWindowRenderQuestLocationList`. See buffer overread
-                // bug involved.
-                for (; index < gQuestsCount; index++) {
-                    if (gQuestDescriptions[index].location != gQuestDescriptions[index + 1].location) {
-                        break;
-                    }
-                }
-            }
-        }
-
+        // Destroy old buttons before changing pages
         pipboyWindowDestroyButtons();
-        blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
-            PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
-            PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT,
-            PIPBOY_WINDOW_WIDTH,
-            gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
-            PIPBOY_WINDOW_WIDTH);
-        if (gPipboyLinesCount >= 0) {
-            gPipboyCurrentLine = 0;
-        }
+        soundPlayFile("ib1p1xx1");
+        handlePipboyPageNavigation( // new holodisk navigation handling
+            gPipboyMouseX,
+            459, &_view_page,
+            gPipboyHolodiskLastPage + 1,
+            pipboyWindowHandleStatus,
+            []() {
+                pipboyRenderHolodiskText();
+                pipboyWindowCreateButtons(0, 0, true); // Ensure new buttons match the new page
+                windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+            });
 
-        if (gPipboyLinesCount >= 1) {
-            gPipboyCurrentLine = 1;
-        }
+    } else {
 
-        pipboyWindowCreateButtons(0, 0, true);
+        realIndex = (_view_page_quest * PIPBOY_STATUS_QUEST_LINES) + (userInput); // Adjust for pagination
 
-        QuestDescription* questDescription = &(gQuestDescriptions[index]);
+        // Clicking the bottom nav
+        if (userInput == 1025) {
 
-        const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 210);
-        const char* text2 = getmsg(&gMapMessageList, &gPipboyMessageListItem, questDescription->location);
-        char formattedText[1024];
-        snprintf(formattedText, sizeof(formattedText), "%s %s", text2, text1);
-        pipboyDrawText(formattedText, PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
-
-        if (gPipboyLinesCount >= 3) {
-            gPipboyCurrentLine = 3;
-        }
-
-        int number = 1;
-        for (; index < gQuestsCount; index++) {
-            QuestDescription* questDescription = &(gQuestDescriptions[index]);
-            if (gGameGlobalVars[questDescription->gvar] >= questDescription->displayThreshold) {
-                const char* text = getmsg(&gQuestsMessageList, &gPipboyMessageListItem, questDescription->description);
-                char formattedText[1024];
-                snprintf(formattedText, sizeof(formattedText), "%d. %s", number, text);
-                number += 1;
-
-                short beginnings[WORD_WRAP_MAX_COUNT];
-                short count;
-                if (wordWrap(formattedText, 350, beginnings, &count) == 0) {
-                    for (int line = 0; line < count - 1; line += 1) {
-                        char* beginning = formattedText + beginnings[line];
-                        char* ending = formattedText + beginnings[line + 1];
-                        char c = *ending;
-                        *ending = '\0';
-
-                        int flags;
-                        int color;
-                        if (gGameGlobalVars[questDescription->gvar] < questDescription->completedThreshold) {
-                            flags = 0;
-                            color = _colorTable[992];
-                        } else {
-                            flags = PIPBOY_TEXT_STYLE_STRIKE_THROUGH;
-                            color = _colorTable[8804];
-                        }
-
-                        pipboyDrawText(beginning, flags, color);
-
-                        *ending = c;
-                        gPipboyCurrentLine += 1;
-                    }
-                } else {
-                    debugPrint("\n ** Word wrap error in pipboy! **\n");
-                }
+            if (gPipboyMouseX > 395 && gPipboyMouseX < 459 && totalPages > 1) { // prevents click between back/more buttons, except on one page holodisks
+                return;
             }
 
-            if (index != gQuestsCount - 1) {
-                QuestDescription* nextQuestDescription = &(gQuestDescriptions[index + 1]);
-                if (questDescription->location != nextQuestDescription->location) {
-                    break;
-                }
-            }
+            soundPlayFile("ib1p1xx1");
+            handlePipboyPageNavigation( // handle quest list bottom navigation
+                gPipboyMouseX,
+                459, &_view_page_questlist,
+                totalPages,
+                pipboyWindowHandleStatus,
+                []() {
+                    // pass -1 to render last chosen location (but now updated with _view_pages_questlist)
+                    pipboyWindowQuestList(-1);
+                    windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+                });
         }
 
-        pipboyDrawBackButton(_colorTable[992]);
-        windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-        _stat_flag = 1;
+        // Clicking a quest location
+        if (userInput <= gPipboyQuestLocationsCount) {
+            pipboyWindowQuestList(realIndex);
+        }
     }
 }
 
-// [a1] is likely selected location, or -1 if nothing is selected
-//
+static void pipboyWindowQuestList(int selectedLocationIndex)
+{
+
+    // Declare and initialize local variables
+    static int lastLocation = -1; // Store the last location passed, initialized to -1
+    const int maxEntriesPerPage = PIPBOY_STATUS_QUESTLIST_LINES;
+
+    int index = 0;
+    int validQuestLocationCount = 0;
+    int totalQuests = 0;
+    int displayedQuests = 0;
+    int number = 1 + (_view_page_questlist * maxEntriesPerPage);
+
+    // If -1 is passed, use the last location
+    if (selectedLocationIndex == -1 && lastLocation != -1) {
+        selectedLocationIndex = lastLocation; // Re-use the last location
+    } else if (selectedLocationIndex != -1) {
+        lastLocation = selectedLocationIndex; // Update the last location with the new one
+    }
+
+    // Locate the correct quest list for the selected location
+    for (; index < gQuestsCount; index++) {
+        QuestDescription* questDescription = &(gQuestDescriptions[index]);
+
+        // Check if the quest is valid based on the displayThreshold and global variables
+        if (questDescription->displayThreshold <= gGameGlobalVars[questDescription->gvar]) {
+            // Check if we have reached the selected quest
+            if (validQuestLocationCount == selectedLocationIndex - 1) {
+                break;
+            }
+
+            validQuestLocationCount += 1;
+
+            // Skip quests in the same location
+            for (; index < gQuestsCount; index++) {
+                if (gQuestDescriptions[index].location != gQuestDescriptions[index + 1].location) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Clear previous buttons
+    pipboyWindowDestroyButtons();
+
+    // Redraw the window background
+    blitBufferToBuffer(
+        _pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
+        PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
+        PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT,
+        PIPBOY_WINDOW_WIDTH,
+        gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
+        PIPBOY_WINDOW_WIDTH);
+
+    // Initialize the current line for pipboy display
+    if (gPipboyLinesCount >= 0) {
+        gPipboyCurrentLine = 0;
+    }
+
+    if (gPipboyLinesCount >= 1) {
+        gPipboyCurrentLine = 1;
+    }
+
+    // Get the quest description for the selected quest
+    QuestDescription* questDescription = &(gQuestDescriptions[index]);
+
+    const char* text1 = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 210);
+    const char* text2 = getmsg(&gMapMessageList, &gPipboyMessageListItem, questDescription->location);
+    char formattedText[1024];
+    snprintf(formattedText, sizeof(formattedText), "%s %s", text2, text1);
+    pipboyDrawText(formattedText, PipboyTextOptions::Underline, COLOR_GREEN);
+
+    if (gPipboyLinesCount >= 3) {
+        gPipboyCurrentLine = 3;
+    }
+
+    // Pagination logic
+    int startIndex = _view_page_questlist * maxEntriesPerPage;
+    int endIndex = startIndex + maxEntriesPerPage;
+
+    // Loop through the quests and display them
+    for (; index < gQuestsCount; index++) {
+        QuestDescription* questDescription = &(gQuestDescriptions[index]);
+
+        // If quest is valid and meets the display threshold
+        if (gGameGlobalVars[questDescription->gvar] >= questDescription->displayThreshold) {
+            // Count total valid quests for pagination
+            totalQuests++;
+
+            // Skip quests that should be on a previous page
+            if (displayedQuests < startIndex) {
+                displayedQuests++;
+                continue;
+            }
+
+            // Stop processing if we've reached the page limit
+            if (displayedQuests >= endIndex) {
+                break;
+            }
+
+            // Display the quest with numbering
+            const char* text = getmsg(&gQuestsMessageList, &gPipboyMessageListItem, questDescription->description);
+            char formattedText[1024];
+            snprintf(formattedText, sizeof(formattedText), "%d. %s", number, text);
+            number++;
+
+            short beginnings[WORD_WRAP_MAX_COUNT];
+            short count;
+            if (wordWrap(formattedText, 350, beginnings, &count) == 0) {
+                for (int line = 0; line < count - 1; line++) {
+                    char* beginning = formattedText + beginnings[line];
+                    char* ending = formattedText + beginnings[line + 1];
+                    char c = *ending;
+                    *ending = '\0';
+
+                    PipboyTextOptions flags;
+                    Color color;
+                    if (gGameGlobalVars[questDescription->gvar] < questDescription->completedThreshold) {
+                        flags = PipboyTextOptions::None;
+                        color = COLOR_GREEN;
+                    } else {
+                        flags = PipboyTextOptions::StrikeThrough;
+                        color = COLOR_LIGHT_GREEN_2;
+                    }
+
+                    pipboyDrawText(beginning, flags, color);
+                    *ending = c;
+                    gPipboyCurrentLine++;
+                }
+            } else {
+                debugPrint("\n ** Word wrap error in pipboy! **\n");
+            }
+
+            // Only increment displayedQuests when a quest is printed
+            displayedQuests++;
+        }
+
+        // Ensure we stop at the end of the current location's quests
+        if (index != gQuestsCount - 1) {
+            QuestDescription* nextQuestDescription = &(gQuestDescriptions[index + 1]);
+            if (questDescription->location != nextQuestDescription->location) {
+                break;
+            }
+        }
+    }
+
+    // Calculate total pages for pagination
+    totalPages = (totalQuests + maxEntriesPerPage - 1) / maxEntriesPerPage;
+
+    // Render navigation buttons for pagination
+    renderPagination(_view_page_questlist, totalPages);
+
+    // Call for back/more button navigation
+    renderNavigationButtons(_view_page_questlist, totalPages, true);
+
+    // Refresh the window after the updates
+    windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+
+    // Create buttons for the bottom navigation
+    pipboyWindowCreateButtons(0, 0, true);
+}
+
 // 0x498734
-static void pipboyWindowRenderQuestLocationList(int a1)
+static void pipboyWindowRenderQuestLocationList(int selectedQuestLocation)
 {
     if (gPipboyLinesCount >= 0) {
         gPipboyCurrentLine = 0;
     }
 
-    int flags = gPipboyWindowHolodisksCount != 0 ? PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER : PIPBOY_TEXT_ALIGNMENT_CENTER;
-    flags |= PIPBOY_TEXT_STYLE_UNDERLINE;
+    PipboyTextOptions flags = gPipboyWindowHolodisksCount != 0 ? PipboyTextOptions::AlignmentLeftColumnCenter : PipboyTextOptions::AlignmentCenter;
+    flags = flags | PipboyTextOptions::Underline;
 
     // STATUS
     const char* statusText = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 202);
-    pipboyDrawText(statusText, flags, _colorTable[992]);
+    pipboyDrawText(statusText, flags, COLOR_GREEN);
 
     if (gPipboyLinesCount >= 2) {
         gPipboyCurrentLine = 2;
     }
 
     gPipboyQuestLocationsCount = 0;
+    const char* gPipboyQuestLocations[100]; // Fix: Use const char* to match getmsg() return type
 
-    for (int index = 0; index < gQuestsCount; index += 1) {
+    // Build the list of quest locations
+    for (int index = 0; index < gQuestsCount; index++) {
         QuestDescription* quest = &(gQuestDescriptions[index]);
         if (quest->displayThreshold > gGameGlobalVars[quest->gvar]) {
             continue;
         }
 
-        int color = (gPipboyCurrentLine - 1) / 2 == (a1 - 1) ? _colorTable[32747] : _colorTable[992];
-
-        // Render location.
         const char* questLocation = getmsg(&gMapMessageList, &gPipboyMessageListItem, quest->location);
-        pipboyDrawText(questLocation, 0, color);
+        if (questLocation != NULL) {
+            gPipboyQuestLocations[gPipboyQuestLocationsCount] = questLocation; // No more type mismatch
+            gPipboyQuestLocationsCount += 1;
+        }
 
-        gPipboyCurrentLine += 1;
-        gPipboyQuestLocationsCount += 1;
-
-        // Skip quests in the same location.
-        //
-        // FIXME: There is a buffer overread bug at the end of the loop. It does
-        // not manifest because dynamically allocated memory blocks have special
-        // footer guard. Location field is the first in the struct and matches
-        // size of the guard. So on the final iteration it compares location of
-        // the last quest with this special guard (0xBEEFCAFE).
-        for (; index < gQuestsCount; index++) {
-            if (gQuestDescriptions[index].location != gQuestDescriptions[index + 1].location) {
-                break;
-            }
+        // Skip quests in the same location
+        while (index < gQuestsCount - 1 && gQuestDescriptions[index].location == gQuestDescriptions[index + 1].location) {
+            index++; // Skip to the next quest in the same location
         }
     }
+
+    // Pagination logic
+    int maxEntriesPerPage = PIPBOY_STATUS_QUEST_LINES;
+    totalPages = (gPipboyQuestLocationsCount + maxEntriesPerPage - 1) / maxEntriesPerPage;
+    if (gPipboyQuestLocationsCount == 0) {
+        gPipboyWindowQuestsCurrentPageCount = 0;
+        const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 203);
+        pipboyDrawText(text, PipboyTextOptions::None, COLOR_GREEN);
+        renderPagination(_view_page_quest, totalPages);
+        renderNavigationButtons(_view_page_quest, totalPages, false);
+        return;
+    }
+
+    int startIndex = _view_page_quest * maxEntriesPerPage;
+    int endIndex = startIndex + maxEntriesPerPage;
+
+    // Ensure that we don't go out of bounds
+    if (startIndex >= gPipboyQuestLocationsCount) {
+        startIndex = gPipboyQuestLocationsCount - 1; // Adjust to the last item if we're beyond the list size
+    }
+    if (endIndex > gPipboyQuestLocationsCount) {
+        endIndex = gPipboyQuestLocationsCount; // Ensure we don't exceed the list size
+    }
+
+    gPipboyWindowQuestsCurrentPageCount = endIndex - startIndex; // for building buttons when paginated
+
+    // Render the current page
+    for (int index = startIndex; index < endIndex; index++) {
+        // Render the location at index
+        const char* questLocation = gPipboyQuestLocations[index];
+        Color color = (gPipboyCurrentLine - 1) / 2 == (selectedQuestLocation - 1) ? COLOR_LIGHT_YELLOW : COLOR_GREEN;
+        pipboyDrawText(questLocation, PipboyTextOptions::None, color);
+        gPipboyCurrentLine += 1;
+    }
+
+    // Call to display pagination indicator
+    renderPagination(_view_page_quest, totalPages);
+
+    // Call for back/more button navigation
+    renderNavigationButtons(_view_page_quest, totalPages, false);
 }
 
 // 0x4988A0
@@ -1450,17 +1728,11 @@ static void pipboyRenderHolodiskText()
 
         line += 1;
     } else {
-        pipboyDrawText(holodiskName(_holodisk), PIPBOY_TEXT_ALIGNMENT_CENTER | PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
+        pipboyDrawText(holodiskName(_holodisk), PipboyTextOptions::AlignmentCenter | PipboyTextOptions::Underline, COLOR_GREEN);
     }
 
     if (gPipboyHolodiskLastPage != 0) {
-        // of
-        const char* of = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 212);
-        char formattedText[60]; // TODO: Size is probably wrong.
-        snprintf(formattedText, sizeof(formattedText), "%d %s %d", _view_page + 1, of, gPipboyHolodiskLastPage + 1);
-
-        int len = fontGetStringWidth(of);
-        fontDrawText(gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * 47 + 616 + 604 - len, formattedText, 350, PIPBOY_WINDOW_WIDTH, _colorTable[992]);
+        renderPagination(_view_page, gPipboyHolodiskLastPage + 1); // pagination indicator for holodisks
     }
 
     if (gPipboyLinesCount >= 3) {
@@ -1476,110 +1748,122 @@ static void pipboyRenderHolodiskText()
         if (strcmp(text, "**END-PAR**") == 0) {
             gPipboyCurrentLine += 1;
         } else {
-            pipboyDrawText(text, PIPBOY_TEXT_NO_INDENT, _colorTable[992]);
+            pipboyDrawText(text, PipboyTextOptions::NoIndent, COLOR_GREEN);
         }
 
         line += 1;
     }
 
-    int moreOrDoneTextId;
-    if (gPipboyHolodiskLastPage <= _view_page) {
-        if (gPipboyLinesCount >= 0) {
-            gPipboyCurrentLine = gPipboyLinesCount;
-        }
+    // Call for back/more button navigation
+    renderNavigationButtons(_view_page, gPipboyHolodiskLastPage + 1, true);
 
-        const char* back = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
-        pipboyDrawText(back, PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER, _colorTable[992]);
-
-        if (gPipboyLinesCount >= 0) {
-            gPipboyCurrentLine = gPipboyLinesCount;
-        }
-
-        moreOrDoneTextId = 214;
-    } else {
-        if (gPipboyLinesCount >= 0) {
-            gPipboyCurrentLine = gPipboyLinesCount;
-        }
-
-        const char* back = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 201);
-        pipboyDrawText(back, PIPBOY_TEXT_ALIGNMENT_LEFT_COLUMN_CENTER, _colorTable[992]);
-
-        if (gPipboyLinesCount >= 0) {
-            gPipboyCurrentLine = gPipboyLinesCount;
-        }
-
-        moreOrDoneTextId = 200;
-    }
-
-    const char* moreOrDoneText = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, moreOrDoneTextId);
-    pipboyDrawText(moreOrDoneText, PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER, _colorTable[992]);
     windowRefresh(gPipboyWindow);
 }
 
+// Plays the voiced narration attached to the holodisk's title entry in
+// pipboy.msg, if it has one. Turning pages keeps it playing, opening another
+// holodisk or closing the Pip-Boy stops it.
+static void pipboyPlayHolodiskAudio()
+{
+    pipboySoundStop();
+
+    // A server disk has no pipboy.msg entry, so no narration.
+    if (holodiskIsServer(_holodisk)) {
+        return;
+    }
+
+    MessageListItem messageListItem;
+    messageListItem.num = gHolodiskDescriptions[_holodisk].name;
+    if (!messageListGetItem(&gPipboyMessageList, &messageListItem)) {
+        return;
+    }
+
+    if (messageListItem.audio != nullptr && messageListItem.audio[0] != '\0') {
+        pipboySoundPlay(messageListItem.audio);
+    }
+}
+
 // 0x498C40
-static int pipboyWindowRenderHolodiskList(int a1)
+static int pipboyWindowRenderHolodiskList(int selectedHolodiskEntry)
 {
     if (gPipboyLinesCount >= 2) {
         gPipboyCurrentLine = 2;
     }
 
+    const int maxEntriesPerPage = PIPBOY_STATUS_HOLODISK_LINES;
     int knownHolodisksCount = 0;
+
+    // Count total holodisks
     for (int index = 0; index < gHolodisksCount; index++) {
-        HolodiskDescription* holodisk = &(gHolodiskDescriptions[index]);
-        if (gGameGlobalVars[holodisk->gvar] != 0) {
-            int color;
-            // CE: Fix highlighting holodisk (on par with quest highlighting
-            // approach).
-            if ((gPipboyCurrentLine - 1) / 2 == a1 - 1) {
-                color = _colorTable[32747];
-            } else {
-                color = _colorTable[992];
-            }
-
-            const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, holodisk->name);
-            pipboyDrawText(text, PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN, color);
-
-            gPipboyCurrentLine++;
+        if (gGameGlobalVars[gHolodiskDescriptions[index].gvar] != 0) {
             knownHolodisksCount++;
         }
+    }
+    // Server-authored disks are ALWAYS listed, after the vanilla ones.
+    knownHolodisksCount += static_cast<int>(gServerHolodisks.size());
+
+    // Calculate pagination
+    int totalPages = (knownHolodisksCount + maxEntriesPerPage - 1) / maxEntriesPerPage;
+    if (_view_page_holodisk >= totalPages) _view_page_holodisk = totalPages - 1;
+    if (_view_page_holodisk < 0) _view_page_holodisk = 0;
+
+    int startIdx = _view_page_holodisk * maxEntriesPerPage;
+    int currentIndex = 0;
+
+    // Render paginated holodisks
+    int displayedHolodisks = 0;
+    for (int index = 0; index < gHolodisksCount; index++) {
+        HolodiskDescription* holodisk = &(gHolodiskDescriptions[index]);
+        if (gGameGlobalVars[holodisk->gvar] == 0) continue;
+
+        if (currentIndex >= startIdx && currentIndex < startIdx + maxEntriesPerPage) {
+            Color color = ((gPipboyCurrentLine - 1) / 2 == selectedHolodiskEntry - 1) ? COLOR_LIGHT_YELLOW : COLOR_GREEN;
+            const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, holodisk->name);
+            pipboyDrawText(text, PipboyTextOptions::AlignmentRightColumn, color);
+            gPipboyCurrentLine++;
+            displayedHolodisks++;
+        }
+        currentIndex++;
     }
 
     // Server-authored disks, after the vanilla ones and ALWAYS shown: a vanilla disk is
     // gated on its gvar ("have you found it"), and a server disk has none — the server
-    // announcing it IS the grant. Highlight arithmetic matches the loop above exactly, so
-    // hover works the same on both kinds.
-    for (int index = 0; index < (int)gServerHolodisks.size(); index++) {
-        int color = ((gPipboyCurrentLine - 1) / 2 == a1 - 1) ? _colorTable[32747] : _colorTable[992];
-        pipboyDrawText(gServerHolodisks[index].name.c_str(), PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN, color);
-        gPipboyCurrentLine++;
-        knownHolodisksCount++;
+    // announcing it IS the grant.
+    for (int index = 0; index < static_cast<int>(gServerHolodisks.size()); index++) {
+        if (currentIndex >= startIdx && currentIndex < startIdx + maxEntriesPerPage) {
+            Color color = ((gPipboyCurrentLine - 1) / 2 == selectedHolodiskEntry - 1) ? COLOR_LIGHT_YELLOW : COLOR_GREEN;
+            pipboyDrawText(gServerHolodisks[index].name.c_str(), PipboyTextOptions::AlignmentRightColumn, color);
+            gPipboyCurrentLine++;
+            displayedHolodisks++;
+        }
+        currentIndex++;
     }
 
-    if (knownHolodisksCount != 0) {
+    if (displayedHolodisks > 0) {
         if (gPipboyLinesCount >= 0) {
             gPipboyCurrentLine = 0;
         }
-
         const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 211); // DATA
-        pipboyDrawText(text, PIPBOY_TEXT_ALIGNMENT_RIGHT_COLUMN_CENTER | PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
+        pipboyDrawText(text, PipboyTextOptions::AlignmentRightColumnCenter | PipboyTextOptions::Underline, COLOR_GREEN);
     }
 
-    return knownHolodisksCount;
+    return displayedHolodisks;
 }
 
 // 0x498D34
-static int _qscmp(const void* a1, const void* a2)
+static int _qscmp(const void* a1,
+    const void* a2)
 {
-    STRUCT_664350* v1 = (STRUCT_664350*)a1;
-    STRUCT_664350* v2 = (STRUCT_664350*)a2;
+    MapDescription* v1 = (MapDescription*)a1;
+    MapDescription* v2 = (MapDescription*)a2;
 
     return strcmp(v1->name, v2->name);
 }
 
 // 0x498D40
-static void pipboyWindowHandleAutomaps(int a1)
+static void pipboyWindowHandleAutomaps(int userInput)
 {
-    if (a1 == 1024) {
+    if (userInput == 1024) { // 1024 'resets' the page (kindof)
         pipboyWindowDestroyButtons();
         blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
             PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
@@ -1588,90 +1872,168 @@ static void pipboyWindowHandleAutomaps(int a1)
             gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
             PIPBOY_WINDOW_WIDTH);
 
-        if (gPipboyLinesCount >= 0) {
-            gPipboyCurrentLine = 0;
-        }
-
         const char* title = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 205);
-        pipboyDrawText(title, PIPBOY_TEXT_ALIGNMENT_CENTER | PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
+        pipboyDrawText(title, PipboyTextOptions::AlignmentCenter | PipboyTextOptions::Underline, COLOR_GREEN);
 
-        _actcnt = _PrintAMList(-1);
+        _location_count = _PrintAMList(-1); // get main page list count
 
-        pipboyWindowCreateButtons(2, _actcnt, 0);
+        pipboyWindowCreateButtons(2, _location_count, true); // create buttons for main page
+        main_sub_mode = 0; // Set mode for handling navigation (main or sub navigation)
 
         windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-        _amlst_mode = 0;
+        _view_page_automap_sub = 0; // reset subpages start at page 1(0)
+
         return;
     }
 
-    if (_amlst_mode != 0) {
-        if (a1 == 1025 || a1 <= -1) {
-            pipboyWindowHandleAutomaps(1024);
+    if (main_sub_mode == 0) { // main page mode, bottom buttons
+        if (userInput == 1025 || userInput <= -1) {
+            if (userInput < 1025 || userInput > 1027) {
+                return;
+            }
+            // Ensure navigation stays within valid page range
+            if ((_view_page_automap_main <= 0 && gPipboyMouseX < 459) || (_view_page_automap_main >= totalPages - 1 && gPipboyMouseX >= 459)) {
+                return; // Prevent navigation if already at min/max page
+            }
+
+            // Destroy old buttons before changing pages
+            pipboyWindowDestroyButtons();
             soundPlayFile("ib1p1xx1");
+            handlePipboyPageNavigation(
+                gPipboyMouseX,
+                459, &_view_page_automap_main,
+                totalPages,
+                pipboyWindowHandleAutomaps,
+                []() {
+                    _location_count = _PrintAMList(-1);
+                    pipboyWindowCreateButtons(2, _location_count, true); // Ensure new buttons match the new page
+                    windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+                });
         }
 
-        if (a1 >= 1 && a1 <= _actcnt + 3) {
+        if (userInput > 0 && userInput <= _location_count) {
             soundPlayFile("ib1p1xx1");
-            _PrintAMelevList(a1);
-            automapRenderInPipboyWindow(gPipboyWindow, _sortlist[a1 - 1].field_6, _sortlist[a1 - 1].field_4);
+            pipboyWindowDestroyButtons();
+            //_PrintAMList(userInput);
+            // windowRefreshRect(gPipboyWindow, & gPipboyWindowContentRect);
+            int realIndex = (_view_page_automap_main * PIPBOY_AUTOMAP_LINES) + (userInput - 1); // Adjust for pagination
+            _amcty_indx = static_cast<Map>(_sortlist[realIndex].mapOrElevation);
+            _map_count = _PrintAMelevList(1);
+            pipboyWindowCreateButtons(0, _map_count + 2, true); // create buttons for sub-locations (elevation), and back/more
+            automapRenderInPipboyWindow(gPipboyWindow, _sortlist[0].map, static_cast<MapElevation>(_sortlist[0].mapOrElevation));
+            windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+            main_sub_mode = 1;
+        }
+    } else if (main_sub_mode == 1) { // subpage mode, bottom and subloction buttons
+        if (userInput == 1025 || userInput <= -1) {
+            if (userInput < 1025 || userInput > 1027) {
+                return;
+            }
+            soundPlayFile("ib1p1xx1");
+            handlePipboyPageNavigation(
+                gPipboyMouseX,
+                459, &_view_page_automap_sub,
+                totalPages,
+                pipboyWindowHandleAutomaps,
+                []() {
+                    pipboyWindowDestroyButtons();
+                    _PrintAMelevList(1);
+                    _map_count = _PrintAMelevList(1);
+                    pipboyWindowCreateButtons(0, _map_count + 2, true); // create buttons for sub-locations (elevation), and back/more
+                    automapRenderInPipboyWindow(gPipboyWindow, _sortlist[0].map, static_cast<MapElevation>(_sortlist[0].mapOrElevation));
+                    windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
+                });
+        }
+
+        if (userInput >= 1 && userInput <= _map_count + 3) {
+            soundPlayFile("ib1p1xx1");
+            _PrintAMelevList(userInput);
+            automapRenderInPipboyWindow(gPipboyWindow, _sortlist[userInput - 1].map, static_cast<MapElevation>(_sortlist[userInput - 1].mapOrElevation));
             windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
         }
 
         return;
     }
-
-    if (a1 > 0 && a1 <= _actcnt) {
-        soundPlayFile("ib1p1xx1");
-        pipboyWindowDestroyButtons();
-        _PrintAMList(a1);
-        windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-        _amcty_indx = _sortlist[a1 - 1].field_4;
-        _actcnt = _PrintAMelevList(1);
-        pipboyWindowCreateButtons(0, _actcnt + 2, 1);
-        automapRenderInPipboyWindow(gPipboyWindow, _sortlist[0].field_6, _sortlist[0].field_4);
-        windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
-        _amlst_mode = 1;
-    }
 }
 
 // 0x498F30
-static int _PrintAMelevList(int a1)
+static int _PrintAMelevList(int selectedMap)
 {
     AutomapHeader* automapHeader;
     if (automapGetHeader(&automapHeader) == -1) {
         return -1;
     }
 
-    int v4 = 0;
-    for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+    int totalEntries = 0;
+    int elevationsListSize = 0;
+    const int maxEntriesPerPage = PIPBOY_AUTOMAP_SUB_LINES;
+    int mapCount = std::min(wmMapMaxCount(), AUTOMAP_MAP_COUNT);
+    if (_amcty_indx < 0 || _amcty_indx >= mapCount) {
+        return 0;
+    }
+
+    // First pass: Count total valid entries
+    for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
         if (automapHeader->offsets[_amcty_indx][elevation] > 0) {
-            _sortlist[v4].name = mapGetName(_amcty_indx, elevation);
-            _sortlist[v4].field_4 = elevation;
-            _sortlist[v4].field_6 = _amcty_indx;
-            v4++;
+            totalEntries++;
         }
     }
 
-    int mapCount = wmMapMaxCount();
-    for (int map = 0; map < mapCount; map++) {
-        if (map == _amcty_indx) {
+    for (Map map = MAP_FIRST; map < mapCount; map++) {
+        if (map == _amcty_indx || _get_map_idx_same(_amcty_indx, map) == -1) {
             continue;
         }
 
-        if (_get_map_idx_same(_amcty_indx, map) == -1) {
-            continue;
-        }
-
-        for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+        for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
             if (automapHeader->offsets[map][elevation] > 0) {
-                _sortlist[v4].name = mapGetName(map, elevation);
-                _sortlist[v4].field_4 = elevation;
-                _sortlist[v4].field_6 = map;
-                v4++;
+                totalEntries++;
             }
         }
     }
 
+    totalPages = (totalEntries + maxEntriesPerPage - 1) / maxEntriesPerPage;
+    if (_view_page_automap_sub < 0) {
+        _view_page_automap_sub = 0;
+    } else if (_view_page_automap_sub >= totalPages) {
+        _view_page_automap_sub = totalPages - 1;
+    }
+
+    int startIndex = _view_page_automap_sub * maxEntriesPerPage;
+    int endIndex = startIndex + maxEntriesPerPage;
+    int currentIndex = 0;
+
+    // Second pass: Build the list for the selected page
+    for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT && elevationsListSize < maxEntriesPerPage; elevation++) {
+        if (automapHeader->offsets[_amcty_indx][elevation] > 0) {
+            if (currentIndex >= startIndex && currentIndex < endIndex) {
+                _sortlist[elevationsListSize].name = mapGetName(_amcty_indx, elevation);
+                _sortlist[elevationsListSize].mapOrElevation = elevation;
+                _sortlist[elevationsListSize].map = _amcty_indx;
+                elevationsListSize++;
+            }
+            currentIndex++;
+        }
+    }
+
+    for (Map map = MAP_FIRST; map < mapCount && elevationsListSize < maxEntriesPerPage; map++) {
+        if (map == _amcty_indx || _get_map_idx_same(_amcty_indx, map) == -1) {
+            continue;
+        }
+
+        for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT && elevationsListSize < maxEntriesPerPage; elevation++) {
+            if (automapHeader->offsets[map][elevation] > 0) {
+                if (currentIndex >= startIndex && currentIndex < endIndex) {
+                    _sortlist[elevationsListSize].name = mapGetName(map, elevation);
+                    _sortlist[elevationsListSize].mapOrElevation = elevation;
+                    _sortlist[elevationsListSize].map = map;
+                    elevationsListSize++;
+                }
+                currentIndex++;
+            }
+        }
+    }
+
+    // update the UI
     blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
         PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
         PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT,
@@ -1684,40 +2046,44 @@ static int _PrintAMelevList(int a1)
     }
 
     const char* msg = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 205);
-    pipboyDrawText(msg, PIPBOY_TEXT_ALIGNMENT_CENTER | PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
+    pipboyDrawText(msg, PipboyTextOptions::AlignmentCenter | PipboyTextOptions::Underline, COLOR_GREEN);
 
     if (gPipboyLinesCount >= 2) {
         gPipboyCurrentLine = 2;
     }
 
-    const char* name = _map_get_description_idx_(_amcty_indx);
-    pipboyDrawText(name, PIPBOY_TEXT_ALIGNMENT_CENTER, _colorTable[992]);
+    const char* name = mapDescriptionById(_amcty_indx);
+    pipboyDrawText(name, PipboyTextOptions::AlignmentCenter, COLOR_GREEN);
 
     if (gPipboyLinesCount >= 4) {
         gPipboyCurrentLine = 4;
     }
 
-    int selectedPipboyLine = (a1 - 1) * 2;
+    int selectedPipboyLine = (selectedMap - 1) * 2;
 
-    for (int index = 0; index < v4; index++) {
-        int color;
+    for (int index = 0; index < elevationsListSize; index++) { // draw locations list
+
+        Color color;
         if (gPipboyCurrentLine - 4 == selectedPipboyLine) {
-            color = _colorTable[32747];
+            color = COLOR_LIGHT_YELLOW;
         } else {
-            color = _colorTable[992];
+            color = COLOR_GREEN;
         }
-
-        pipboyDrawText(_sortlist[index].name, 0, color);
+        pipboyDrawText(_sortlist[index].name, PipboyTextOptions::None, color);
         gPipboyCurrentLine++;
     }
 
-    pipboyDrawBackButton(_colorTable[992]);
+    // Pagination display (Top-right)
+    renderPagination(_view_page_automap_sub, totalPages);
 
-    return v4;
+    // Call for back/more button navigation
+    renderNavigationButtons(_view_page_automap_sub, totalPages, true);
+
+    return elevationsListSize;
 }
 
 // 0x499150
-static int _PrintAMList(int a1)
+static int _PrintAMList(int selectedLocation)
 {
     AutomapHeader* automapHeader;
     if (automapGetHeader(&automapHeader) == -1) {
@@ -1725,12 +2091,11 @@ static int _PrintAMList(int a1)
     }
 
     int count = 0;
-    int index = 0;
 
-    int mapCount = wmMapMaxCount();
-    for (int map = 0; map < mapCount; map++) {
-        int elevation;
-        for (elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+    int mapCount = std::min(wmMapMaxCount(), AUTOMAP_MAP_COUNT);
+    for (Map map = MAP_FIRST; map < mapCount; map++) {
+        MapElevation elevation;
+        for (elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
             if (automapHeader->offsets[map][elevation] > 0) {
                 if (_automapDisplayMap(map) == 0) {
                     break;
@@ -1739,91 +2104,114 @@ static int _PrintAMList(int a1)
         }
 
         if (elevation < ELEVATION_COUNT) {
-            int v7;
+            int locationExistsIndex = 0;
             if (count != 0) {
-                v7 = 0;
                 for (int index = 0; index < count; index++) {
-                    if (_is_map_idx_same(map, _sortlist[index].field_4)) {
+                    if (mapAreSameArea(map, static_cast<Map>(_sortlist[index].mapOrElevation))) {
                         break;
                     }
-
-                    v7++;
+                    locationExistsIndex++;
                 }
-            } else {
-                v7 = 0;
             }
 
-            if (v7 == count) {
+            if (locationExistsIndex == count) {
                 _sortlist[count].name = mapGetCityName(map);
-                _sortlist[count].field_4 = map;
+                _sortlist[count].mapOrElevation = map;
                 count++;
             }
         }
     }
 
-    if (count != 0) {
-        if (count > 1) {
-            qsort(_sortlist, count, sizeof(*_sortlist), _qscmp);
-        }
-
-        blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
-            PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
-            PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT,
-            PIPBOY_WINDOW_WIDTH,
-            gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
-            PIPBOY_WINDOW_WIDTH);
-
-        if (gPipboyLinesCount >= 0) {
-            gPipboyCurrentLine = 0;
-        }
-
-        const char* msg = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 205);
-        pipboyDrawText(msg, PIPBOY_TEXT_ALIGNMENT_CENTER | PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
-
-        if (gPipboyLinesCount >= 2) {
-            gPipboyCurrentLine = 2;
-        }
-
-        for (int index = 0; index < count; index++) {
-            int color;
-            if (gPipboyCurrentLine - 1 == a1) {
-                color = _colorTable[32747];
-            } else {
-                color = _colorTable[992];
-            }
-
-            pipboyDrawText(_sortlist[index].name, 0, color);
-            gPipboyCurrentLine++;
-        }
+    if (count == 0) {
+        return 0;
     }
 
-    return count;
+    // Sort list alphabetically
+    if (count > 1) {
+        qsort(_sortlist, count, sizeof(*_sortlist), _qscmp);
+    }
+
+    // Pagination calculations
+    const int locationsPerPage = PIPBOY_AUTOMAP_LINES;
+    totalPages = (count + locationsPerPage - 1) / locationsPerPage;
+
+    // Ensure _view_page_automap_main is within valid range
+    if (_view_page_automap_main >= totalPages) {
+        _view_page_automap_main = totalPages - 1;
+    } else if (_view_page_automap_main < 0) {
+        _view_page_automap_main = 0;
+    }
+
+    // Clear content area
+    blitBufferToBuffer(
+        _pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
+        PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
+        PIPBOY_WINDOW_CONTENT_VIEW_HEIGHT,
+        PIPBOY_WINDOW_WIDTH,
+        gPipboyWindowBuffer + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
+        PIPBOY_WINDOW_WIDTH);
+
+    // Pagination display (Top-right)
+    renderPagination(_view_page_automap_main, totalPages);
+
+    // Reset line count
+    if (gPipboyLinesCount >= 0) {
+        gPipboyCurrentLine = 0;
+    }
+
+    // Display header message
+    const char* msg = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 205);
+    pipboyDrawText(msg, PipboyTextOptions::AlignmentCenter | PipboyTextOptions::Underline, COLOR_GREEN);
+
+    if (gPipboyLinesCount >= 2) {
+        gPipboyCurrentLine = 2;
+    }
+
+    // Calculate start and end index for pagination
+    int startIdx = _view_page_automap_main * locationsPerPage;
+    int endIdx = startIdx + locationsPerPage;
+    if (endIdx > count) {
+        endIdx = count;
+    }
+
+    // Print paginated locations
+    for (int index = startIdx; index < endIdx; index++) {
+        Color color = (gPipboyCurrentLine - 1 == selectedLocation) ? COLOR_LIGHT_YELLOW : COLOR_GREEN;
+        pipboyDrawText(_sortlist[index].name, PipboyTextOptions::None, color);
+        gPipboyCurrentLine++;
+    }
+
+    // Call for back/more button navigation
+    renderNavigationButtons(_view_page_automap_main, totalPages, false);
+
+    return endIdx - startIdx; // Return the number of entries on the current page
 }
 
 // 0x49932C
-static void pipboyHandleVideoArchive(int a1)
+static void pipboyHandleVideoArchive(int eventCode)
 {
-    if (a1 == 1024) {
+    if (eventCode == 1024) {
         pipboyWindowDestroyButtons();
         _view_page = pipboyRenderVideoArchive(-1);
         pipboyWindowCreateButtons(2, _view_page, false);
-    } else if (a1 >= 0 && a1 <= _view_page) {
+    } else if (eventCode >= 0 && eventCode <= _view_page) {
         soundPlayFile("ib1p1xx1");
 
-        pipboyRenderVideoArchive(a1);
+        pipboyRenderVideoArchive(eventCode);
 
-        int movie;
-        for (movie = 2; movie < 16; movie++) {
+        int remainingMovieSelection = eventCode;
+        GameMovie movie;
+        for (movie = MOVIE_ELDER; movie < MOVIE_CREDITS; movie++) {
             if (gameMovieIsSeen(movie)) {
-                a1--;
-                if (a1 <= 0) {
+                remainingMovieSelection--;
+                if (remainingMovieSelection <= 0) {
                     break;
                 }
             }
         }
 
-        if (movie <= MOVIE_COUNT) {
-            gameMoviePlay(movie, GAME_MOVIE_FADE_IN | GAME_MOVIE_FADE_OUT | GAME_MOVIE_PAUSE_MUSIC);
+        if (gameMovieIsValid(movie)) {
+            gameMoviePlay(movie, GameMovieFlags::FadeIn | GameMovieFlags::FadeOut | GameMovieFlags::PauseMusic);
         } else {
             debugPrint("\n ** Selected movie not found in list! **\n");
         }
@@ -1836,15 +2224,14 @@ static void pipboyHandleVideoArchive(int a1)
 }
 
 // 0x4993DC
-static int pipboyRenderVideoArchive(int a1)
+static int pipboyRenderVideoArchive(int selectedEntry)
 {
     const char* text;
-    int i;
-    int v12;
+    int selectedEntryIndex;
     int msg_num;
-    int v5;
-    int v8;
-    int v9;
+    int visibleEntryCount;
+    int entryIndex;
+    Color color;
 
     blitBufferToBuffer(_pipboyFrmImages[PIPBOY_FRM_BACKGROUND].getData() + PIPBOY_WINDOW_WIDTH * PIPBOY_WINDOW_CONTENT_VIEW_Y + PIPBOY_WINDOW_CONTENT_VIEW_X,
         PIPBOY_WINDOW_CONTENT_VIEW_WIDTH,
@@ -1859,31 +2246,31 @@ static int pipboyRenderVideoArchive(int a1)
 
     // VIDEO ARCHIVES
     text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 206);
-    pipboyDrawText(text, PIPBOY_TEXT_ALIGNMENT_CENTER | PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
+    pipboyDrawText(text, PipboyTextOptions::AlignmentCenter | PipboyTextOptions::Underline, COLOR_GREEN);
 
     if (gPipboyLinesCount >= 2) {
         gPipboyCurrentLine = 2;
     }
 
-    v5 = 0;
-    v12 = a1 - 1;
+    visibleEntryCount = 0;
+    selectedEntryIndex = selectedEntry - 1;
 
     // 502 - Elder Speech
     // ...
     // 516 - Credits
     msg_num = 502;
 
-    for (i = 2; i < 16; i++) {
-        if (gameMovieIsSeen(i)) {
-            v8 = v5++;
-            if (v8 == v12) {
-                v9 = _colorTable[32747];
+    for (GameMovie movie = MOVIE_ELDER; movie < MOVIE_CREDITS; movie++) {
+        if (gameMovieIsSeen(movie)) {
+            entryIndex = visibleEntryCount++;
+            if (entryIndex == selectedEntryIndex) {
+                color = COLOR_LIGHT_YELLOW;
             } else {
-                v9 = _colorTable[992];
+                color = COLOR_GREEN;
             }
 
             text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, msg_num);
-            pipboyDrawText(text, 0, v9);
+            pipboyDrawText(text, PipboyTextOptions::None, color);
 
             gPipboyCurrentLine++;
         }
@@ -1893,7 +2280,7 @@ static int pipboyRenderVideoArchive(int a1)
 
     windowRefreshRect(gPipboyWindow, &gPipboyWindowContentRect);
 
-    return v5;
+    return visibleEntryCount;
 }
 
 // 0x499518
@@ -1910,7 +2297,7 @@ static void pipboyHandleAlarmClock(int eventCode)
         // The can-rest gate still applies locally so an impossible location is answered
         // instantly, exactly as in single-player; the server re-checks it anyway, because
         // a client's answer to "may I" is never the authority's.
-        if (_critter_can_obj_dude_rest()) {
+        if (critterCanDudeRest()) {
             pipboyWindowDestroyButtons();
             pipboyWindowRenderRestOptions(0);
             pipboyWindowCreateButtons(5, gPipboyRestOptionsCount, false);
@@ -1919,7 +2306,7 @@ static void pipboyHandleAlarmClock(int eventCode)
 
             // You cannot rest at this location!
             const char* text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 215);
-            showDialogBox(text, nullptr, 0, 192, 135, _colorTable[32328], nullptr, _colorTable[32328], DIALOG_BOX_LARGE);
+            showDialogBox(text, nullptr, 0, 192, 135, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::Large);
 
             // CE: Restore previous tab to make sure clicks are processed by
             // appropriate handler (not the alarm clock).
@@ -1930,7 +2317,7 @@ static void pipboyHandleAlarmClock(int eventCode)
 
         pipboyWindowRenderRestOptions(eventCode - 3);
 
-        int duration = eventCode - 4;
+        PipboyRestDuration duration = static_cast<PipboyRestDuration>(eventCode - 4);
         int minutes = 0;
         int hours = 0;
         int kind = 0;
@@ -1940,19 +2327,27 @@ static void pipboyHandleAlarmClock(int eventCode)
         // the until-midnight midnight-render quirk.
         restOptionDecode(duration, &hours, &minutes, &kind);
 
+        // SFALL: the wake-up hours of the "until" options are configurable.
+        int wakeUpHour = -1;
+        if (duration >= PIPBOY_REST_DURATION_UNTIL_MORNING && duration <= PIPBOY_REST_DURATION_UNTIL_MIDNIGHT) {
+            wakeUpHour = pipboyRestOptionWakeHour(duration);
+            restUntilHourDuration(&hours, &minutes, wakeUpHour);
+        }
+
         if (clientViewerActive()) {
             // CO-OP: the pick is an intent. The server holds the clock, re-checks the
             // location, rests the world and heals every player; the new game time and
             // hit points arrive on the ordinary delta channels. Nothing local moves —
             // an optimistic clock would be fought by the next update.
             clientViewerRest(duration);
-        } else if (duration == PIPBOY_REST_DURATION_UNTIL_MIDNIGHT) {
-            if (pipboyRest(hours, minutes, kind) == 0) {
+        } else if (wakeUpHour == 0) {
+            if (pipboyRest(hours, minutes, static_cast<PipboyRestDuration>(kind)) == 0) {
                 pipboyDrawNumber(0, 4, PIPBOY_WINDOW_TIME_X, PIPBOY_WINDOW_TIME_Y);
+                windowRefresh(gPipboyWindow);
             }
             windowRefresh(gPipboyWindow);
         } else {
-            pipboyRest(hours, minutes, kind);
+            pipboyRest(hours, minutes, static_cast<PipboyRestDuration>(kind));
         }
 
         soundPlayFile("ib2lu1x1");
@@ -1962,7 +2357,7 @@ static void pipboyHandleAlarmClock(int eventCode)
 }
 
 // 0x4996B4
-static void pipboyWindowRenderRestOptions(int a1)
+static void pipboyWindowRenderRestOptions(int selectedRestOption)
 {
     const char* text;
 
@@ -1979,7 +2374,7 @@ static void pipboyWindowRenderRestOptions(int a1)
 
     // ALARM CLOCK
     text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 300);
-    pipboyDrawText(text, PIPBOY_TEXT_ALIGNMENT_CENTER | PIPBOY_TEXT_STYLE_UNDERLINE, _colorTable[992]);
+    pipboyDrawText(text, PipboyTextOptions::AlignmentCenter | PipboyTextOptions::Underline, COLOR_GREEN);
 
     if (gPipboyLinesCount >= 5) {
         gPipboyCurrentLine = 5;
@@ -1995,10 +2390,10 @@ static void pipboyWindowRenderRestOptions(int a1)
         // 302 - Rest for ten minutes
         // ...
         // 315 - Rest until party is healed
-        text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 302 + option - 1);
-        int color = option == a1 ? _colorTable[32747] : _colorTable[992];
+        text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, pipboyRestDurationBaseMessageId + option - 1);
+        Color color = option == selectedRestOption ? COLOR_LIGHT_YELLOW : COLOR_GREEN;
 
-        pipboyDrawText(text, 0, color);
+        pipboyDrawText(text, PipboyTextOptions::None, color);
 
         gPipboyCurrentLine++;
     }
@@ -2027,11 +2422,11 @@ static void pipboyDrawHitPoints()
     text = getmsg(&gPipboyMessageList, &gPipboyMessageListItem, 301); // Hit Points
     snprintf(msg, sizeof(msg), "%s %d/%d", text, cur_hp, max_hp);
     len = fontGetStringWidth(msg);
-    fontDrawText(gPipboyWindowBuffer + 66 * PIPBOY_WINDOW_WIDTH + 254 + (350 - len) / 2, msg, PIPBOY_WINDOW_WIDTH, PIPBOY_WINDOW_WIDTH, _colorTable[992]);
+    fontDrawText(gPipboyWindowBuffer + 66 * PIPBOY_WINDOW_WIDTH + 254 + (350 - len) / 2, msg, PIPBOY_WINDOW_WIDTH, PIPBOY_WINDOW_WIDTH, COLOR_GREEN);
 }
 
 // 0x4998C0
-static void pipboyWindowCreateButtons(int start, int count, bool a3)
+static void pipboyWindowCreateButtons(int start, int count, bool createBottomNavigationButton)
 {
     fontSetCurrent(101);
 
@@ -2054,7 +2449,7 @@ static void pipboyWindowCreateButtons(int start, int count, bool a3)
         }
     }
 
-    if (a3) {
+    if (createBottomNavigationButton) {
         _button = buttonCreate(gPipboyWindow, 254, height * gPipboyLinesCount + PIPBOY_WINDOW_CONTENT_VIEW_Y, 350, height, -1, -1, -1, 528, nullptr, nullptr, nullptr, BUTTON_FLAG_TRANSPARENT);
     }
 }
@@ -2095,11 +2490,9 @@ static void pipboyWindowDestroyButtons()
 // frame proc at all.
 static bool pipboyRestFrame()
 {
-    sharedFpsLimiter.mark();
-
     unsigned int start = getTicks();
 
-    bool abort = inputGetInput() == KEY_ESCAPE || _game_user_wants_to_quit != 0;
+    bool abort = inputGetInput() == KEY_ESCAPE || _game_user_wants_to_quit != GAME_QUIT_REQUEST_NONE;
 
     pipboyDrawNumber(gameTimeGetHour(), 4, PIPBOY_WINDOW_TIME_X, PIPBOY_WINDOW_TIME_Y);
     pipboyDrawDate();
@@ -2107,16 +2500,18 @@ static bool pipboyRestFrame()
     windowRefresh(gPipboyWindow);
 
     if (!abort) {
-        delay_ms(50 - (getTicks() - start));
+        const int uiDelayMs = std::max(static_cast<int>(50.0 / settings.ui.anim_speed), 5);
+        // subtle: convert to signed to avoid underflow
+        int elapsedMs = static_cast<int>(getTicks() - start);
+        delay_ms(uiDelayMs - elapsedMs);
     }
 
-    renderPresent();
-    sharedFpsLimiter.throttle();
+    scheduler.finishUpdate();
 
     return abort;
 }
 
-static bool pipboyRest(int hours, int minutes, int duration)
+static bool pipboyRest(int hours, int minutes, PipboyRestDuration duration)
 {
     // Belt and braces for a SIM-DIVERGENCE hazard: whatever reaches this leaf, a viewer
     // must never run the rest sim locally (it advances gameTime and heals everyone). The
@@ -2127,6 +2522,11 @@ static bool pipboyRest(int hours, int minutes, int duration)
         return false;
     }
 
+    struct RestDepthGuard {
+        RestDepthGuard() { pipboyRestDepth++; }
+        ~RestDepthGuard() { pipboyRestDepth--; }
+    } restDepthGuard;
+
     // The headless probe has no window to draw into, so it runs the loop bare — the
     // same way the server does. The gate stays the BROAD headlessProbeActive() so the
     // legacy probe pump, which never opens the pipboy window, also skips the UI.
@@ -2136,7 +2536,7 @@ static bool pipboyRest(int hours, int minutes, int duration)
         gameMouseSetCursor(MOUSE_CURSOR_WAIT_WATCH);
     }
 
-    RestOutcome outcome = restPerform(hours, minutes, duration, headless ? nullptr : pipboyRestFrame);
+    RestOutcome outcome = restPerform(hours, minutes, static_cast<int>(duration), headless ? nullptr : pipboyRestFrame);
 
     // A queued event wants the screen gone; escape does not.
     if (outcome == kRestInterrupted) {
@@ -2152,6 +2552,44 @@ static bool pipboyRest(int hours, int minutes, int duration)
     }
 
     return outcome != kRestCompleted;
+}
+
+bool pipboyRestOptionMsgsSetBase(int baseMessageId)
+{
+    if (baseMessageId <= 0) {
+        return false;
+    }
+
+    pipboyRestDurationBaseMessageId = baseMessageId;
+    return true;
+}
+
+bool pipboyRestOptionSet(PipboyRestDuration restOption, int value)
+{
+    if (restOption < PIPBOY_REST_DURATION_UNTIL_MORNING || restOption > PIPBOY_REST_DURATION_UNTIL_MIDNIGHT) {
+        return false;
+    }
+
+    if (value < 0 || value > 23) {
+        return false;
+    }
+
+    pipboyRestDurationWakeHours[restOption - PIPBOY_REST_DURATION_UNTIL_MORNING] = value;
+    return true;
+}
+
+int pipboyRestOptionWakeHour(int restOption)
+{
+    assert(restOption >= PIPBOY_REST_DURATION_UNTIL_MORNING);
+    assert(restOption <= PIPBOY_REST_DURATION_UNTIL_MIDNIGHT);
+
+    return pipboyRestDurationWakeHours[restOption - PIPBOY_REST_DURATION_UNTIL_MORNING];
+}
+
+static void pipboyRestOptionsReset()
+{
+    pipboyRestDurationBaseMessageId = kDefaultPipboyRestDurationBaseMessageId;
+    std::copy(kDefaultPipboyRestDurationWakeHours, kDefaultPipboyRestDurationWakeHours + PIPBOY_REST_DURATION_WAKE_HOUR_COUNT, pipboyRestDurationWakeHours);
 }
 
 // 0x49A0C8
@@ -2188,8 +2626,6 @@ static int pipboyRenderScreensaver()
 
     int v31 = 50;
     while (true) {
-        sharedFpsLimiter.mark();
-
         unsigned int time = getTicks();
 
         mouseGetPositionInWindow(gPipboyWindow, &gPipboyMouseX, &gPipboyMouseY);
@@ -2308,8 +2744,7 @@ static int pipboyRenderScreensaver()
             delay_ms(50 - (getTicks() - time));
         }
 
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
 
     blitBufferToBuffer(buf,
@@ -2349,6 +2784,7 @@ static int questInit()
 
     File* stream = fileOpen("data\\quests.txt", "rt");
     if (stream == nullptr) {
+        messageListFree(&gQuestsMessageList);
         return -1;
     }
 
@@ -2373,6 +2809,9 @@ static int questInit()
         }
 
         entry.location = atoi(tok);
+        if (entry.location == 0) {
+            continue;
+        }
 
         tok = strtok(nullptr, delim);
         if (tok == nullptr) {
@@ -2413,15 +2852,21 @@ static int questInit()
         gQuestsCount++;
     }
 
-    qsort(gQuestDescriptions, gQuestsCount, sizeof(*gQuestDescriptions), questDescriptionCompare);
+    if (gQuestsCount > 1) {
+        std::stable_sort(gQuestDescriptions, gQuestDescriptions + gQuestsCount, [](const QuestDescription& lhs, const QuestDescription& rhs) {
+            return lhs.location < rhs.location;
+        });
+    }
 
     fileClose(stream);
+    messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_QUESTS, &gQuestsMessageList);
 
     return 0;
 
 err:
 
     fileClose(stream);
+    messageListFree(&gQuestsMessageList);
 
     return -1;
 }
@@ -2436,15 +2881,8 @@ static void questFree()
 
     gQuestsCount = 0;
 
+    messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_QUESTS, nullptr);
     messageListFree(&gQuestsMessageList);
-}
-
-// 0x49A818
-static int questDescriptionCompare(const void* a1, const void* a2)
-{
-    QuestDescription* v1 = (QuestDescription*)a1;
-    QuestDescription* v2 = (QuestDescription*)a2;
-    return v1->location - v2->location;
 }
 
 // 0x49A824

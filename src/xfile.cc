@@ -11,19 +11,20 @@
 #include <unistd.h>
 #endif
 
+#include "debug.h"
 #include "file_find.h"
 
 namespace fallout {
 
-typedef enum XFileEnumerationEntryType {
-    XFILE_ENUMERATION_ENTRY_TYPE_FILE,
-    XFILE_ENUMERATION_ENTRY_TYPE_DIRECTORY,
-    XFILE_ENUMERATION_ENTRY_TYPE_DFILE,
-} XFileEnumerationEntryType;
+enum class XFileEnumerationEntryType : unsigned char {
+    File,
+    Directory,
+    DFile,
+};
 
 typedef struct XListEnumerationContext {
     char name[COMPAT_MAX_PATH];
-    unsigned char type;
+    XFileEnumerationEntryType type;
     XList* xlist;
 } XListEnumerationContext;
 
@@ -34,14 +35,16 @@ static int xbaseMakeDirectory(const char* path);
 static void xbaseCloseAll();
 static void xbaseExitHandler(void);
 static bool xlistEnumerateHandler(XListEnumerationContext* context);
+static bool xlistEnumerateDirectoriesHandler(XListEnumerationContext* context);
+static bool xlistAppend(XList* xlist, const char* name);
 
-// 0x6B24D0
+// 0x6B24D0 paths
 static XBase* gXbaseHead;
 
-// 0x6B24D4
+// 0x6B24D4 init
 static bool gXbaseExitHandlerRegistered;
 
-// 0x4DED6C
+// 0x4DED6C xfclose
 int xfileClose(XFile* stream)
 {
     assert(stream); // "stream", "xfile.c", 112
@@ -49,13 +52,13 @@ int xfileClose(XFile* stream)
     int rc;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         rc = dfileClose(stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         rc = gzclose(stream->gzfile);
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         free(stream->memoryBuffer);
         rc = 0;
         break;
@@ -71,7 +74,7 @@ int xfileClose(XFile* stream)
     return rc;
 }
 
-// 0x4DEE2C
+// 0x4DEE2C xfopen
 XFile* xfileOpen(const char* filePath, const char* mode)
 {
     assert(filePath); // "filename", "xfile.c", 162
@@ -98,7 +101,7 @@ XFile* xfileOpen(const char* filePath, const char* mode)
             return nullptr;
         }
 
-        stream->type = XFILE_TYPE_FILE;
+        stream->type = XFileType::File;
         snprintf(path, sizeof(path), "%s", filePath);
     } else {
         // [filePath] is a relative path. Loop thru open xbases and attempt to
@@ -109,7 +112,7 @@ XFile* xfileOpen(const char* filePath, const char* mode)
                 // Attempt to open dfile stream from dbase.
                 stream->dfile = dfileOpen(curr->dbase, filePath, mode);
                 if (stream->dfile != nullptr) {
-                    stream->type = XFILE_TYPE_DFILE;
+                    stream->type = XFileType::DFile;
                     snprintf(path, sizeof(path), "%s", filePath);
                     break;
                 }
@@ -120,7 +123,7 @@ XFile* xfileOpen(const char* filePath, const char* mode)
                 // Attempt to open plain stream.
                 stream->file = compat_fopen(path, mode);
                 if (stream->file != nullptr) {
-                    stream->type = XFILE_TYPE_FILE;
+                    stream->type = XFileType::File;
                     break;
                 }
             }
@@ -136,12 +139,12 @@ XFile* xfileOpen(const char* filePath, const char* mode)
                 return nullptr;
             }
 
-            stream->type = XFILE_TYPE_FILE;
+            stream->type = XFileType::File;
             snprintf(path, sizeof(path), "%s", filePath);
         }
     }
 
-    if (stream->type == XFILE_TYPE_FILE) {
+    if (stream->type == XFileType::File) {
         // Opened file is a plain stream, which might be gzipped. In this case
         // first two bytes will contain magic numbers.
         int ch1 = fgetc(stream->file);
@@ -151,7 +154,7 @@ XFile* xfileOpen(const char* filePath, const char* mode)
             // gzipped stream.
             fclose(stream->file);
 
-            stream->type = XFILE_TYPE_GZFILE;
+            stream->type = XFileType::GZFile;
             stream->gzfile = compat_gzopen(path, mode);
         } else {
             // File is not gzipped.
@@ -178,7 +181,7 @@ XFile* xfileOpenMemory(const void* data, size_t size)
 
     memset(stream, 0, sizeof(*stream));
 
-    stream->type = XFILE_TYPE_MEMORY;
+    stream->type = XFileType::Memory;
     stream->memoryBuffer = (unsigned char*)malloc(size != 0 ? size : 1);
     if (stream->memoryBuffer == nullptr) {
         free(stream);
@@ -202,7 +205,7 @@ XFile* xfileOpenMemoryWrite()
     }
 
     memset(stream, 0, sizeof(*stream));
-    stream->type = XFILE_TYPE_MEMORY;
+    stream->type = XFileType::Memory;
     stream->memoryCapacity = 8192; // a join blob is tens of KB; this grows anyway
     stream->memoryBuffer = (unsigned char*)malloc((size_t)stream->memoryCapacity);
     if (stream->memoryBuffer == nullptr) {
@@ -215,7 +218,7 @@ XFile* xfileOpenMemoryWrite()
 
 const unsigned char* xfileMemoryData(XFile* stream)
 {
-    if (stream == nullptr || stream->type != XFILE_TYPE_MEMORY) {
+    if (stream == nullptr || stream->type != XFileType::Memory) {
         return nullptr;
     }
     return stream->memoryBuffer;
@@ -223,7 +226,7 @@ const unsigned char* xfileMemoryData(XFile* stream)
 
 long xfileMemorySize(XFile* stream)
 {
-    if (stream == nullptr || stream->type != XFILE_TYPE_MEMORY) {
+    if (stream == nullptr || stream->type != XFileType::Memory) {
         return 0;
     }
     return stream->memorySize;
@@ -274,7 +277,7 @@ static size_t xfileMemoryWrite(const void* ptr, size_t size, size_t count, XFile
     return size != 0 ? bytes / size : 0;
 }
 
-// 0x4DF11C
+// 0x4DF11C xfprintf
 int xfilePrintFormatted(XFile* stream, const char* format, ...)
 {
     assert(format); // "format", "xfile.c", 305
@@ -291,7 +294,7 @@ int xfilePrintFormatted(XFile* stream, const char* format, ...)
 
 // [vfprintf].
 //
-// 0x4DF1AC
+// 0x4DF1AC xvfprintf
 int xfilePrintFormattedArgs(XFile* stream, const char* format, va_list args)
 {
     assert(stream); // "stream", "xfile.c", 332
@@ -300,13 +303,13 @@ int xfilePrintFormattedArgs(XFile* stream, const char* format, va_list args)
     int rc;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         rc = dfilePrintFormattedArgs(stream->dfile, format, args);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         rc = gzvprintf(stream->gzfile, format, args);
         break;
-    case XFILE_TYPE_MEMORY: {
+    case XFileType::Memory: {
         // Format into a bounded scratch then write it. Nothing in this codebase formats
         // anything near this size into a stream; a longer line is truncated rather than
         // silently dropped, and vsnprintf reports the length it WANTED.
@@ -328,7 +331,7 @@ int xfilePrintFormattedArgs(XFile* stream, const char* format, va_list args)
     return rc;
 }
 
-// 0x4DF22C
+// 0x4DF22C xfgetc
 int xfileReadChar(XFile* stream)
 {
     assert(stream); // "stream", "xfile.c", 354
@@ -336,13 +339,13 @@ int xfileReadChar(XFile* stream)
     int ch;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         ch = dfileReadChar(stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         ch = gzgetc(stream->gzfile);
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         ch = stream->memoryPosition < stream->memorySize
             ? stream->memoryBuffer[stream->memoryPosition++]
             : -1;
@@ -355,7 +358,7 @@ int xfileReadChar(XFile* stream)
     return ch;
 }
 
-// 0x4DF280
+// 0x4DF280 xfgets
 char* xfileReadString(char* string, int size, XFile* stream)
 {
     assert(string); // "s", "xfile.c", 375
@@ -365,13 +368,13 @@ char* xfileReadString(char* string, int size, XFile* stream)
     char* result;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         result = dfileReadString(string, size, stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         result = compat_gzgets(stream->gzfile, string, size);
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         if (stream->memoryPosition >= stream->memorySize || size <= 1) {
             result = nullptr;
         } else {
@@ -395,7 +398,7 @@ char* xfileReadString(char* string, int size, XFile* stream)
     return result;
 }
 
-// 0x4DF320
+// 0x4DF320 xfputc
 int xfileWriteChar(int ch, XFile* stream)
 {
     assert(stream); // "stream", "xfile.c", 399
@@ -403,13 +406,13 @@ int xfileWriteChar(int ch, XFile* stream)
     int rc;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         rc = dfileWriteChar(ch, stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         rc = gzputc(stream->gzfile, ch);
         break;
-    case XFILE_TYPE_MEMORY: {
+    case XFileType::Memory: {
         unsigned char byte = (unsigned char)ch;
         rc = xfileMemoryWrite(&byte, 1, 1, stream) == 1 ? ch : -1;
         break;
@@ -422,7 +425,7 @@ int xfileWriteChar(int ch, XFile* stream)
     return rc;
 }
 
-// 0x4DF380
+// 0x4DF380 xfputs
 int xfileWriteString(const char* string, XFile* stream)
 {
     assert(string); // "s", "xfile.c", 421
@@ -431,13 +434,13 @@ int xfileWriteString(const char* string, XFile* stream)
     int rc;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         rc = dfileWriteString(string, stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         rc = gzputs(stream->gzfile, string);
         break;
-    case XFILE_TYPE_MEMORY: {
+    case XFileType::Memory: {
         size_t length = strlen(string);
         rc = (length == 0 || xfileMemoryWrite(string, 1, length, stream) == length) ? 0 : -1;
         break;
@@ -450,7 +453,7 @@ int xfileWriteString(const char* string, XFile* stream)
     return rc;
 }
 
-// 0x4DF44C
+// 0x4DF44C xfread
 size_t xfileRead(void* ptr, size_t size, size_t count, XFile* stream)
 {
     assert(ptr); // "ptr", "xfile.c", 421
@@ -459,18 +462,24 @@ size_t xfileRead(void* ptr, size_t size, size_t count, XFile* stream)
     size_t elementsRead;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         elementsRead = dfileRead(ptr, size, count, stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         // FIXME: There is a bug in the return value. Both [dfileRead] and
         // [fread] returns number of elements read, but [gzwrite] have no such
         // concept, it works with bytes, and returns number of bytes read.
         // Depending on the [size] and [count] parameters this function can
-        // return wrong result.
-        elementsRead = gzread(stream->gzfile, ptr, size * count);
+        // return wrong result.  We attempt to fix this roughly here.
+        // In practice unlikely to matter since GZFILE type isn't used.
+        if (size == 0 || count == 0) {
+            elementsRead = 0;
+        } else {
+            int bytesRead = gzread(stream->gzfile, ptr, size * count);
+            elementsRead = bytesRead > 0 ? static_cast<size_t>(bytesRead) / size : 0;
+        }
         break;
-    case XFILE_TYPE_MEMORY: {
+    case XFileType::Memory: {
         size_t bytesWanted = size * count;
         long remaining = stream->memorySize - stream->memoryPosition;
         size_t bytesAvailable = remaining > 0 ? (size_t)remaining : 0;
@@ -490,7 +499,7 @@ size_t xfileRead(void* ptr, size_t size, size_t count, XFile* stream)
     return elementsRead;
 }
 
-// 0x4DF4E8
+// 0x4DF4E8 xfwrite
 size_t xfileWrite(const void* ptr, size_t size, size_t count, XFile* stream)
 {
     assert(ptr); // "ptr", "xfile.c", 504
@@ -499,10 +508,10 @@ size_t xfileWrite(const void* ptr, size_t size, size_t count, XFile* stream)
     size_t elementsWritten;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         elementsWritten = dfileWrite(ptr, size, count, stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         // FIXME: There is a bug in the return value. [fwrite] returns number
         // of elements written (while [dfileWrite] does not support writing at
         // all), but [gzwrite] have no such concept, it works with bytes, and
@@ -510,7 +519,7 @@ size_t xfileWrite(const void* ptr, size_t size, size_t count, XFile* stream)
         // parameters this function can return wrong result.
         elementsWritten = gzwrite(stream->gzfile, ptr, size * count);
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         elementsWritten = xfileMemoryWrite(ptr, size, count, stream);
         break;
     default:
@@ -521,7 +530,7 @@ size_t xfileWrite(const void* ptr, size_t size, size_t count, XFile* stream)
     return elementsWritten;
 }
 
-// 0x4DF5D8
+// 0x4DF5D8 xfseek
 int xfileSeek(XFile* stream, long offset, int origin)
 {
     assert(stream); // "stream", "xfile.c", 547
@@ -529,13 +538,13 @@ int xfileSeek(XFile* stream, long offset, int origin)
     int result;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         result = dfileSeek(stream->dfile, offset, origin);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         result = gzseek(stream->gzfile, offset, origin);
         break;
-    case XFILE_TYPE_MEMORY: {
+    case XFileType::Memory: {
         long base = 0;
         bool okOrigin = true;
         if (origin == SEEK_SET) {
@@ -564,7 +573,7 @@ int xfileSeek(XFile* stream, long offset, int origin)
     return result;
 }
 
-// 0x4DF690
+// 0x4DF690 xftell
 long xfileTell(XFile* stream)
 {
     assert(stream); // "stream", "xfile.c", 588
@@ -572,13 +581,13 @@ long xfileTell(XFile* stream)
     long pos;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         pos = dfileTell(stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         pos = gztell(stream->gzfile);
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         pos = stream->memoryPosition;
         break;
     default:
@@ -589,19 +598,19 @@ long xfileTell(XFile* stream)
     return pos;
 }
 
-// 0x4DF6E4
+// 0x4DF6E4 xrewind
 void xfileRewind(XFile* stream)
 {
     assert(stream); // "stream", "xfile.c", 608
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         dfileRewind(stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         gzrewind(stream->gzfile);
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         stream->memoryPosition = 0;
         break;
     default:
@@ -610,7 +619,7 @@ void xfileRewind(XFile* stream)
     }
 }
 
-// 0x4DF780
+// 0x4DF780 xfeof
 int xfileEof(XFile* stream)
 {
     assert(stream); // "stream", "xfile.c", 648
@@ -618,13 +627,13 @@ int xfileEof(XFile* stream)
     int rc;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         rc = dfileEof(stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         rc = gzeof(stream->gzfile);
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         rc = stream->memoryPosition >= stream->memorySize ? 1 : 0;
         break;
     default:
@@ -635,7 +644,7 @@ int xfileEof(XFile* stream)
     return rc;
 }
 
-// 0x4DF828
+// 0x4DF828 xfilelength
 long xfileGetSize(XFile* stream)
 {
     assert(stream); // "stream", "xfile.c", 690
@@ -643,13 +652,13 @@ long xfileGetSize(XFile* stream)
     long fileSize;
 
     switch (stream->type) {
-    case XFILE_TYPE_DFILE:
+    case XFileType::DFile:
         fileSize = dfileGetSize(stream->dfile);
         break;
-    case XFILE_TYPE_GZFILE:
+    case XFileType::GZFile:
         fileSize = 0;
         break;
-    case XFILE_TYPE_MEMORY:
+    case XFileType::Memory:
         fileSize = stream->memorySize;
         break;
     default:
@@ -665,7 +674,7 @@ long xfileGetSize(XFile* stream)
 // [paths] is a set of paths separated by semicolon. Can be NULL, in this case
 // all open xbases are simply closed.
 //
-// 0x4DF878
+// 0x4DF878 xsetpath
 bool xbaseReopenAll(char* paths)
 {
     // NOTE: Uninline.
@@ -684,7 +693,7 @@ bool xbaseReopenAll(char* paths)
     return true;
 }
 
-// 0x4DF938
+// 0x4DF938 xaddpath
 bool xbaseOpen(const char* path)
 {
     assert(path); // "path", "xfile.c", 747
@@ -730,7 +739,8 @@ bool xbaseOpen(const char* path)
         return false;
     }
 
-    DBase* dbase = dbaseOpen(path);
+    DBaseErrorFlags dbaseErrorFlags = DBaseErrorFlags::None;
+    DBase* dbase = dbaseOpen(path, &dbaseErrorFlags);
     if (dbase != nullptr) {
         xbase->isDbase = true;
         xbase->dbase = dbase;
@@ -739,33 +749,67 @@ bool xbaseOpen(const char* path)
         return true;
     }
 
-    char workingDirectory[COMPAT_MAX_PATH];
-    if (getcwd(workingDirectory, COMPAT_MAX_PATH) == nullptr) {
-        // FIXME: Leaking xbase and path.
-        return false;
+    if (dbaseErrorFlags != DBaseErrorFlags::None) {
+        if ((dbaseErrorFlags & DBaseErrorFlags::Empty) != DBaseErrorFlags::None) {
+            debugPrint("[xfile] %s: empty archive\n", path);
+        }
+        if ((dbaseErrorFlags & DBaseErrorFlags::Zip64) != DBaseErrorFlags::None) {
+            debugPrint("[xfile] %s: ZIP64 format (unsupported)\n", path);
+        }
+        if ((dbaseErrorFlags & DBaseErrorFlags::MultiDisk) != DBaseErrorFlags::None) {
+            debugPrint("[xfile] %s: multi-disk ZIP (unsupported)\n", path);
+        }
+        if ((dbaseErrorFlags & DBaseErrorFlags::Encrypted) != DBaseErrorFlags::None) {
+            debugPrint("[xfile] %s: encrypted entries (unsupported)\n", path);
+        }
+        if ((dbaseErrorFlags & DBaseErrorFlags::Descriptors) != DBaseErrorFlags::None) {
+            debugPrint("[xfile] %s: data descriptors (unsupported)\n", path);
+        }
+        if ((dbaseErrorFlags & DBaseErrorFlags::UnsupportedMethod) != DBaseErrorFlags::None) {
+            debugPrint("[xfile] %s: unsupported compression method(s)\n", path);
+        }
     }
 
-    if (chdir(path) == 0) {
-        chdir(workingDirectory);
+    if (compat_is_dir(path)) {
         xbase->next = gXbaseHead;
         gXbaseHead = xbase;
         return true;
     }
 
-    if (xbaseMakeDirectory(path) != 0) {
-        // FIXME: Leaking xbase and path.
+    // Cleanup on failure.
+    free(xbase->path);
+    free(xbase);
+    return false; // return false to trigger messages on game load
+}
+
+bool xbaseIsValidDirectory(const char* path)
+{
+    if (path == nullptr || path[0] == '\0') {
         return false;
     }
 
-    chdir(workingDirectory);
+    auto trimmedLength = [](const char* p) {
+        size_t len = strlen(p);
+        while (len > 0 && (p[len - 1] == '\\' || p[len - 1] == '/')) {
+            len--;
+        }
+        return len;
+    };
 
-    xbase->next = gXbaseHead;
-    gXbaseHead = xbase;
-
-    return true;
+    size_t targetLen = trimmedLength(path);
+    for (XBase* curr = gXbaseHead; curr != nullptr; curr = curr->next) {
+        if (curr->isDbase || curr->path == nullptr) {
+            continue;
+        }
+        size_t currLen = trimmedLength(curr->path);
+        if (currLen == targetLen && compat_strnicmp(curr->path, path, targetLen) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
-// 0x4DFB3C
+// 0x4DFB3C xenumfiles
 static bool xlistEnumerate(const char* pattern, XListEnumerationHandler* handler, XList* xlist)
 {
     assert(pattern); // "filespec", "xfile.c", 845
@@ -796,9 +840,9 @@ static bool xlistEnumerate(const char* pattern, XListEnumerationHandler* handler
                         continue;
                     }
 
-                    context.type = XFILE_ENUMERATION_ENTRY_TYPE_DIRECTORY;
+                    context.type = XFileEnumerationEntryType::Directory;
                 } else {
-                    context.type = XFILE_ENUMERATION_ENTRY_TYPE_FILE;
+                    context.type = XFileEnumerationEntryType::File;
                 }
 
                 compat_makepath(context.name, drive, dir, entryName, nullptr);
@@ -816,7 +860,7 @@ static bool xlistEnumerate(const char* pattern, XListEnumerationHandler* handler
         if (xbase->isDbase) {
             DFileFindData dbaseFindData;
             if (dbaseFindFirstEntry(xbase->dbase, &dbaseFindData, pattern)) {
-                context.type = XFILE_ENUMERATION_ENTRY_TYPE_DFILE;
+                context.type = XFileEnumerationEntryType::DFile;
 
                 do {
                     strcpy(context.name, dbaseFindData.fileName);
@@ -842,9 +886,9 @@ static bool xlistEnumerate(const char* pattern, XListEnumerationHandler* handler
                             continue;
                         }
 
-                        context.type = XFILE_ENUMERATION_ENTRY_TYPE_DIRECTORY;
+                        context.type = XFileEnumerationEntryType::Directory;
                     } else {
-                        context.type = XFILE_ENUMERATION_ENTRY_TYPE_FILE;
+                        context.type = XFileEnumerationEntryType::File;
                     }
 
                     compat_makepath(context.name, drive, dir, entryName, nullptr);
@@ -870,9 +914,9 @@ static bool xlistEnumerate(const char* pattern, XListEnumerationHandler* handler
                     continue;
                 }
 
-                context.type = XFILE_ENUMERATION_ENTRY_TYPE_DIRECTORY;
+                context.type = XFileEnumerationEntryType::Directory;
             } else {
-                context.type = XFILE_ENUMERATION_ENTRY_TYPE_FILE;
+                context.type = XFileEnumerationEntryType::File;
             }
 
             compat_makepath(context.name, drive, dir, entryName, nullptr);
@@ -885,14 +929,20 @@ static bool xlistEnumerate(const char* pattern, XListEnumerationHandler* handler
     return findFindClose(&directoryFileFindData);
 }
 
-// 0x4DFF28
+// 0x4DFF28 xbuild_filelist
 bool xlistInit(const char* pattern, XList* xlist)
 {
     xlistEnumerate(pattern, xlistEnumerateHandler, xlist);
     return xlist->fileNamesLength != -1;
 }
 
-// 0x4DFF48
+bool xlistInitDirectories(const char* pattern, XList* xlist)
+{
+    xlistEnumerate(pattern, xlistEnumerateDirectoriesHandler, xlist);
+    return xlist->fileNamesLength != -1;
+}
+
+// 0x4DFF48 xfree_filelist
 void xlistFree(XList* xlist)
 {
     assert(xlist); // "list", "xfile.c", 949
@@ -910,7 +960,7 @@ void xlistFree(XList* xlist)
 
 // Recursively creates specified file path.
 //
-// 0x4DFFAC
+// 0x4DFFAC xmkdir
 static int xbaseMakeDirectory(const char* filePath)
 {
     char workingDirectory[COMPAT_MAX_PATH];
@@ -981,7 +1031,7 @@ static int xbaseMakeDirectory(const char* filePath)
 //
 // NOTE: Inlined.
 //
-// 0x4E01F8
+// 0x4E01F8 xclearpath
 static void xbaseCloseAll()
 {
     XBase* curr = gXbaseHead;
@@ -1008,15 +1058,27 @@ static void xbaseExitHandler(void)
     xbaseCloseAll();
 }
 
-// 0x4E0278
+// 0x4E0278 xlistenumfunc
 static bool xlistEnumerateHandler(XListEnumerationContext* context)
 {
-    if (context->type == XFILE_ENUMERATION_ENTRY_TYPE_DIRECTORY) {
+    if (context->type == XFileEnumerationEntryType::Directory) {
         return true;
     }
 
-    XList* xlist = context->xlist;
+    return xlistAppend(context->xlist, context->name);
+}
 
+static bool xlistEnumerateDirectoriesHandler(XListEnumerationContext* context)
+{
+    if (context->type != XFileEnumerationEntryType::Directory) {
+        return true;
+    }
+
+    return xlistAppend(context->xlist, context->name);
+}
+
+static bool xlistAppend(XList* xlist, const char* name)
+{
     char** fileNames = (char**)realloc(xlist->fileNames, sizeof(*fileNames) * (xlist->fileNamesLength + 1));
     if (fileNames == nullptr) {
         xlistFree(xlist);
@@ -1026,7 +1088,7 @@ static bool xlistEnumerateHandler(XListEnumerationContext* context)
 
     xlist->fileNames = fileNames;
 
-    fileNames[xlist->fileNamesLength] = compat_strdup(context->name);
+    fileNames[xlist->fileNamesLength] = compat_strdup(name);
     if (fileNames[xlist->fileNamesLength] == nullptr) {
         xlistFree(xlist);
         xlist->fileNamesLength = -1;

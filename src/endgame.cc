@@ -1,6 +1,10 @@
 #include "endgame.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <ctype.h>
+#include <functional>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -8,17 +12,20 @@
 
 #include "art.h"
 #include "color.h"
+#include "content_config.h"
 #include "credits.h"
 #include "cycle.h"
 #include "db.h"
 #include "dbox.h"
-#include "client_net.h" // clientViewerActive — a co-op viewer never gets asked to stop playing
+#include "client_net.h" // clientViewerActive â€” a co-op viewer never gets asked to stop playing
 #include "debug.h"
 #include "draw.h"
 #include "game.h"
 #include "game_mouse.h"
 #include "game_movie.h"
 #include "game_sound.h"
+#include "game_speed.h"
+#include "game_vars.h"
 #include "input.h"
 #include "map.h"
 #include "memory.h"
@@ -28,6 +35,7 @@
 #include "pipboy.h"
 #include "platform_compat.h"
 #include "random.h"
+#include "scheduler.h"
 #include "server_loop.h"
 #include "settings.h"
 #include "stat.h"
@@ -46,10 +54,10 @@ namespace fallout {
 #define ENDGAME_ENDING_WINDOW_HEIGHT 480
 
 typedef struct EndgameDeathEnding {
-    int gvar;
+    GameGlobalVar gvar;
     int value;
-    int worldAreaKnown;
-    int worldAreaNotKnown;
+    City worldAreaKnown;
+    City worldAreaNotKnown;
     int min_level;
     int percentage;
     char voiceOverBaseName[16];
@@ -60,28 +68,30 @@ typedef struct EndgameDeathEnding {
 } EndgameDeathEnding;
 
 typedef struct EndgameEnding {
-    int gvar;
+    GameGlobalVar gvar;
     int value;
-    int art_num;
+    InterfaceFrameId art_num;
     char voiceOverBaseName[12];
     int direction;
 } EndgameEnding;
 
 static void endgameEndingRenderPanningScene(int direction, const char* narratorFileName);
-static void endgameEndingRenderStaticScene(int fid, const char* narratorFileName);
+static void endgameEndingRenderStaticScene(const InterfaceFrmId& frmId, const char* narratorFileName);
 static int endgameEndingHandleContinuePlaying();
 static int endgameEndingSlideshowWindowInit();
 static void endgameEndingSlideshowWindowFree();
+static void endgameEndingRenderFrame(const unsigned char* data, int width, int height, int pitch);
 static void endgameEndingVoiceOverInit(const char* fname);
 static void endgameEndingVoiceOverReset();
 static void endgameEndingVoiceOverFree();
-static void endgameEndingLoadPalette(int type, int id);
+static void endgameEndingLoadPalette(const InterfaceFrmId& frmId);
 static void _endgame_voiceover_callback();
 static int endgameEndingSubtitlesLoad(const char* filePath);
 static void endgameEndingRefreshSubtitles();
 static void endgameEndingSubtitlesFree();
 static void _endgame_movie_callback();
 static void _endgame_movie_bk_process();
+static void endgamePlayConfiguredMovie();
 static int endgameEndingInit();
 static void endgameEndingFree();
 static int endgameDeathEndingValidate(int* percentage);
@@ -95,56 +105,56 @@ static void endgameEndingUpdateOverlay();
 //
 // This value does not exceed [ENDGAME_ENDING_SUBTITLES_CAPACITY].
 //
-// 0x518668
+// 0x518668 endgame_subtitle_count
 static int gEndgameEndingSubtitlesLength = 0;
 
 // The number of characters in current subtitles file.
 //
 // This value is used to determine
 //
-// 0x51866C
+// 0x51866C endgame_subtitle_characters
 static int gEndgameEndingSubtitlesCharactersCount = 0;
 
-// 0x518670
+// 0x518670 endgame_current_subtitle
 static int gEndgameEndingSubtitlesCurrentLine = 0;
 
-// 0x518674
+// 0x518674 endgame_maybe_done
 static int _endgame_maybe_done = 0;
 
 // enddeath.txt
 //
-// 0x518678
+// 0x518678 endDeathInfoList
 static EndgameDeathEnding* gEndgameDeathEndings = nullptr;
 
 // The number of death endings in [gEndgameDeathEndings] array.
 //
-// 0x51867C
+// 0x51867C maxEndDeathInfo
 static int gEndgameDeathEndingsLength = 0;
 
 // Base file name for death ending.
 //
 // This value does not include extension.
 //
-// 0x570A90
+// 0x570A90 endDeathSndChoice
 static char gEndgameDeathEndingFileName[40];
 
 // This flag denotes whether speech sound was successfully loaded for
 // the current slide.
 //
-// 0x570AB8
+// 0x570AB8 endgame_voiceover_loaded
 static bool gEndgameEndingVoiceOverSpeechLoaded;
 
-// 0x570ABC
+// 0x570ABC endgame_subtitle_path
 static char gEndgameEndingSubtitlesLocalizedPath[COMPAT_MAX_PATH];
 
 // The flag used to denote voice over speech for current slide has ended.
 //
-// 0x570BC0
+// 0x570BC0 endgame_voiceover_done
 static bool gEndgameEndingSpeechEnded;
 
 // endgame.txt
 //
-// 0x570BC4
+// 0x570BC4 slides
 static EndgameEnding* gEndgameEndings;
 
 // The array of text lines in current subtitles file.
@@ -152,32 +162,32 @@ static EndgameEnding* gEndgameEndings;
 // The length is specified in [gEndgameEndingSubtitlesLength]. It's capacity
 // is [ENDGAME_ENDING_SUBTITLES_CAPACITY].
 //
-// 0x570BC8
+// 0x570BC8 endgame_subtitle_text
 static char** gEndgameEndingSubtitles;
 
-// 0x570BCC
+// 0x570BCC endgame_do_subtitles
 static bool gEndgameEndingSubtitlesEnabled;
 
 // The flag used to denote voice over subtitles for current slide has ended.
 //
-// 0x570BD0
+// 0x570BD0 endgame_subtitle_done
 static bool gEndgameEndingSubtitlesEnded;
 
-// 0x570BD4
+// 0x570BD4 endgame_map_enabled
 static bool _endgame_map_enabled;
 
-// 0x570BD8
+// 0x570BD8 endgame_mouse_state
 static bool _endgame_mouse_state;
 
 // The number of endings in [gEndgameEndings] array.
 //
-// 0x570BDC
+// 0x570BDC num_slides
 static int gEndgameEndingsLength = 0;
 
 // This flag denotes whether subtitles was successfully loaded for
 // the current slide.
 //
-// 0x570BE0
+// 0x570BE0 endgame_subtitle_loaded
 static bool gEndgameEndingVoiceOverSubtitlesLoaded;
 
 // Reference time is a timestamp when subtitle is first displayed.
@@ -185,7 +195,7 @@ static bool gEndgameEndingVoiceOverSubtitlesLoaded;
 // This value is used together with [gEndgameEndingSubtitlesTimings] array to
 // determine when next line needs to be displayed.
 //
-// 0x570BE4
+// 0x570BE4 endgame_subtitle_start_time
 static unsigned int gEndgameEndingSubtitlesReferenceTime;
 
 // The array of timings for each line in current subtitles file.
@@ -193,23 +203,24 @@ static unsigned int gEndgameEndingSubtitlesReferenceTime;
 // The length is specified in [gEndgameEndingSubtitlesLength]. It's capacity
 // is [ENDGAME_ENDING_SUBTITLES_CAPACITY].
 //
-// 0x570BE8
+// 0x570BE8 endgame_subtitle_times
 static unsigned int* gEndgameEndingSubtitlesTimings;
 
 // Font that was current before endgame slideshow window was created.
 //
-// 0x570BEC
+// 0x570BEC endgame_old_font
 static int gEndgameEndingSlideshowOldFont;
 
-// 0x570BF0
+// 0x570BF0 endgame_window_buffer
 static unsigned char* gEndgameEndingSlideshowWindowBuffer;
 
-// 0x570BF4
+// 0x570BF4 endgame_window
 static int gEndgameEndingSlideshowWindow;
 
 static int gEndgameEndingOverlay;
+static Rect gEndgameEndingFrameBounds;
 
-// 0x43F788
+// 0x43F788 endgame_slideshow
 void endgamePlaySlideshow()
 {
     // Headless server: the slideshow is pure presentation -- it only READS
@@ -223,6 +234,7 @@ void endgamePlaySlideshow()
         return;
     }
 
+    ScopedGameSpeedPause speedPause;
     if (endgameEndingSlideshowWindowInit() == -1) {
         return;
     }
@@ -231,11 +243,11 @@ void endgamePlaySlideshow()
         EndgameEnding* ending = &(gEndgameEndings[index]);
         int value = gameGetGlobalVar(ending->gvar);
         if (value == ending->value) {
-            if (ending->art_num == 327) {
+            if (ending->art_num == InterfaceFrameId::PanningDesertImage) {
                 endgameEndingRenderPanningScene(ending->direction, ending->voiceOverBaseName);
             } else {
-                int fid = buildFid(OBJ_TYPE_INTERFACE, ending->art_num, 0, 0, 0);
-                endgameEndingRenderStaticScene(fid, ending->voiceOverBaseName);
+                const InterfaceFrmId frmId = ending->art_num;
+                endgameEndingRenderStaticScene(frmId, ending->voiceOverBaseName);
             }
         }
     }
@@ -243,7 +255,7 @@ void endgamePlaySlideshow()
     endgameEndingSlideshowWindowFree();
 }
 
-// 0x43F810
+// 0x43F810 endgame_movie
 void endgamePlayMovie()
 {
     // Headless server: the "movie" is a background-sound + rolling-credits
@@ -255,7 +267,7 @@ void endgamePlayMovie()
     // headless server has no player to answer, so replicate the "No" (quit)
     // branch -- the endgame is terminal -- and skip the playback.
     if (serverLoopActive()) {
-        _game_user_wants_to_quit = 2;
+        _game_user_wants_to_quit = GAME_QUIT_REQUEST_MAIN_MENU;
         return;
     }
 
@@ -265,14 +277,20 @@ void endgamePlayMovie()
     _endgame_maybe_done = 0;
     tickersAdd(_endgame_movie_bk_process);
     backgroundSoundSetEndCallback(_endgame_movie_callback);
-    backgroundSoundLoad("akiss", 12, 14, 15);
+    backgroundSoundLoad(gameSoundGetMusicOverride("endgame_movie_music0", "akiss"), GameSoundReadLimitMode::LimitAfter, GameSoundStorageType::Stream, GameSoundLoopingMode::NoLoop);
     inputPauseForTocks(3000);
 
-    // NOTE: Result is ignored. I guess there was some kind of switch for male
-    // vs. female ending, but it was not implemented.
-    critterGetStat(gDude, STAT_GENDER);
+    endgamePlayConfiguredMovie();
 
-    creditsOpen("credits.txt", -1, false);
+    const char* creditsFilePath = "credits.txt";
+    char* configuredCreditsFilePath;
+    if (configGetString(&gContentConfig, CONTENT_CONFIG_MOVIES_SECTION, "endgame_credits_file", &configuredCreditsFilePath)) {
+        creditsFilePath = configuredCreditsFilePath;
+    }
+    if (creditsFilePath[0] != '\0') {
+        creditsOpen(creditsFilePath, InterfaceFrameId::Invalid, false);
+    }
+
     backgroundSoundDelete();
     backgroundSoundSetEndCallback(nullptr);
     tickersRemove(_endgame_movie_bk_process);
@@ -283,20 +301,39 @@ void endgamePlayMovie()
     endgameEndingHandleContinuePlaying();
 }
 
-// 0x43F8C4
+static void endgamePlayConfiguredMovie()
+{
+    GameMovie movie = MOVIE_INVALID;
+
+    int gender = critterGetStat(gDude, STAT_GENDER);
+    if (gender == GENDER_FEMALE) {
+        configGetEnum<GameMovie>(&gContentConfig, CONTENT_CONFIG_MOVIES_SECTION, "endgame_movie_female", &movie, MOVIE_INVALID);
+    } else {
+        configGetEnum<GameMovie>(&gContentConfig, CONTENT_CONFIG_MOVIES_SECTION, "endgame_movie_male", &movie, MOVIE_INVALID);
+    }
+
+    if (gameMovieExtendedIsValid(movie)) {
+        // Match sfall's Fallout 1 endgame hook: let the endgame track play
+        // through the movie and do not add another movie fade.
+        inputPauseForTocks(1500);
+        gameMoviePlay(movie, GameMovieFlags::None);
+    }
+}
+
+// 0x43F8C4 gameOverConfim
 static int endgameEndingHandleContinuePlaying()
 {
-    // ►► A CO-OP VIEWER ANSWERS "YES" WITHOUT BEING ASKED. The question is "do you
+    // â–ºâ–º A CO-OP VIEWER ANSWERS "YES" WITHOUT BEING ASKED. The question is "do you
     // want to keep playing?", and in a shared world the answer is always yes: one
     // player's box would sit on their screen alone while everyone else played on, and
     // "No" here sets the terminal quit, which used to take the server down with it
     // (bugs/017). Answering it here rather than skipping the whole ending keeps the
-    // timing exactly as vanilla — the slides and the credits have already played by the
+    // timing exactly as vanilla â€” the slides and the credits have already played by the
     // time this is reached, so nothing is cut short.
     //
     // Single player is untouched: it still asks, and "No" still ends the game.
     if (clientViewerActive()) {
-        debugPrint("client-viewer: ending finished — keeping the world running (auto-yes)\n");
+        debugPrint("client-viewer: ending finished â€” keeping the world running (auto-yes)\n");
         return 1;
     }
 
@@ -318,7 +355,7 @@ static int endgameEndingHandleContinuePlaying()
         mouseShowCursor();
     }
 
-    int oldCursor = gameMouseGetCursor();
+    MouseCursorType oldCursor = gameMouseGetCursor();
     gameMouseSetCursor(MOUSE_CURSOR_ARROW);
 
     int rc;
@@ -326,9 +363,9 @@ static int endgameEndingHandleContinuePlaying()
     MessageListItem messageListItem;
     messageListItem.num = 30;
     if (messageListGetItem(&gMiscMessageList, &messageListItem)) {
-        rc = showDialogBox(messageListItem.text, nullptr, 0, 169, 117, _colorTable[32328], nullptr, _colorTable[32328], DIALOG_BOX_YES_NO);
+        rc = showDialogBox(messageListItem.text, nullptr, 0, 169, 117, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::YesNoButtons);
         if (rc == 0) {
-            _game_user_wants_to_quit = 2;
+            _game_user_wants_to_quit = GAME_QUIT_REQUEST_MAIN_MENU;
         }
     } else {
         rc = -1;
@@ -350,19 +387,22 @@ static int endgameEndingHandleContinuePlaying()
     return rc;
 }
 
-// 0x43FBDC
+// 0x43FBDC endgame_pan_desert
 static void endgameEndingRenderPanningScene(int direction, const char* narratorFileName)
 {
-    int fid = buildFid(OBJ_TYPE_INTERFACE, 327, 0, 0, 0);
+    FrmImage backgroundFrmImage;
+    constexpr InterfaceFrmId backgroundFrmId = InterfaceFrameId::PanningDesertImage;
+    if (backgroundFrmImage.lock(backgroundFrmId)) {
+        int width = backgroundFrmImage.getWidth();
+        int height = backgroundFrmImage.getHeight();
+        unsigned char* backgroundData = backgroundFrmImage.getData();
+        if (width <= 0 || height <= 0 || backgroundData == nullptr) {
+            backgroundFrmImage.unlock();
+            return;
+        }
 
-    CacheEntry* backgroundHandle;
-    Art* background = artLock(fid, &backgroundHandle);
-    if (background != nullptr) {
-        int width = artGetWidth(background, 0, 0);
-        int height = artGetHeight(background, 0, 0);
-        unsigned char* backgroundData = artGetFrameData(background, 0, 0);
-        bufferFill(gEndgameEndingSlideshowWindowBuffer, ENDGAME_ENDING_WINDOW_WIDTH, ENDGAME_ENDING_WINDOW_HEIGHT, ENDGAME_ENDING_WINDOW_WIDTH, _colorTable[0]);
-        endgameEndingLoadPalette(6, 327);
+        endgameEndingLoadPalette(backgroundFrmId);
+        bufferFill(gEndgameEndingSlideshowWindowBuffer, screenGetWidth(), screenGetHeight(), screenGetWidth(), COLOR_BLACK);
 
         // CE: Update overlay.
         endgameEndingUpdateOverlay();
@@ -373,87 +413,80 @@ static void endgameEndingRenderPanningScene(int direction, const char* narratorF
         paletteSetEntries(gPaletteBlack);
         endgameEndingVoiceOverInit(narratorFileName);
 
-        // TODO: Unclear math.
-        int v8 = width - 640;
-        int v32 = v8 / 4;
-        unsigned int v9 = 16 * v8 / v8;
-        unsigned int v9_ = 16 * v8;
-
-        if (gEndgameEndingVoiceOverSpeechLoaded) {
-            unsigned int v10 = 1000 * speechGetDuration();
-            if (v10 > v9_ / 2) {
-                v9 = (v10 + v9 * (v8 / 2)) / v8;
-            }
+        int sourceViewportWidth = std::min(width, static_cast<int>(static_cast<int64_t>(ENDGAME_ENDING_WINDOW_WIDTH) * height / ENDGAME_ENDING_WINDOW_HEIGHT));
+        int panDistance = width - sourceViewportWidth;
+        int fadeDistance = panDistance / 4;
+        if (panDistance <= 0) {
+            paletteSetEntries(palette);
+            endgameEndingRenderFrame(backgroundData, sourceViewportWidth, height, width);
+            windowRefresh(gEndgameEndingSlideshowWindow);
         }
 
-        int start;
-        int end;
-        if (direction == -1) {
-            start = width - 640;
-            end = 0;
-        } else {
-            start = 0;
-            end = width - 640;
+        unsigned int frameDelay = 16;
+        unsigned int baseAnimationTicks = 16 * panDistance;
+
+        if (panDistance > 0 && gEndgameEndingVoiceOverSpeechLoaded) {
+            unsigned int speechDurationMs = 1000 * speechGetDuration();
+            if (speechDurationMs > baseAnimationTicks / 2) {
+                frameDelay = (speechDurationMs + frameDelay * (panDistance / 2)) / panDistance;
+            }
         }
 
         tickersDisable();
 
-        bool subtitlesLoaded = false;
+        bool subtitlesLoaded = panDistance > 0 && fadeDistance == 0;
+        if (subtitlesLoaded) {
+            paletteSetEntries(palette);
 
-        unsigned int since = 0;
-        while (start != end) {
-            sharedFpsLimiter.mark();
+            // NOTE: Uninline.
+            endgameEndingVoiceOverReset();
+        }
 
-            int v12 = 640 - v32;
+        using Clock = std::chrono::steady_clock;
+        const auto stepDuration = std::chrono::milliseconds(frameDelay);
+        const auto panStart = Clock::now();
+        const auto panEnd = panStart + stepDuration * panDistance;
+        const int fadeOutStartX = sourceViewportWidth - fadeDistance;
+        const bool reverse = direction == -1;
+        const int voiceOverStep = reverse ? panDistance - fadeOutStartX : fadeDistance;
+        double lastDarkeningFactor = 0.0;
+        int lastStep = -1;
+        const std::function<void()> draw = [&] {
+            // Sample the authored timeline so missed presentations cannot slow the pan.
+            const int elapsedSteps = static_cast<int>((Clock::now() - panStart) / stepDuration);
+            const int step = std::min(elapsedSteps, panDistance - 1);
+            if (step == lastStep) {
+                return;
+            }
 
-            // TODO: Complex math, setup scene in debugger.
-            if (getTicksSince(since) >= v9) {
-                blitBufferToBuffer(backgroundData + start, ENDGAME_ENDING_WINDOW_WIDTH, ENDGAME_ENDING_WINDOW_HEIGHT, width, gEndgameEndingSlideshowWindowBuffer, ENDGAME_ENDING_WINDOW_WIDTH);
+            const int x = reverse ? panDistance - step : step;
+            endgameEndingRenderFrame(backgroundData + x, sourceViewportWidth, height, width);
+            if (subtitlesLoaded) {
+                endgameEndingRefreshSubtitles();
+            }
+            windowRefresh(gEndgameEndingSlideshowWindow);
 
-                if (subtitlesLoaded) {
-                    endgameEndingRefreshSubtitles();
-                }
-
-                windowRefresh(gEndgameEndingSlideshowWindow);
-
-                since = getTicks();
-
-                bool v14;
-                double v31;
-                if (start > v32) {
-                    if (v12 > start) {
-                        v14 = false;
-                    } else {
-                        int v28 = v32 - (start - v12);
-                        v31 = (double)v28 / (double)v32;
-                        v14 = true;
-                    }
-                } else {
-                    v14 = true;
-                    v31 = (double)start / (double)v32;
-                }
-
-                if (v14) {
-                    unsigned char darkenedPalette[768];
-                    for (int index = 0; index < 768; index++) {
-                        darkenedPalette[index] = (unsigned char)trunc(palette[index] * v31);
+            if (fadeDistance > 0) {
+                const int fadeOffset = x <= fadeDistance ? x : fadeDistance - (x - fadeOutStartX);
+                const double darkeningFactor = std::clamp(static_cast<double>(fadeOffset) / fadeDistance, 0.0, 1.0);
+                if (darkeningFactor != lastDarkeningFactor) {
+                    unsigned char darkenedPalette[COLOR_MAP_SIZE];
+                    for (int index = 0; index < COLOR_MAP_SIZE; ++index) {
+                        darkenedPalette[index] = static_cast<unsigned char>(palette[index] * darkeningFactor);
                     }
                     paletteSetEntries(darkenedPalette);
+                    lastDarkeningFactor = darkeningFactor;
                 }
 
-                start += direction;
-
-                if (direction == 1 && (start == v32)) {
-                    // NOTE: Uninline.
-                    endgameEndingVoiceOverReset();
-                    subtitlesLoaded = true;
-                } else if (direction == -1 && (start == v12)) {
-                    // NOTE: Uninline.
+                if (!subtitlesLoaded && voiceOverStep > 0 && step + 1 >= voiceOverStep) {
                     endgameEndingVoiceOverReset();
                     subtitlesLoaded = true;
                 }
             }
+            lastStep = step;
+        };
 
+        while (Clock::now() < panEnd || lastStep < panDistance - 1) {
             soundContinueAll();
 
             if (inputGetInput() != -1) {
@@ -462,46 +495,43 @@ static void endgameEndingRenderPanningScene(int direction, const char* narratorF
                 break;
             }
 
-            renderPresent();
-            sharedFpsLimiter.throttle();
+            scheduler.finishUpdate(draw);
         }
 
         tickersEnable();
-        artUnlock(backgroundHandle);
+        backgroundFrmImage.unlock();
 
         paletteFadeTo(gPaletteBlack);
-        bufferFill(gEndgameEndingSlideshowWindowBuffer, ENDGAME_ENDING_WINDOW_WIDTH, ENDGAME_ENDING_WINDOW_HEIGHT, ENDGAME_ENDING_WINDOW_WIDTH, _colorTable[0]);
+        bufferFill(gEndgameEndingSlideshowWindowBuffer, screenGetWidth(), screenGetHeight(), screenGetWidth(), COLOR_BLACK);
         windowRefresh(gEndgameEndingSlideshowWindow);
     }
 
-    while (mouseGetEvent() != 0) {
-        sharedFpsLimiter.mark();
-
+    while (mouseGetEvent() != MouseButtonEvent::None) {
         inputGetInput();
 
-        renderPresent();
-        sharedFpsLimiter.throttle();
+        scheduler.finishUpdate();
     }
 }
 
-// 0x440004
-static void endgameEndingRenderStaticScene(int fid, const char* narratorFileName)
+// 0x440004 endgame_display_image
+static void endgameEndingRenderStaticScene(const InterfaceFrmId& frmId, const char* narratorFileName)
 {
-    CacheEntry* backgroundHandle;
-    Art* background = artLock(fid, &backgroundHandle);
-    if (background == nullptr) {
+    FrmImage backgroundFrmImage;
+    if (!backgroundFrmImage.lock(frmId)) {
         return;
     }
 
-    unsigned char* backgroundData = artGetFrameData(background, 0, 0);
+    int width = backgroundFrmImage.getWidth();
+    int height = backgroundFrmImage.getHeight();
+    unsigned char* backgroundData = backgroundFrmImage.getData();
     if (backgroundData != nullptr) {
-        blitBufferToBuffer(backgroundData, ENDGAME_ENDING_WINDOW_WIDTH, ENDGAME_ENDING_WINDOW_HEIGHT, ENDGAME_ENDING_WINDOW_WIDTH, gEndgameEndingSlideshowWindowBuffer, ENDGAME_ENDING_WINDOW_WIDTH);
-        windowRefresh(gEndgameEndingSlideshowWindow);
-
-        endgameEndingLoadPalette(FID_TYPE(fid), fid & 0xFFF);
+        endgameEndingLoadPalette(frmId);
 
         // CE: Update overlay.
         endgameEndingUpdateOverlay();
+
+        endgameEndingRenderFrame(backgroundData, width, height, width);
+        windowRefresh(gEndgameEndingSlideshowWindow);
 
         endgameEndingVoiceOverInit(narratorFileName);
 
@@ -524,8 +554,6 @@ static void endgameEndingRenderStaticScene(int fid, const char* narratorFileName
 
         int keyCode;
         while (true) {
-            sharedFpsLimiter.mark();
-
             keyCode = inputGetInput();
             if (keyCode != -1) {
                 break;
@@ -539,17 +567,16 @@ static void endgameEndingRenderStaticScene(int fid, const char* narratorFileName
                 break;
             }
 
-            if (getTicksSince(referenceTime) > delay) {
+            if (getTicksSince(referenceTime) >= delay) {
                 break;
             }
 
-            blitBufferToBuffer(backgroundData, ENDGAME_ENDING_WINDOW_WIDTH, ENDGAME_ENDING_WINDOW_HEIGHT, ENDGAME_ENDING_WINDOW_WIDTH, gEndgameEndingSlideshowWindowBuffer, ENDGAME_ENDING_WINDOW_WIDTH);
+            endgameEndingRenderFrame(backgroundData, width, height, width);
             endgameEndingRefreshSubtitles();
             windowRefresh(gEndgameEndingSlideshowWindow);
             soundContinueAll();
 
-            renderPresent();
-            sharedFpsLimiter.throttle();
+            scheduler.finishUpdate();
         }
 
         tickersEnable();
@@ -565,20 +592,17 @@ static void endgameEndingRenderStaticScene(int fid, const char* narratorFileName
 
         paletteFadeTo(gPaletteBlack);
 
-        while (mouseGetEvent() != 0) {
-            sharedFpsLimiter.mark();
-
+        while (mouseGetEvent() != MouseButtonEvent::None) {
             inputGetInput();
 
-            renderPresent();
-            sharedFpsLimiter.throttle();
+            scheduler.finishUpdate();
         }
     }
 
-    artUnlock(backgroundHandle);
+    backgroundFrmImage.unlock();
 }
 
-// 0x43F99C
+// 0x43F99C endgame_init
 static int endgameEndingSlideshowWindowInit()
 {
     if (endgameEndingInit() != 0) {
@@ -606,18 +630,18 @@ static int endgameEndingSlideshowWindowInit()
 
     // CE: Every slide has a separate color palette which is incompatible with
     // main color palette. Setup overlay to hide everything.
-    gEndgameEndingOverlay = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), _colorTable[0], WINDOW_MOVE_ON_TOP);
+    gEndgameEndingOverlay = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), COLOR_BLACK, WINDOW_MOVE_ON_TOP);
     if (gEndgameEndingOverlay == -1) {
         return -1;
     }
 
-    int windowEndgameEndingX = (screenGetWidth() - ENDGAME_ENDING_WINDOW_WIDTH) / 2;
-    int windowEndgameEndingY = (screenGetHeight() - ENDGAME_ENDING_WINDOW_HEIGHT) / 2;
+    int windowEndgameEndingX = 0;
+    int windowEndgameEndingY = 0;
     gEndgameEndingSlideshowWindow = windowCreate(windowEndgameEndingX,
         windowEndgameEndingY,
-        ENDGAME_ENDING_WINDOW_WIDTH,
-        ENDGAME_ENDING_WINDOW_HEIGHT,
-        _colorTable[0],
+        screenGetWidth(),
+        screenGetHeight(),
+        COLOR_BLACK,
         WINDOW_MOVE_ON_TOP);
     if (gEndgameEndingSlideshowWindow == -1) {
         return -1;
@@ -659,7 +683,21 @@ static int endgameEndingSlideshowWindowInit()
     return 0;
 }
 
-// 0x43FB28
+static void endgameEndingRenderFrame(const unsigned char* data, int width, int height, int pitch)
+{
+    int screenWidth = screenGetWidth();
+    int screenHeight = screenGetHeight();
+    gEndgameEndingFrameBounds = blitBuffer2DCenteredAspectFit(ConstBuffer2D(data, pitch, height),
+        0,
+        0,
+        width,
+        height,
+        Buffer2D(gEndgameEndingSlideshowWindowBuffer, screenWidth, screenHeight),
+        COLOR_BLACK,
+        settings.ui.end_slide_size != 0);
+}
+
+// 0x43FB28 endgame_exit
 static void endgameEndingSlideshowWindowFree()
 {
     if (gEndgameEndingSubtitlesEnabled) {
@@ -697,7 +735,7 @@ static void endgameEndingSlideshowWindowFree()
     }
 }
 
-// 0x4401A0
+// 0x4401A0 endgame_load_voiceover
 static void endgameEndingVoiceOverInit(const char* fileBaseName)
 {
     char path[COMPAT_MAX_PATH];
@@ -711,7 +749,7 @@ static void endgameEndingVoiceOverInit(const char* fileBaseName)
     // Build speech file path.
     snprintf(path, sizeof(path), "%s%s", "narrator\\", fileBaseName);
 
-    if (speechLoad(path, 10, 14, 15) != -1) {
+    if (speechLoad(path, GameSoundReadLimitMode::LoadNoPlay, GameSoundStorageType::Stream, GameSoundLoopingMode::NoLoop) != -1) {
         gEndgameEndingVoiceOverSpeechLoaded = true;
     }
 
@@ -745,7 +783,7 @@ static void endgameEndingVoiceOverInit(const char* fileBaseName)
 
 // NOTE: This function was inlined at every call site.
 //
-// 0x440324
+// 0x440324 endgame_play_voiceover
 static void endgameEndingVoiceOverReset()
 {
     gEndgameEndingSubtitlesEnded = false;
@@ -762,7 +800,7 @@ static void endgameEndingVoiceOverReset()
 
 // NOTE: This function was inlined at every call site.
 //
-// 0x44035C
+// 0x44035C endgame_stop_voiceover
 static void endgameEndingVoiceOverFree()
 {
     speechDelete();
@@ -771,11 +809,11 @@ static void endgameEndingVoiceOverFree()
     gEndgameEndingVoiceOverSubtitlesLoaded = false;
 }
 
-// 0x440378
-static void endgameEndingLoadPalette(int type, int id)
+// 0x440378 endgame_load_palette
+static void endgameEndingLoadPalette(const InterfaceFrmId& frmId)
 {
-    char fileName[13];
-    if (artCopyFileName(type, id, fileName) != 0) {
+    char fileName[ART_NAME_SIZE];
+    if (artCopyFileName(frmId, fileName) != 0) {
         return;
     }
 
@@ -792,7 +830,7 @@ static void endgameEndingLoadPalette(int type, int id)
     }
 }
 
-// 0x4403F0
+// 0x4403F0 endgame_voiceover_callback
 static void _endgame_voiceover_callback()
 {
     gEndgameEndingSpeechEnded = true;
@@ -800,7 +838,7 @@ static void _endgame_voiceover_callback()
 
 // Loads subtitles file.
 //
-// 0x4403FC
+// 0x4403FC endgame_load_subtitles
 static int endgameEndingSubtitlesLoad(const char* filePath)
 {
     endgameEndingSubtitlesFree();
@@ -841,7 +879,7 @@ static int endgameEndingSubtitlesLoad(const char* filePath)
 
 // Refreshes subtitles.
 //
-// 0x4404EC
+// 0x4404EC endgame_show_subtitles
 static void endgameEndingRefreshSubtitles()
 {
     if (gEndgameEndingSubtitlesLength <= gEndgameEndingSubtitlesCurrentLine) {
@@ -861,16 +899,22 @@ static void endgameEndingRefreshSubtitles()
         return;
     }
 
+    int screenWidth = screenGetWidth();
+    int frameWidth = rectGetWidth(&gEndgameEndingFrameBounds);
+    int frameHeight = rectGetHeight(&gEndgameEndingFrameBounds);
+    int textMaxWidth = std::min(540, frameWidth - 20);
+
     short beginnings[WORD_WRAP_MAX_COUNT];
     short count;
-    if (wordWrap(text, 540, beginnings, &count) != 0) {
+    if (textMaxWidth <= 0 || wordWrap(text, textMaxWidth, beginnings, &count) != 0) {
         return;
     }
 
     int height = fontGetLineHeight();
-    int y = 480 - height * count;
+    int lines = count - 1;
+    int y = std::max(gEndgameEndingFrameBounds.top, gEndgameEndingFrameBounds.top + frameHeight - height * lines - 20);
 
-    for (int index = 0; index < count - 1; index++) {
+    for (int index = 0; index < lines; index++) {
         char* beginning = text + beginnings[index];
         char* ending = text + beginnings[index + 1];
 
@@ -882,9 +926,9 @@ static void endgameEndingRefreshSubtitles()
         *ending = '\0';
 
         int width = fontGetStringWidth(beginning);
-        int x = (640 - width) / 2;
-        bufferFill(gEndgameEndingSlideshowWindowBuffer + 640 * y + x, width, height, 640, _colorTable[0]);
-        fontDrawText(gEndgameEndingSlideshowWindowBuffer + 640 * y + x, beginning, width, 640, _colorTable[32767]);
+        int x = std::max(0, gEndgameEndingFrameBounds.left + (frameWidth - width) / 2);
+        bufferFill(gEndgameEndingSlideshowWindowBuffer + screenWidth * y + x, width, height, screenWidth, COLOR_BLACK);
+        fontDrawText(gEndgameEndingSlideshowWindowBuffer + screenWidth * y + x, beginning, width, screenWidth, COLOR_WHITE);
 
         *ending = c;
 
@@ -892,7 +936,7 @@ static void endgameEndingRefreshSubtitles()
     }
 }
 
-// 0x4406CC
+// 0x4406CC endgame_clear_subtitles
 static void endgameEndingSubtitlesFree()
 {
     for (int index = 0; index < gEndgameEndingSubtitlesLength; index++) {
@@ -907,29 +951,29 @@ static void endgameEndingSubtitlesFree()
     gEndgameEndingSubtitlesLength = 0;
 }
 
-// 0x440728
+// 0x440728 endgame_movie_callback
 static void _endgame_movie_callback()
 {
     _endgame_maybe_done = 1;
 }
 
-// 0x440734
+// 0x440734 endgame_movie_bk_process
 static void _endgame_movie_bk_process()
 {
     if (_endgame_maybe_done) {
-        backgroundSoundLoad("10labone", 11, 14, 16);
+        backgroundSoundLoad(gameSoundGetMusicOverride("endgame_movie_music1", "10labone"), GameSoundReadLimitMode::LimitBefore, GameSoundStorageType::Stream, GameSoundLoopingMode::Loop);
         backgroundSoundSetEndCallback(nullptr);
         tickersRemove(_endgame_movie_bk_process);
     }
 }
 
-// 0x440770
+// 0x440770 endgame_load_slide_info
 static int endgameEndingInit()
 {
     File* stream;
     char str[256];
     char *ch, *tok;
-    const char* delim = " \t,";
+    const char* delim = " \t,\r\n";
     EndgameEnding entry;
     EndgameEnding* entries;
     size_t narratorFileNameLength;
@@ -961,7 +1005,7 @@ static int endgameEndingInit()
             continue;
         }
 
-        entry.gvar = atoi(tok);
+        entry.gvar = static_cast<GameGlobalVar>(atoi(tok));
 
         tok = strtok(nullptr, delim);
         if (tok == nullptr) {
@@ -975,10 +1019,14 @@ static int endgameEndingInit()
             continue;
         }
 
-        entry.art_num = atoi(tok);
+        entry.art_num = static_cast<InterfaceFrameId>(atoi(tok));
 
         tok = strtok(nullptr, delim);
         if (tok == nullptr) {
+            continue;
+        }
+
+        if (strlen(tok) >= sizeof(entry.voiceOverBaseName)) {
             continue;
         }
 
@@ -1020,7 +1068,7 @@ err:
 
 // NOTE: There are no references to this function. It was inlined.
 //
-// 0x44095C
+// 0x44095C endgame_unload_slide_info
 static void endgameEndingFree()
 {
     if (gEndgameEndings != nullptr) {
@@ -1032,13 +1080,13 @@ static void endgameEndingFree()
 }
 
 // endgameDeathEndingInit
-// 0x440984
+// 0x440984 endgameDeathEndingInit
 int endgameDeathEndingInit()
 {
     File* stream;
     char str[256];
     char* ch;
-    const char* delim = " \t,";
+    const char* delim = " \t,\r\n";
     char* tok;
     EndgameDeathEnding entry;
     EndgameDeathEnding* entries;
@@ -1066,7 +1114,7 @@ int endgameDeathEndingInit()
             continue;
         }
 
-        entry.gvar = atoi(tok);
+        entry.gvar = static_cast<GameGlobalVar>(atoi(tok));
 
         tok = strtok(nullptr, delim);
         if (tok == nullptr) {
@@ -1080,14 +1128,14 @@ int endgameDeathEndingInit()
             continue;
         }
 
-        entry.worldAreaKnown = atoi(tok);
+        entry.worldAreaKnown = static_cast<City>(atoi(tok));
 
         tok = strtok(nullptr, delim);
         if (tok == nullptr) {
             continue;
         }
 
-        entry.worldAreaNotKnown = atoi(tok);
+        entry.worldAreaNotKnown = static_cast<City>(atoi(tok));
 
         tok = strtok(nullptr, delim);
         if (tok == nullptr) {
@@ -1110,7 +1158,11 @@ int endgameDeathEndingInit()
 
         // this code is slightly different from the original, but does the same thing
         narratorFileNameLength = strlen(tok);
+        if (narratorFileNameLength >= sizeof(entry.voiceOverBaseName)) {
+            continue;
+        }
         strncpy(entry.voiceOverBaseName, tok, narratorFileNameLength);
+        entry.voiceOverBaseName[narratorFileNameLength] = '\0';
 
         entry.enabled = false;
 
@@ -1140,7 +1192,7 @@ err:
     return -1;
 }
 
-// 0x440BA8
+// 0x440BA8 endgameDeathEndingExit
 int endgameDeathEndingExit()
 {
     if (gEndgameDeathEndings != nullptr) {
@@ -1154,8 +1206,8 @@ int endgameDeathEndingExit()
 }
 
 // endgameSetupDeathEnding
-// 0x440BD0
-void endgameSetupDeathEnding(int reason)
+// 0x440BD0 endgameSetupDeathEnding
+void endgameSetupDeathEnding(EndgameDeathEndingReason reason)
 {
     if (!gEndgameDeathEndingsLength) {
         debugPrint("\nError: endgameSetupDeathEnding: No endgame death info!");
@@ -1179,7 +1231,7 @@ void endgameSetupDeathEnding(int reason)
         }
         break;
     case ENDGAME_DEATH_ENDING_REASON_TIMEOUT:
-        gameMoviePlay(MOVIE_TIMEOUT, GAME_MOVIE_FADE_IN | GAME_MOVIE_FADE_OUT | GAME_MOVIE_PAUSE_MUSIC);
+        gameMoviePlay(MOVIE_TIMEOUT, GameMovieFlags::FadeIn | GameMovieFlags::FadeOut | GameMovieFlags::PauseMusic);
         break;
     }
 
@@ -1212,7 +1264,7 @@ void endgameSetupDeathEnding(int reason)
 // Upon return [percentage] is set as a sum of all valid endings' percentages.
 // Always returns 0.
 //
-// 0x440CF4
+// 0x440CF4 endgameSetupInit
 static int endgameDeathEndingValidate(int* percentage)
 {
     *percentage = 0;
@@ -1256,7 +1308,7 @@ static int endgameDeathEndingValidate(int* percentage)
 //
 // This path does not include extension.
 //
-// 0x440D8C
+// 0x440D8C endgameGetDeathEndingFileName
 char* endgameDeathEndingGetFileName()
 {
     if (gEndgameDeathEndingsLength == 0) {
@@ -1275,7 +1327,7 @@ void endgameEndingUpdateOverlay()
         windowGetWidth(gEndgameEndingOverlay),
         windowGetHeight(gEndgameEndingOverlay),
         windowGetWidth(gEndgameEndingOverlay),
-        intensityColorTable[_colorTable[0]][0]);
+        intensityColorTable[COLOR_BLACK][0]);
     windowRefresh(gEndgameEndingOverlay);
 }
 

@@ -2,11 +2,14 @@
 
 #include <assert.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
+#include <cmath>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "actions.h"
 #include "animation.h"
@@ -14,6 +17,7 @@
 #include "color.h"
 #include "combat.h"
 #include "combat_ai.h"
+#include "content_config.h"
 #include "critter.h"
 #include "dbox.h"
 #include "debug.h"
@@ -27,6 +31,7 @@
 #include "input.h"
 #include "interface.h"
 #include "inventory_ui.h"
+#include "interpreter_extra.h"
 #include "item.h"
 #include "kb.h"
 #include "light.h"
@@ -39,13 +44,16 @@
 #include "platform_compat.h"
 #include "pres_record.h"
 #include "presenter.h"
+#include "server_loop.h"
+#include "server_players.h"
 #include "proto.h"
 #include "proto_instance.h"
 #include "random.h"
 #include "reaction.h"
-#include "server_loop.h"
-#include "server_players.h"
+#include "scheduler.h"
 #include "scripts.h"
+#include "settings.h"
+#include "sfall_script_hooks.h"
 #include "skill.h"
 #include "stat.h"
 #include "svga.h"
@@ -55,30 +63,32 @@
 
 namespace fallout {
 
-// 0x519058
+// 0x519058 inven_dude
 Object* _inven_dude = nullptr;
 
 // Probably fid of armor to display in inventory dialog.
 //
-// 0x51905C
-int _inven_pid = -1;
+// 0x51905C inven_pid
+ProtoId inventoryProtoId = ProtoId::Empty();
 
-// 0x59E954
+// 0x59E954 i_worn
 Object* gInventoryArmor;
 
-// 0x59E958
+// 0x59E958 i_lhand
 Object* gInventoryLeftHandItem;
 
 // item2
-// 0x59E968
+// 0x59E968 i_rhand
 Object* gInventoryRightHandItem;
 
-// 0x46E724
-void _inven_reset_dude()
-{
-    _inven_dude = gDude;
-    _inven_pid = 0x1000000;
-}
+// Current inventory AP cost
+static constexpr int kDefaultInventoryApCost = 4;
+static constexpr int kDefaultQuickPocketsApCostReduction = 2;
+
+// Current inventory AP cost
+static int inventoryApCost = kDefaultInventoryApCost;
+static int inventoryDefaultApCost = kDefaultInventoryApCost;
+static int quickPocketsApCostReduction = kDefaultQuickPocketsApCostReduction;
 
 // ►► WHICH ARMOUR'S BONUSES ARE CURRENTLY ON EACH BODY, so the same suit cannot be
 // taken off twice. Everything _adjust_ac does is a DELTA — armour class, every damage
@@ -106,12 +116,95 @@ void invenArmorLedgerReset()
     gArmorBonusApplied.clear();
 }
 
+// 0x46E724
+void inventoryResetDude()
+{
+    _inven_dude = gDude;
+    inventoryProtoId = CritterProtoTypeId::Dude;
+}
+
+int inventoryGetInvenApCostFor(Object* critter)
+{
+    int quickPockets = 0;
+    if (critter != nullptr) {
+        quickPockets = perkGetRank(critter, PERK_QUICK_POCKETS);
+    }
+
+    return std::max(inventoryApCost - quickPocketsApCostReduction * quickPockets, 0);
+}
+
+int inventoryGetInvenApCost()
+{
+    return inventoryGetInvenApCostFor(gDude);
+}
+
+void inventorySetInvenApCost(int cost)
+{
+    inventoryApCost = std::max(cost, 0);
+}
+
+void inventoryResetInvenApCost()
+{
+    configGetInt(&gContentConfig, CONTENT_CONFIG_COMBAT_SECTION, "inventory_ap_cost", &inventoryDefaultApCost, kDefaultInventoryApCost);
+    configGetInt(&gContentConfig, CONTENT_CONFIG_COMBAT_SECTION, "quick_pockets_ap_cost_reduction", &quickPocketsApCostReduction, kDefaultQuickPocketsApCostReduction);
+
+    inventoryApCost = inventoryDefaultApCost;
+}
+
+// inven_set_dude
+void inventorySetDude(Object* obj, const ProtoId& protoId)
+{
+    _inven_dude = obj;
+    inventoryProtoId = protoId;
+}
+
+// TODO(CE): move to more generic location
+FrmId inventoryComputeCritterFrmId(Object* critter, const ProtoId& baseProtoId, Object* rightHandItem, Object* leftHandItem, Object* armor, Hand activeHand, AnimationType anim, Rotation rotation)
+{
+    if (FrmId(critter).objectType() != OBJ_TYPE_CRITTER) {
+        return FrmId(critter);
+    }
+
+    Proto* proto = nullptr;
+
+    CritterFrameId inventoryFrameId = _art_vault_guy_num;
+    if (protoGetProto(baseProtoId, &proto) != -1) {
+        inventoryFrameId = FrmId(proto).frameId<CritterFrameId>();
+    }
+
+    if (armor != nullptr) {
+        if (protoGetProto(armor, &proto) != -1 && proto != nullptr) {
+            if (critterGetStat(critter, STAT_GENDER) == GENDER_FEMALE) {
+                inventoryFrameId = FrmId(proto->item.data.armor.femaleFid).frameId<CritterFrameId>();
+            } else {
+                inventoryFrameId = FrmId(proto->item.data.armor.maleFid).frameId<CritterFrameId>();
+            }
+
+            if (inventoryFrameId == CritterFrameId::Invalid) {
+                inventoryFrameId = _art_vault_guy_num;
+            }
+        }
+    }
+
+    WeaponAnimation animationCode = WeaponAnimation::None;
+    Object* itemInHand = activeHand == HAND_RIGHT ? rightHandItem : leftHandItem;
+    if (itemInHand != nullptr) {
+        if (protoGetProto(itemInHand, &proto) != -1
+            && proto != nullptr
+            && proto->item.type == ITEM_TYPE_WEAPON) {
+            animationCode = proto->item.data.weapon.animationCode;
+        }
+    }
+
+    return CritterFrmId(inventoryFrameId, anim, animationCode, rotation);
+}
+
 // This function removes armor bonuses and effects granted by [oldArmor] and
 // adds appropriate bonuses and effects granted by [newArmor]. Both [oldArmor]
 // and [newArmor] can be NULL.
 //
 // 0x4715F8
-void _adjust_ac(Object* critter, Object* oldArmor, Object* newArmor)
+void adjustCritterStatsOnArmorChange(Object* critter, Object* oldArmor, Object* newArmor)
 {
     if (critter != nullptr) {
         auto it = gArmorBonusApplied.find(critter->id);
@@ -128,26 +221,23 @@ void _adjust_ac(Object* critter, Object* oldArmor, Object* newArmor)
         gArmorBonusApplied[critter->id] = newArmor != nullptr ? newArmor->id : 0;
     }
 
-    int armorClassBonus = critterGetBonusStat(critter, STAT_ARMOR_CLASS);
     int oldArmorClass = armorGetArmorClass(oldArmor);
     int newArmorClass = armorGetArmorClass(newArmor);
-    critterSetBonusStat(critter, STAT_ARMOR_CLASS, armorClassBonus - oldArmorClass + newArmorClass);
+    critterAdjustBonusStat(critter, STAT_ARMOR_CLASS, std::int64_t { newArmorClass } - oldArmorClass);
 
-    int damageResistanceStat = STAT_DAMAGE_RESISTANCE;
-    int damageThresholdStat = STAT_DAMAGE_THRESHOLD;
-    for (int damageType = 0; damageType < DAMAGE_TYPE_COUNT; damageType += 1) {
-        int damageResistanceBonus = critterGetBonusStat(critter, damageResistanceStat);
+    Stat damageResistanceStat = STAT_DAMAGE_RESISTANCE;
+    Stat damageThresholdStat = STAT_DAMAGE_THRESHOLD;
+    for (DamageType damageType = DAMAGE_TYPE_FIRST; damageType < DAMAGE_TYPE_COUNT; damageType++) {
         int oldArmorDamageResistance = armorGetDamageResistance(oldArmor, damageType);
         int newArmorDamageResistance = armorGetDamageResistance(newArmor, damageType);
-        critterSetBonusStat(critter, damageResistanceStat, damageResistanceBonus - oldArmorDamageResistance + newArmorDamageResistance);
+        critterAdjustBonusStat(critter, damageResistanceStat, std::int64_t { newArmorDamageResistance } - oldArmorDamageResistance);
 
-        int damageThresholdBonus = critterGetBonusStat(critter, damageThresholdStat);
         int oldArmorDamageThreshold = armorGetDamageThreshold(oldArmor, damageType);
         int newArmorDamageThreshold = armorGetDamageThreshold(newArmor, damageType);
-        critterSetBonusStat(critter, damageThresholdStat, damageThresholdBonus - oldArmorDamageThreshold + newArmorDamageThreshold);
+        critterAdjustBonusStat(critter, damageThresholdStat, std::int64_t { newArmorDamageThreshold } - oldArmorDamageThreshold);
 
-        damageResistanceStat += 1;
-        damageThresholdStat += 1;
+        damageResistanceStat++;
+        damageThresholdStat++;
     }
 
     // The armor's own perk (Powered Armor: +3 Strength and radiation resistance;
@@ -161,13 +251,15 @@ void _adjust_ac(Object* critter, Object* oldArmor, Object* newArmor)
         int oldPerk = -1;
         int newPerk = -1;
         if (oldArmor != nullptr) {
-            oldPerk = armorGetPerk(oldArmor);
-            perkRemoveEffect(critter, oldPerk);
+            Perk perk = armorGetPerk(oldArmor);
+            oldPerk = static_cast<int>(perk);
+            perkRemoveEffect(critter, perk);
         }
 
         if (newArmor != nullptr) {
-            newPerk = armorGetPerk(newArmor);
-            perkAddEffect(critter, newPerk);
+            Perk perk = armorGetPerk(newArmor);
+            newPerk = static_cast<int>(perk);
+            perkAddEffect(critter, perk);
         }
 
         if (serverDedicatedActive() && playerActorIs(critter)) {
@@ -243,18 +335,83 @@ Object* critterGetArmor(Object* critter)
     return nullptr;
 }
 
+// Critter inventories are displayed without equipped items in almost all cases.  This is accomplished by
+// temporarily removing them when inventory is viewed.
+int critterEquippedWeight(const CritterEquipped& equipped)
+{
+    int weight = 0;
+    if (equipped.leftHand != nullptr) {
+        weight += itemGetWeight(equipped.leftHand);
+    }
+    if (equipped.rightHand != nullptr && equipped.rightHand != equipped.leftHand) {
+        weight += itemGetWeight(equipped.rightHand);
+    }
+    if (equipped.armor != nullptr) {
+        weight += itemGetWeight(equipped.armor);
+    }
+    return weight;
+}
+
+CritterEquipped critterStripEquipped(Object* critter)
+{
+    CritterEquipped equipped;
+    Inventory* inv = &critter->data.inventory;
+    for (int i = 0; i < inv->length; i++) {
+        Object* item = inv->items[i].item;
+        if ((item->flags & OBJECT_IN_LEFT_HAND) != OBJECT_NONE) {
+            if ((item->flags & OBJECT_IN_RIGHT_HAND) != OBJECT_NONE) {
+                equipped.rightHand = item;
+            }
+            equipped.leftHand = item;
+        } else if ((item->flags & OBJECT_IN_RIGHT_HAND) != OBJECT_NONE) {
+            equipped.rightHand = item;
+        } else if ((item->flags & OBJECT_WORN) != OBJECT_NONE) {
+            equipped.armor = item;
+        }
+    }
+    equipped.weight = critterEquippedWeight(equipped);
+    if (equipped.leftHand != nullptr) {
+        itemRemoveWithReason(critter, equipped.leftHand, 1, RemoveInventoryObjectHookReason::LeftHandEquipped);
+    }
+    if (equipped.rightHand != nullptr && equipped.rightHand != equipped.leftHand) {
+        itemRemoveWithReason(critter, equipped.rightHand, 1, RemoveInventoryObjectHookReason::RightHandEquipped);
+    }
+    if (equipped.armor != nullptr) {
+        itemRemoveWithReason(critter, equipped.armor, 1, RemoveInventoryObjectHookReason::ArmorEquipped);
+    }
+    return equipped;
+}
+
+void critterRestoreEquipped(Object* critter, CritterEquipped& equipped)
+{
+    if (equipped.leftHand != nullptr) {
+        equipped.leftHand->flags |= OBJECT_IN_LEFT_HAND;
+        if (equipped.leftHand == equipped.rightHand) equipped.leftHand->flags |= OBJECT_IN_RIGHT_HAND;
+        itemAdd(critter, equipped.leftHand, 1);
+    }
+    if (equipped.rightHand != nullptr && equipped.rightHand != equipped.leftHand) {
+        equipped.rightHand->flags |= OBJECT_IN_RIGHT_HAND;
+        itemAdd(critter, equipped.rightHand, 1);
+    }
+    if (equipped.armor != nullptr) {
+        equipped.armor->flags |= OBJECT_WORN;
+        itemAdd(critter, equipped.armor, 1);
+    }
+    equipped = {};
+}
+
 // 0x471CA0
-Object* objectGetCarriedObjectByPid(Object* obj, int pid)
+Object* objectGetCarriedObjectByProtoId(Object* obj, const ProtoId& protoId)
 {
     Inventory* inventory = &(obj->data.inventory);
 
     for (int index = 0; index < inventory->length; index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
-        if (inventoryItem->item->pid == pid) {
+        if (ProtoId(inventoryItem->item) == protoId) {
             return inventoryItem->item;
         }
 
-        Object* found = objectGetCarriedObjectByPid(inventoryItem->item, pid);
+        Object* found = objectGetCarriedObjectByProtoId(inventoryItem->item, protoId);
         if (found != nullptr) {
             return found;
         }
@@ -264,18 +421,18 @@ Object* objectGetCarriedObjectByPid(Object* obj, int pid)
 }
 
 // 0x471CDC
-int objectGetCarriedQuantityByPid(Object* object, int pid)
+int objectGetCarriedQuantityByProtoId(Object* object, const ProtoId& protoId)
 {
     int quantity = 0;
 
     Inventory* inventory = &(object->data.inventory);
     for (int index = 0; index < inventory->length; index++) {
         InventoryItem* inventoryItem = &(inventory->items[index]);
-        if (inventoryItem->item->pid == pid) {
+        if (ProtoId(inventoryItem->item) == protoId) {
             quantity += inventoryItem->quantity;
         }
 
-        quantity += objectGetCarriedQuantityByPid(inventoryItem->item, pid);
+        quantity += objectGetCarriedQuantityByProtoId(inventoryItem->item, protoId);
     }
 
     return quantity;
@@ -288,7 +445,7 @@ int objectGetCarriedQuantityByPid(Object* object, int pid)
 // the beginning.
 //
 // 0x472698
-Object* _inven_find_type(Object* obj, int itemType, int* indexPtr)
+Object* inventoryFindByType(Object* obj, ItemType itemType, int* indexPtr)
 {
     int dummy = -1;
     if (indexPtr == nullptr) {
@@ -318,7 +475,7 @@ Object* _inven_find_type(Object* obj, int itemType, int* indexPtr)
 // Searches for an item with a given id inside given obj's inventory.
 //
 // 0x4726EC
-Object* _inven_find_id(Object* obj, int id)
+Object* inventoryFindById(Object* obj, int id)
 {
     if (obj->id == id) {
         return obj;
@@ -333,7 +490,7 @@ Object* _inven_find_id(Object* obj, int id)
         }
 
         if (itemGetType(item) == ITEM_TYPE_CONTAINER) {
-            item = _inven_find_id(item, id);
+            item = inventoryFindById(item, id);
             if (item != nullptr) {
                 return item;
             }
@@ -346,7 +503,7 @@ Object* _inven_find_id(Object* obj, int id)
 // Returns inventory item at a given index.
 //
 // 0x472740
-Object* _inven_index_ptr(Object* obj, int index)
+Object* inventoryItemByIndex(Object* obj, int index)
 {
     Inventory* inventory;
 
@@ -361,14 +518,23 @@ Object* _inven_index_ptr(Object* obj, int index)
 
 // inven_wield
 // 0x472758
-int _inven_wield(Object* critter, Object* item, int hand)
+int inventoryEquip(Object* critter, Object* item, Hand hand)
 {
-    return _invenWieldFunc(critter, item, hand, true);
+    return inventoryEquipFunc(critter, item, hand, true);
 }
 
 // 0x472768
-int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
+int inventoryEquipFunc(Object* critter, Object* item, Hand handIndex, bool animate)
 {
+    ItemType itemType = itemGetType(item);
+
+    InvenSlot invenSlot = itemType == ITEM_TYPE_ARMOR
+        ? InvenSlot::Armor
+        : (handIndex == HAND_RIGHT ? InvenSlot::RightHand : InvenSlot::LeftHand);
+    if (!scriptHooks_InvenWield(critter, item, invenSlot, 1, 0)) {
+        return -1;
+    }
+
     // PRESENTATION-RECORD (weapon-draw family, PRESENTATION_RECORD_REPLAY_SPEC.md §8):
     // capture the wield's reg_anim leaves (put-away + take-out draw) in a record section
     // and ship them as EVENT_PRES_SEQ instead of the combat-only weaponTakeOut cue below.
@@ -393,7 +559,6 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
         }
     }
 
-    int itemType = itemGetType(item);
     if (itemType == ITEM_TYPE_ARMOR) {
         Object* armor = critterGetArmor(critter);
         if (armor != nullptr) {
@@ -402,27 +567,27 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
 
         item->flags |= OBJECT_WORN;
 
-        int baseFrmId;
+        CritterFrameId baseFrameId;
         if (critterGetStat(critter, STAT_GENDER) == GENDER_FEMALE) {
-            baseFrmId = armorGetFemaleFid(item);
+            baseFrameId = armorGetFemaleFrameId(item);
         } else {
-            baseFrmId = armorGetMaleFid(item);
+            baseFrameId = armorGetMaleFrameId(item);
         }
 
-        if (baseFrmId == -1) {
-            baseFrmId = 1;
+        if (baseFrameId == CritterFrameId::Invalid) {
+            baseFrameId = CritterFrameId::First;
         }
 
         if (critter == gDude) {
             if (!isoIsDisabled()) {
-                int fid = buildFid(OBJ_TYPE_CRITTER, baseFrmId, 0, (critter->fid & 0xF000) >> 12, critter->rotation + 1);
-                animationRegisterSetFid(critter, fid, 0);
+                const CritterFrmId frmId = CritterFrmId(baseFrameId, ANIM_STAND, FrmId(critter).weaponAnimation(), critter->rotation + 1);
+                animationRegisterSetFrmId(critter, frmId, 0);
             }
         } else {
-            _adjust_ac(critter, armor, item);
+            adjustCritterStatsOnArmorChange(critter, armor, item);
         }
     } else {
-        int hand;
+        Hand hand;
         if (critter == gDude) {
             hand = interfaceGetCurrentHand();
         } else {
@@ -441,19 +606,19 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
         // slot); our co-op viewer routes every hand equip through the invwield verb, so the
         // server runs the wield for real and the garbage read became a player-visible wall.
         //
-        // Vanilla's own code, 90 lines below, is the oracle: it recomputes this exact value
+        // Vanilla's own code, further below, is the oracle: it recomputes this exact value
         // as `itemGetType(item) == ITEM_TYPE_WEAPON ? weaponGetAnimationCode(item) : 0`.
         // The guard existed; the gate simply predated it. Non-weapon = unarmed art, which
         // every critter has, so the wield proceeds and the hand slot works as it does in
         // single player. (weaponArtSupportedForCritter already refuses to read a non-weapon
         // proto for the same reason — this is that rule applied where it was missing.)
         bool itemIsWeapon = itemType == ITEM_TYPE_WEAPON;
-        int weaponAnimationCode = itemIsWeapon ? weaponGetAnimationCode(item) : 0;
-        int hitModeAnimationCode = itemIsWeapon
+        WeaponAnimation weaponAnimationCode = itemIsWeapon ? weaponGetAnimationCode(item) : WeaponAnimation::None;
+        AnimationType hitModeAnimationCode = itemIsWeapon
             ? weaponGetAnimationForHitMode(item, HIT_MODE_RIGHT_WEAPON_PRIMARY)
             : ANIM_STAND;
-        int fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, hitModeAnimationCode, weaponAnimationCode, critter->rotation + 1);
-        if (!artExists(fid)) {
+        const FrmId frmId = FrmId(critter, hitModeAnimationCode, weaponAnimationCode, critter->rotation + 1);
+        if (!frmId.exist()) {
             // ►►►► THIS FAILURE WAS INVISIBLE ON THE DEDICATED SERVER, and it silently
             // degrades combat: the critter does NOT equip the weapon, so it fights
             // UNARMED — no wielded weapon on any client, no draw, and punch-range
@@ -469,55 +634,37 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
             fprintf(stderr, "f2_server: inven_wield FAILED (art missing) critter_net=%d pid=%d "
                             "item_pid=%d fid=0x%x baseFrm=%d hitAnim=%d weapAnim=%d — it will "
                             "fight UNARMED\n",
-                critter->netId, critter->pid, item->pid, fid, critter->fid & 0xFFF,
-                hitModeAnimationCode, weaponAnimationCode);
+                critter->netId, critter->pid, item->pid, frmId.fid(), FrmId(critter).frameId(),
+                static_cast<int>(hitModeAnimationCode), static_cast<int>(weaponAnimationCode));
             if (recording) {
                 presRecordSectionAbort();
             }
             return -1;
         }
 
-        Object* v17;
-        if (handIndex) {
-            v17 = critterGetItem2(critter);
+        Object* equippedItem;
+        if (handIndex == HAND_RIGHT) {
+            equippedItem = critterGetItem2(critter);
             item->flags |= OBJECT_IN_RIGHT_HAND;
         } else {
-            v17 = critterGetItem1(critter);
+            equippedItem = critterGetItem1(critter);
             item->flags |= OBJECT_IN_LEFT_HAND;
         }
         if (getenv("F2_TRACE_EVENTS") != nullptr) {
             fprintf(stderr, "[wield] critter_net=%d item_pid=%d hand=%d animate=%d\n",
-                critter->netId, item->pid, handIndex, animate);
+                critter->netId, item->pid, static_cast<int>(handIndex), animate);
         }
 
         Rect rect;
-        if (v17 != nullptr) {
-            v17->flags &= ~OBJECT_IN_ANY_HAND;
+        if (equippedItem != nullptr) {
+            equippedItem->flags &= ~OBJECT_IN_ANY_HAND;
 
-            if (v17->pid == PROTO_ID_LIT_FLARE) {
-                int lightIntensity;
-                int lightDistance;
-                if (critter == gDude) {
-                    lightIntensity = LIGHT_INTENSITY_MAX;
-                    lightDistance = 4;
-                } else {
-                    Proto* proto;
-                    if (protoGetProto(critter->pid, &proto) == -1) {
-                        if (recording) {
-                            presRecordSectionAbort();
-                        }
-                        return -1;
-                    }
-
-                    lightDistance = proto->lightDistance;
-                    lightIntensity = proto->lightIntensity;
-                }
-
-                objectSetLight(critter, lightDistance, lightIntensity, &rect);
+            if (ProtoId(equippedItem) == ItemProtoTypeId::LitFlare) {
+                critterRestoreLightWithoutFlare(critter);
             }
         }
 
-        if (item->pid == PROTO_ID_LIT_FLARE) {
+        if (ProtoId(item) == ItemProtoTypeId::LitFlare) {
             int lightDistance = item->lightDistance;
             if (lightDistance < critter->lightDistance) {
                 lightDistance = critter->lightDistance;
@@ -532,19 +679,31 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
             presenter()->worldInvalidateRect(&rect, gElevation);
         }
 
+        // SFALL: Fix for "Unlimited Ammo" exploit: one item of a stack is
+        // wielded, the rest stays in the inventory. A whole stack in hand
+        // (from `wield_obj_critter`, a party member's equipping) shared one
+        // weapon's ammo.
+        ObjectFlags handFlags = item->flags & OBJECT_IN_ANY_HAND;
+        bool removed = itemRemoveWithReason(critter, item, 1, RemoveInventoryObjectHookReason::WieldStack, nullptr) == 0;
+
+        Object* stackInHand = handIndex == HAND_RIGHT ? critterGetItem2(critter) : critterGetItem1(critter);
+        if (stackInHand != nullptr) {
+            stackInHand->flags &= ~OBJECT_IN_ANY_HAND;
+        }
+
+        item->flags |= handFlags;
+
+        if (removed) {
+            itemAdd(critter, item, 1);
+        }
+
         if (itemGetType(item) == ITEM_TYPE_WEAPON) {
             weaponAnimationCode = weaponGetAnimationCode(item);
         } else {
-            weaponAnimationCode = 0;
+            weaponAnimationCode = WeaponAnimation::None;
         }
 
         if (hand == handIndex) {
-            // Present the weapon draw to remote viewers when it happens in combat.
-            // The wield itself (in-hand flags) rides OBJECT_DELTA_INVENTORY; the
-            // draw anim is now always recorded and shipped as EVENT_PRES_SEQ below.
-            if (isInCombat() && weaponAnimationCode != 0) {
-            }
-
             // Server-authoritative armed fid (COMBAT_CLIENT_DESIGN.md §6, Fable review).
             // On the server the take-out below is a no-op AND _action_attack is skipped,
             // so without this the critter's fid never reflects its drawn weapon server-
@@ -558,19 +717,19 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
             // an empty-handed critter equips its first weapon.
             auto settleServerWeaponFid = [&]() {
                 if (!serverLoopActive() || !isInCombat()) return;
-                int armedFid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, ANIM_STAND, weaponAnimationCode, critter->rotation + 1);
-                objectSetFid(critter, armedFid, nullptr);
+                const FrmId armedFrmId = FrmId(critter, ANIM_STAND, weaponAnimationCode, critter->rotation + 1);
+                objectSetFrmId(critter, armedFrmId, nullptr);
                 objectSetFrame(critter, 0, nullptr);
                 if (getenv("F2_TRACE_EVENTS") != nullptr) {
                     fprintf(stderr, "[swield-armfid] net=%d armedFid=0x%x wpnCode=%d\n",
-                        critter->netId, armedFid, weaponAnimationCode);
+                        critter->netId, armedFrmId.fid(), static_cast<int>(weaponAnimationCode));
                 }
             };
 
-            if ((critter->fid & 0xF000) >> 12 != 0) {
+            if (FrmId(critter).weaponAnimation() != WeaponAnimation::None) {
                 if (animate) {
                     if (!isoIsDisabled()) {
-                        const char* soundEffectName = sfxBuildCharName(critter, ANIM_PUT_AWAY, CHARACTER_SOUND_EFFECT_UNUSED);
+                        const char* soundEffectName = sfxBuildCharName(critter, ANIM_PUT_AWAY, CharacterSoundEffect::Unused);
                         animationRegisterPlaySoundEffect(critter, soundEffectName, 0);
                         animationRegisterAnimate(critter, ANIM_PUT_AWAY, 0);
                     }
@@ -578,16 +737,16 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
             }
 
             if (animate && !isoIsDisabled()) {
-                if (weaponAnimationCode != 0) {
+                if (weaponAnimationCode != WeaponAnimation::None) {
                     animationRegisterTakeOutWeapon(critter, weaponAnimationCode, -1);
                     recordedDraw = true; // a real draw — ship the recorded section below
                 } else {
-                    int fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, 0, 0, critter->rotation + 1);
-                    animationRegisterSetFid(critter, fid, -1);
+                    const FrmId frmId = FrmId(critter, ANIM_STAND, WeaponAnimation::None, critter->rotation + 1);
+                    animationRegisterSetFrmId(critter, frmId, -1);
                 }
             } else {
-                int fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, 0, weaponAnimationCode, critter->rotation + 1);
-                _dude_stand(critter, critter->rotation, fid);
+                const FrmId frmId = FrmId(critter, ANIM_STAND, weaponAnimationCode, critter->rotation + 1);
+                _dude_stand(critter, critter->rotation, frmId);
             }
             settleServerWeaponFid();
         }
@@ -619,12 +778,45 @@ int _invenWieldFunc(Object* critter, Object* item, int handIndex, bool animate)
 
 // inven_unwield
 // 0x472A54
-int _inven_unwield(Object* critter_obj, int hand)
+int inventoryUnequip(Object* critter_obj, Hand hand)
 {
-    return _invenUnwieldFunc(critter_obj, hand, true);
+    return inventoryUnequipFunc(critter_obj, hand, true);
 }
 
-// 0x472A64
+// CE: Restore a critter's own light unless a lit flare is still in either hand.
+void critterRestoreLightWithoutFlare(Object* critter)
+{
+    Object* leftHandItem = critterGetItem1(critter);
+    if (leftHandItem != nullptr && ProtoId(leftHandItem) == ItemProtoTypeId::LitFlare) {
+        return;
+    }
+
+    Object* rightHandItem = critterGetItem2(critter);
+    if (rightHandItem != nullptr && ProtoId(rightHandItem) == ItemProtoTypeId::LitFlare) {
+        return;
+    }
+
+    int lightDistance;
+    int lightIntensity;
+    if (critter == gDude) {
+        lightDistance = 4;
+        lightIntensity = LIGHT_INTENSITY_MAX;
+    } else {
+        Proto* proto;
+        if (protoGetProto(critter, &proto) == -1) {
+            return;
+        }
+
+        lightDistance = proto->lightDistance;
+        lightIntensity = proto->lightIntensity;
+    }
+
+    Rect rect;
+    if (objectSetLight(critter, lightDistance, lightIntensity, &rect) == 0) {
+        presenter()->worldInvalidateRect(&rect, critter->elevation);
+    }
+}
+
 // Re-derive the WEAPON half of a critter's fid from what is actually in its hands.
 //
 // Bits 0xF000 of the fid are what the SPRITE is holding, and they are normally written by
@@ -641,7 +833,7 @@ int _inven_unwield(Object* critter_obj, int hand)
 // elsewhere an already-matching fid is preserved, so this remains a safe post-condition.
 void invenRederiveWeaponFid(Object* critter)
 {
-    if (critter == nullptr || FID_TYPE(critter->fid) != OBJ_TYPE_CRITTER) {
+    if (critter == nullptr || FrmId(critter).objectType() != OBJ_TYPE_CRITTER) {
         return;
     }
 
@@ -650,9 +842,9 @@ void invenRederiveWeaponFid(Object* critter)
     bool leftIsWeapon = leftItem != nullptr && itemGetType(leftItem) == ITEM_TYPE_WEAPON;
     bool rightIsWeapon = rightItem != nullptr && itemGetType(rightItem) == ITEM_TYPE_WEAPON;
 
-    int weaponAnimationCode;
+    WeaponAnimation weaponAnimationCode;
     if (!leftIsWeapon && !rightIsWeapon) {
-        weaponAnimationCode = 0;
+        weaponAnimationCode = WeaponAnimation::None;
     } else if (leftIsWeapon != rightIsWeapon) {
         // ONE weapon held. On the dedicated server a PLAYER's sprite shows the weapon
         // in the ACTIVE hand only (vanilla: the dude switching to an empty hand
@@ -667,14 +859,14 @@ void invenRederiveWeaponFid(Object* critter)
             bool weaponInActiveHand = (activeHand == HAND_LEFT) == weaponInLeft;
             weaponAnimationCode = weaponInActiveHand
                 ? weaponGetAnimationCode(weaponInLeft ? leftItem : rightItem)
-                : 0;
+                : WeaponAnimation::None;
         } else {
             weaponAnimationCode = weaponGetAnimationCode(weaponInLeft ? leftItem : rightItem);
         }
     } else {
-        int currentCode = (critter->fid & 0xF000) >> 12;
-        int leftCode = weaponGetAnimationCode(leftItem);
-        int rightCode = weaponGetAnimationCode(rightItem);
+        WeaponAnimation currentCode = FrmId(critter).weaponAnimation();
+        WeaponAnimation leftCode = weaponGetAnimationCode(leftItem);
+        WeaponAnimation rightCode = weaponGetAnimationCode(rightItem);
         if (currentCode == leftCode || currentCode == rightCode) {
             return;
         }
@@ -687,15 +879,14 @@ void invenRederiveWeaponFid(Object* critter)
         }
     }
 
-    if (((critter->fid & 0xF000) >> 12) == weaponAnimationCode) {
+    if (FrmId(critter).weaponAnimation() == weaponAnimationCode) {
         return;
     }
 
     // objectSetFrame because objectSetFid does NOT reset obj->frame, and a frame index past
     // the new art's count renders NOTHING ([[frame-index-render-gotcha]]).
-    int fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, ANIM_STAND, weaponAnimationCode,
-        (critter->fid & 0x70000000) >> 28);
-    _dude_stand(critter, critter->rotation, fid);
+    const FrmId frmId = FrmId(critter, ANIM_STAND, weaponAnimationCode, FrmId(critter).rotation());
+    _dude_stand(critter, critter->rotation, frmId);
     objectSetFrame(critter, 0, nullptr);
 }
 
@@ -728,10 +919,10 @@ int invenActiveHandFor(Object* critter)
     return HAND_RIGHT; // NPC's only ever use right slot
 }
 
-int _invenUnwieldFunc(Object* critter, int hand, bool animate)
+// 0x472A64
+int inventoryUnequipFunc(Object* critter, Hand hand, bool animate)
 {
     Object* item;
-    int fid;
 
     // The ACTIVE hand decides whether this unwield touches the fid at all: only the active
     // hand's weapon is on the SPRITE (fid bits 0xF000).
@@ -743,27 +934,40 @@ int _invenUnwieldFunc(Object* critter, int hand, bool animate)
         item = critterGetItem1(critter);
     }
 
-    if (item) {
-        item->flags &= ~OBJECT_IN_ANY_HAND;
+    // Notify scripts before mutating the OBJECT_IN_ANY_HAND flag..
+    if (item != nullptr) {
+        InvenSlot invenSlot = hand == HAND_RIGHT ? InvenSlot::RightHand : InvenSlot::LeftHand;
+        if (!scriptHooks_InvenWield(critter, item, invenSlot, 0, 0)) {
+            return -1;
+        }
     }
 
-    if (activeHand == hand && ((critter->fid & 0xF000) >> 12) != 0) {
+    if (item) {
+        item->flags &= ~OBJECT_IN_ANY_HAND;
+
+        // CE: Restore light when unwielding a lit flare.
+        if (ProtoId(item) == ItemProtoTypeId::LitFlare) {
+            critterRestoreLightWithoutFlare(critter);
+        }
+    }
+
+    if (activeHand == hand && (FrmId(critter).weaponAnimation() != WeaponAnimation::None)) {
         if (animate && !isoIsDisabled()) {
             reg_anim_begin(ANIMATION_REQUEST_RESERVED);
 
-            const char* sfx = sfxBuildCharName(critter, ANIM_PUT_AWAY, CHARACTER_SOUND_EFFECT_UNUSED);
+            const char* sfx = sfxBuildCharName(critter, ANIM_PUT_AWAY, CharacterSoundEffect::Unused);
             animationRegisterPlaySoundEffect(critter, sfx, 0);
 
             animationRegisterAnimate(critter, ANIM_PUT_AWAY, 0);
 
-            fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, 0, 0, critter->rotation + 1);
-            animationRegisterSetFid(critter, fid, -1);
+            const FrmId frmId = FrmId(critter, ANIM_STAND, WeaponAnimation::None, critter->rotation + 1);
+            animationRegisterSetFrmId(critter, frmId, -1);
 
             return reg_anim_end();
         }
 
-        fid = buildFid(OBJ_TYPE_CRITTER, critter->fid & 0xFFF, 0, 0, critter->rotation + 1);
-        _dude_stand(critter, critter->rotation, fid);
+        const FrmId frmId = FrmId(critter, ANIM_STAND, WeaponAnimation::None, critter->rotation + 1);
+        _dude_stand(critter, critter->rotation, frmId);
     }
 
     return 0;

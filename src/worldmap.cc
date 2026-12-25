@@ -1,4 +1,5 @@
 #include "worldmap.h"
+#include "worldmap_layout.h"
 
 #include <assert.h>
 #include <ctype.h>
@@ -7,6 +8,13 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "animation.h"
 #include "art.h"
@@ -14,6 +22,7 @@
 #include "color.h"
 #include "combat.h"
 #include "combat_ai.h"
+#include "content_config.h"
 #include "critter.h"
 #include "cycle.h"
 #include "db.h"
@@ -22,14 +31,16 @@
 #include "display_monitor.h"
 #include "draw.h"
 #include "game.h"
+#include "game_config.h"
 #include "game_mouse.h"
 #include "game_movie.h"
 #include "game_sound.h"
+#include "game_vars.h"
 #include "input.h"
 #include "interface.h"
 #include "item.h"
-#include "map.h" // mapSetEnteringLocation — an entrance carries its arrival spot
 #include "kb.h"
+#include "map.h"
 #include "memory.h"
 #include "mouse.h"
 #include "object.h"
@@ -38,18 +49,18 @@
 #include "perk.h"
 #include "presenter.h"
 #include "proto_instance.h"
-#include "proto_types.h" // PROTO_ID_CAR — wmCarRepinPlacedTile finds the parked car
 #include "queue.h"
 #include "random.h"
+#include "scheduler.h"
 #include "scripts.h"
 #include "server_players.h" // playerActorAt/Online — the party is every player, not slot 0
 #include "msg_channel.h" // kMsgChannelReward — the encounter-catch XP is addressed
 #include "client_net.h" // clientViewerActive — viewer skips the local map teardown
 #include "server_loop.h"
-#include "settings.h"
-#include "sfall_config.h"
-#include "sfall_global_scripts.h"
 #include "sim_clock.h"
+#include "settings.h"
+#include "sfall_global_scripts.h"
+#include "sfall_script_hooks.h"
 #include "skill.h"
 #include "stat.h"
 #include "string_parsers.h"
@@ -62,13 +73,27 @@
 
 namespace fallout {
 
-static void wmSetFlags(int* flagsPtr, int flag, int value);
+WorldmapLayout worldmapLayout;
+
+// CE/SFALL: control world map time via script
+float gScriptWorldMapMulti = 1.0f;
+void wmSetScriptWorldMapMulti(float value)
+{
+    gScriptWorldMapMulti = value;
+}
+
+static std::vector<std::pair<int, std::string>> wmTerrainNameOverrides;
+std::unordered_map<int, std::string> wmTownTitleOverrides;
+bool wmTownNamesHidden;
+
+static void wmSetFlags(MapFlags* flagsPtr, MapFlags flag, bool set);
 static int wmGenDataInit();
 static int wmGenDataReset();
-// Lock-on-demand size readers for worldmap art the CLIENT UI owns the lock on.
-// Declared up here because the two marker placements (car out of gas, special
-// encounter) sit well above the definitions.
-static void wmCitySizeDimensions(int citySize, int* widthPtr, int* heightPtr);
+static void wmGenDataSetStartWorldPos();
+static bool wmGetStartWorldMapConfigValue(const char* key, int* valuePtr);
+static void wmGenDataClampWorldPosToBounds();
+static void wmSetStartWorldView();
+static void wmCitySizeDimensions(CitySize citySize, int* widthPtr, int* heightPtr);
 static void wmHotspotDimensions(int* widthPtr, int* heightPtr);
 static int wmWorldMapSaveTempData();
 static int wmWorldMapLoadTempData();
@@ -95,9 +120,9 @@ static int wmParseFindEncounterTypeMatch(char* string, int* valuePtr);
 static int wmParseFindTerrainTypeMatch(char* string, int* valuePtr);
 static int wmParseEncounterItemType(char** stringPtr, EncounterItem* encounterItem, int* itemCountPtr, const char* delim);
 static int wmParseItemType(char* string, EncounterItem* encounterItem);
-static int wmParseConditional(char** stringPtr, const char* a2, EncounterCondition* condition);
-static int wmParseSubConditional(char** stringPtr, const char* a2, int* typePtr, int* operatorPtr, int* paramPtr, int* valuePtr);
-static int wmParseConditionalEval(char** stringPtr, int* conditionalOperatorPtr);
+static int wmParseConditional(char** stringPtr, const char* ifString, EncounterCondition* condition);
+static int wmParseSubConditional(char** stringPtr, const char* ifString, EncounterConditionType* typePtr, EncounterConditionalOperator* operatorPtr, int* paramPtr, int* valuePtr);
+static int wmParseConditionalEval(char** stringPtr, EncounterConditionalOperator* conditionalOperatorPtr);
 static int wmAreaSlotInit(CityInfo* area);
 static int wmAreaInit();
 static int wmParseFindMapIdxMatch(char* string, int* valuePtr);
@@ -105,10 +130,13 @@ static int wmEntranceSlotInit(EntranceInfo* entrance);
 static int wmMapSlotInit(MapInfo* map);
 static int wmMapInit();
 static int wmRStartSlotInit(MapStartPointInfo* rsp);
-static int wmMatchEntranceFromMap(int areaIdx, int mapIdx, int* entranceIdxPtr);
-static int wmMatchEntranceElevFromMap(int areaIdx, int mapIdx, int elevation, int* entranceIdxPtr);
-static int wmMatchAreaFromMap(int mapIdx, int* areaIdxPtr);
-static int wmRndEncounterOccurred();
+static int wmMatchEntranceFromMap(City areaIdx, Map mapIdx, int* entranceIdxPtr);
+static int wmMatchEntranceElevFromMap(City areaIdx, Map mapIdx, MapElevation elevation, int* entranceIdxPtr);
+static int wmMatchAreaFromMap(Map mapIdx, City* areaIdxPtr);
+static void wmClearRandomEncounterState();
+static bool wmTryMatchAreaContainingMapIdx(Map mapIdx, City* areaIdxPtr);
+static bool wmEncounterCheckDue();
+static int wmRndEncounterOccurred(Map* mapToLoadPtr);
 static int wmPartyFindCurSubTile();
 static int wmFindCurSubTileFromPos(int x, int y, SubtileInfo** subtilePtr);
 static int wmFindCurTileFromPos(int x, int y, TileInfo** tilePtr);
@@ -117,59 +145,63 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
 static int wmSetupRndNextTileNumInit(Encounter* encounter);
 static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounterEntry, int* tilePtr);
 static bool wmEvalConditional(EncounterCondition* encounterCondition, int* critterCountPtr);
-static bool wmEvalSubConditional(int operand1, int condionalOperator, int operand2);
+static bool wmEvalSubConditional(int operand1, EncounterConditionalOperator condionalOperator, int operand2);
 static bool wmGameTimeIncrement(int ticksToAdd);
 static int wmGrabTileWalkMask(int tileIdx);
 static bool wmWorldPosInvalid(int x, int y);
 static void wmPartyWalkingStep();
 static int wmMarkSubTileOffsetVisited(int tile, int subtileX, int subtileY, int offsetX, int offsetY);
-static int wmMarkSubTileOffsetKnown(int tile, int subtileX, int subtileY, int offsetX, int offsetY);
-static int wmMarkSubTileOffsetVisitedFunc(int tile, int subtileX, int subtileY, int offsetX, int offsetY, int subtileState);
-static void wmMarkSubTileRadiusVisited(int x, int y);
-static void wmMarkAllSubTiles(int state);
 
-// 0x4BC860
-static const int _can_rest_here[ELEVATION_COUNT] = {
+static int wmMarkSubTileOffsetKnown(int tile, int subtileX, int subtileY, int offsetX, int offsetY);
+static int wmMarkSubTileOffsetVisitedFunc(int tile, int subtileX, int subtileY, int offsetX, int offsetY, SubtileState subtileState);
+static void wmMarkSubTileRadiusVisited(int x, int y);
+static void wmMarkAllSubTiles(SubtileState state);
+
+// 0x4BC860 can_rest_here
+static const MapFlags _can_rest_here[ELEVATION_COUNT] = {
     MAP_CAN_REST_ELEVATION_0,
     MAP_CAN_REST_ELEVATION_1,
     MAP_CAN_REST_ELEVATION_2,
 };
 
+static RestModeFlag wmRestMode = RestModeFlag::None;
+static std::unordered_map<int, std::array<int8_t, 4>> wmRestOverrides;
+
 // 0x4BC86C
-static const int gDayPartEncounterFrequencyModifiers[DAY_PART_COUNT] = {
+static const int dayPartEncounterFrequencyModifiers[DAY_PART_COUNT] = {
     40,
     30,
     0,
 };
 
 // 0x4BC878
-static const char* gWorldmapEncDefaultMsg[2] = {
+static const char* worldmapEncDefaultMsg[2] = {
     "You detect something up ahead.",
     "Do you wish to encounter it?",
 };
 
 // 0x4BC880
-static MessageListItem gWorldmapMessageListItem;
+static MessageListItem worldmapMessageListItem;
 
-// 0x50EE44
+// 0x50EE44 aCricket
 static char _aCricket[] = "cricket";
 
-// 0x50EE4C
+// 0x50EE4C aCricket1
 static char _aCricket1[] = "cricket1";
 
-// 0x51DD88
+// 0x51DD88 wmStateStrs
 static const char* wmStateStrs[2] = {
     "off",
     "on"
 };
 
-// 0x51DD90
+// 0x51DD90 wmYesNoStrs
 static const char* wmYesNoStrs[2] = {
     "no",
     "yes",
 };
 
-// 0x51DD98
+// 0x51DD98 wmFreqStrs
 static const char* wmFreqStrs[ENCOUNTER_FREQUENCY_TYPE_COUNT] = {
     "none",
     "rare",
@@ -179,7 +211,7 @@ static const char* wmFreqStrs[ENCOUNTER_FREQUENCY_TYPE_COUNT] = {
     "forced",
 };
 
-// 0x51DDB0
+// 0x51DDB0 wmFillStrs
 static const char* wmFillStrs[SUBTILE_FILL_COUNT] = {
     "no_fill",
     "fill_n",
@@ -192,7 +224,7 @@ static const char* wmFillStrs[SUBTILE_FILL_COUNT] = {
     "fill_se",
 };
 
-// 0x51DDD4
+// 0x51DDD4 wmSceneryStrs
 static const char* wmSceneryStrs[ENCOUNTER_SCENERY_TYPE_COUNT] = {
     "none",
     "light",
@@ -200,16 +232,16 @@ static const char* wmSceneryStrs[ENCOUNTER_SCENERY_TYPE_COUNT] = {
     "heavy",
 };
 
-// 0x51DDE4
+// 0x51DDE4 wmTerrainTypeList
 static Terrain* wmTerrainTypeList = nullptr;
 
-// 0x51DDE8
+// 0x51DDE8 wmMaxTerrainTypes
 static int wmMaxTerrainTypes = 0;
 
-// 0x51DDEC
+// 0x51DDEC wmTileInfoList
 TileInfo* wmTileInfoList = nullptr;
 
-// 0x51DDF0
+// 0x51DDF0 wmMaxTileNum
 int wmMaxTileNum = 0;
 
 // The width of worldmap grid in tiles.
@@ -218,38 +250,40 @@ int wmMaxTileNum = 0;
 // [wmMaxTileNum] / [gWorldmapTilesGridWidth].
 //
 // num_horizontal_tiles
-// 0x51DDF4
+// 0x51DDF4 wmNumHorizontalTiles
 int wmNumHorizontalTiles = 0;
 
-// 0x51DDF8
+// 0x51DDF8 wmAreaInfoList
 CityInfo* wmAreaInfoList = nullptr;
 
-// 0x51DDFC
+// 0x51DDFC wmMaxAreaNum
 int wmMaxAreaNum = 0;
 
-// 0x51DE00
+// 0x51DE00 wmAreaSizeStrs
 static const char* wmAreaSizeStrs[CITY_SIZE_COUNT] = {
     "small",
     "medium",
     "large",
 };
 
-// 0x51DE0C
+// 0x51DE0C wmMapInfoList
 static MapInfo* wmMapInfoList = nullptr;
 
-// 0x51DE10
+// 0x51DE10 wmMaxMapNum
 static int wmMaxMapNum = 0;
 
-// 0x51DE2C
+// 0x51DE2C wmWorldOffsetX
 int wmWorldOffsetX = 0;
 
-// 0x51DE30
+// 0x51DE30 wmWorldOffsetY
 int wmWorldOffsetY = 0;
 
-// 0x51DE34
-unsigned char* circleBlendTable = nullptr;
+// 0x51DE34 circleBlendTable
+Color* circleBlendTable = nullptr;
 
-// 0x51DE3C
+InterfaceFrameId carInterfaceArtFrmId = kDefaultCarInterfaceArtFrmId;
+
+// 0x51DE3C wmEncOpStrs
 static const char* wmEncOpStrs[ENCOUNTER_SITUATION_COUNT] = {
     "nothing",
     "ambush",
@@ -257,7 +291,7 @@ static const char* wmEncOpStrs[ENCOUNTER_SITUATION_COUNT] = {
     "and",
 };
 
-// 0x51DE4C
+// 0x51DE4C wmConditionalOpStrs
 static const char* wmConditionalOpStrs[ENCOUNTER_CONDITIONAL_OPERATOR_COUNT] = {
     "_",
     "==",
@@ -272,7 +306,7 @@ static const char* wmConditionalQualifierStrs[2] = {
     "or",
 };
 
-// 0x51DE6C
+// 0x51DE6C wmFormationStrs
 static const char* wmFormationStrs[ENCOUNTER_FORMATION_TYPE_COUNT] = {
     "surrounding",
     "straight_line",
@@ -299,97 +333,593 @@ static char wmEncounterDescription[512] = "";
 // the prompt entirely and calls mapLoadById itself, so it tests neither.
 static bool wmForceNextEncounter = false;
 
-// 0x51DEA0
+// 0x51DEA0 wmLastRndTime
 unsigned int wmLastRndTime = 0;
 
-// 0x51DEA4
+// 0x51DEA4 wmRndIndex
 static int wmRndIndex = 0;
 
-// 0x51DEA8
+// 0x51DEA8 wmRndCallCount
 static int wmRndCallCount = 0;
 
-// 0x51DEAC
+// 0x51DEAC terrainCounter
 static int _terrainCounter = 1;
 
-// 0x51DEC8
+// 0x51DEC8 wmRemapSfxList
 static char* wmRemapSfxList[2] = {
     _aCricket,
     _aCricket1,
 };
 
-// 0x672DB8
-static int wmRndTileDirs[2];
+// 0x672DB8 wmRndTileDirs
+static Rotation wmRndTileDirs[2];
 
-// 0x672DC0
+// 0x672DC0 wmRndCenterTiles
 static int wmRndCenterTiles[2];
 
-// 0x672DC8
-static int wmRndCenterRotations[2];
+// 0x672DC8 wmRndCenterRotations
+static Rotation wmRndCenterRotations[2];
 
-// 0x672DD0
+// 0x672DD0 wmRndRotOffsets
 static int wmRndRotOffsets[2];
 
 // NOTE: There are no symbols in |mapper2.exe| for the range between |wmGenData|
 // and |wmMsgFile| implying everything in between are fields of the large
 // struct.
 //
-// 0x672E00
+// 0x672E00 wmGenData
+
+bool mousePressed;
+bool gDidMeetFrankHorrigan;
+
 WmGenData wmGenData;
 
 // worldmap.msg
 //
-// 0x672FB0
+// 0x672FB0 wmMsgFile
 MessageList wmMsgFile;
 
-// 0x672FB8
-static int wmFreqValues[6];
+static bool wmSubtileCoordsValid(int x, int y)
+{
+    if (wmNumHorizontalTiles <= 0 || wmMaxTileNum <= 0) {
+        return false;
+    }
 
-// 0x672FD0
+    return x >= 0
+        && x < SUBTILE_GRID_WIDTH * wmNumHorizontalTiles
+        && y >= 0
+        && y < SUBTILE_GRID_HEIGHT * (wmMaxTileNum / wmNumHorizontalTiles);
+}
+
+static int wmSubtileNameOverrideKey(int x, int y)
+{
+    return x + y * (wmNumHorizontalTiles * SUBTILE_GRID_WIDTH);
+}
+
+static const char* wmGetTerrainNameOverride(int x, int y)
+{
+    if (wmTerrainNameOverrides.empty()) {
+        return nullptr;
+    }
+
+    const int key = wmSubtileNameOverrideKey(x, y);
+    auto it = std::find_if(wmTerrainNameOverrides.crbegin(), wmTerrainNameOverrides.crend(),
+        [key](const std::pair<int, std::string>& terrainNameOverride) {
+            return terrainNameOverride.first == key;
+        });
+
+    return it != wmTerrainNameOverrides.crend() ? it->second.c_str() : nullptr;
+}
+
+bool wmTerrainNameIsValidSubtile(int x, int y)
+{
+    return wmSubtileCoordsValid(x, y);
+}
+
+void wmSetTerrainName(int x, int y, const char* name)
+{
+    assert(wmSubtileCoordsValid(x, y));
+    assert(name != nullptr);
+
+    wmTerrainNameOverrides.emplace_back(wmSubtileNameOverrideKey(x, y), name);
+}
+
+const char* wmGetTerrainName(int x, int y)
+{
+    assert(wmSubtileCoordsValid(x, y));
+
+    const char* override = wmGetTerrainNameOverride(x, y);
+    if (override != nullptr) {
+        return override;
+    }
+
+    SubtileInfo* subtile;
+    if (wmFindCurSubTileFromPos(x * WM_SUBTILE_SIZE, y * WM_SUBTILE_SIZE, &subtile) == -1) {
+        return "Error";
+    }
+
+    MessageListItem messageListItem;
+    return getmsg(&wmMsgFile, &messageListItem, 1000 + subtile->terrain);
+}
+
+const char* wmGetCurrentTerrainName()
+{
+    int x = wmGenData.worldPosX / WM_SUBTILE_SIZE;
+    int y = wmGenData.worldPosY / WM_SUBTILE_SIZE;
+    if (!wmSubtileCoordsValid(x, y)) {
+        return "Error";
+    }
+
+    const char* override = wmGetTerrainNameOverride(x, y);
+    if (override != nullptr) {
+        return override;
+    }
+
+    // Walking caches the subtile before moving, which is what sfall's
+    // get_current_terrain_name reads.
+    SubtileInfo* subtile = wmGenData.currentSubtile;
+    if (subtile == nullptr && wmFindCurSubTileFromPos(wmGenData.worldPosX, wmGenData.worldPosY, &subtile) == -1) {
+        return "Error";
+    }
+
+    MessageListItem messageListItem;
+    return getmsg(&wmMsgFile, &messageListItem, 1000 + subtile->terrain);
+}
+
+void wmSetTownTitle(City areaIdx, const char* title)
+{
+    assert(title != nullptr);
+
+    wmTownTitleOverrides[areaIdx] = title;
+}
+
+void wmRemoveTownNames(bool state)
+{
+    if (wmTownNamesHidden == state) {
+        return;
+    }
+
+    wmTownNamesHidden = state;
+    wmInterfaceRefresh();
+}
+
+const char* wmGetTownTitle(City areaIdx)
+{
+    auto it = wmTownTitleOverrides.find(areaIdx);
+    return it != wmTownTitleOverrides.end() ? it->second.c_str() : nullptr;
+}
+
+// 0x672FB8 wmFreqValues
+static int wmFreqValues[ENCOUNTER_FREQUENCY_TYPE_COUNT];
+
+// 0x672FD0 wmRndOriginalCenterTile
 static int wmRndOriginalCenterTile;
 
 // worldmap.txt
 //
-// 0x672FD4
+// 0x672FD4 pConfigCfg
 static Config* pConfigCfg;
 
-// 0x672FF4
+// 0x672FF4 wmEncBaseTypeList
 static Encounter* wmEncBaseTypeList;
 
-// 0x672FF8
+// 0x672FF8 wmSphereData
 CitySizeDescription wmSphereData[CITY_SIZE_COUNT];
 
-// 0x673034
+// 0x673034 wmEncounterTableList
 static EncounterTable* wmEncounterTableList;
 
 // Number of enc_base_types.
 //
-// 0x673038
+// 0x673038 wmMaxEncBaseTypes
 static int wmMaxEncBaseTypes;
 
-// 0x67303C
+// 0x67303C wmMaxEncounterInfoTables
 static int wmMaxEncounterInfoTables;
 
 bool gTownMapHotkeysFix;
-static double gGameTimeIncRemainder = 0.0;
-static int wmForceEncounterMapId = -1;
-static unsigned int wmForceEncounterFlags = 0;
+static double gameTimeIncRemainder = 0.0;
+static Map wmForceEncounterMapId = MAP_INVALID;
+static EncounterFlag wmForceEncounterFlags = ENCOUNTER_FLAG_NONE;
+static bool wmEncounterDetectionEnabled = true;
+static bool worldmapEncounterFix;
+static unsigned int worldmapEncounterRate;
+unsigned int wmEncounterTravelUpdates;
+static int worldmapTravelDelay;
+unsigned int wmLastTravelTick;
+int worldmapTrailMarkers;
+bool worldmapTerrainInfo;
+bool wmTerrainInfoIsVisible;
+TrailMarkerState trailMarkerState = {};
 
-static inline bool cityIsValid(int city)
+extern const Color worldmapTrailMarkerColor = Color(134);
+static const TrailMarkerStyle worldmapTrailMarkerStyles[TRAIL_MARKER_STYLE_COUNT] = {
+    { 1, 2 },
+    { 2, 1 },
+    { 1, 3 },
+    { 1, 2 },
+};
+
+static void wmAddTrailDot(TrailDot* trailDots, int* trailDotCount, int x, int y)
 {
-    return city >= 0 && city < wmMaxAreaNum;
+    if (*trailDotCount < MAX_TRAIL_LENGTH) {
+        trailDots[(*trailDotCount)++] = { x, y };
+    } else {
+        memmove(trailDots, trailDots + 1, sizeof(TrailDot) * (MAX_TRAIL_LENGTH - 1));
+        trailDots[MAX_TRAIL_LENGTH - 1] = { x, y };
+    }
 }
 
-// 0x4BC890
-static void wmSetFlags(int* flagsPtr, int flag, int value)
+static void wmAddTrailMarker(int terrainId, int x, int y)
 {
-    if (value) {
+    int styleIndex = std::clamp(terrainId, 0, TRAIL_MARKER_STYLE_COUNT - 1);
+    const TrailMarkerStyle* style = &(worldmapTrailMarkerStyles[styleIndex]);
+
+    if (!trailMarkerState.hasPattern) {
+        trailMarkerState.hasPattern = true;
+        trailMarkerState.remainingDots = style->length;
+        trailMarkerState.remainingSpacing = style->spacing;
+    } else {
+        trailMarkerState.remainingDots = std::min(trailMarkerState.remainingDots, style->length);
+        trailMarkerState.remainingSpacing = std::min(trailMarkerState.remainingSpacing, style->spacing);
+    }
+
+    if (trailMarkerState.remainingDots <= 0 && trailMarkerState.remainingSpacing > 0) {
+        trailMarkerState.remainingSpacing--;
+        if (trailMarkerState.remainingSpacing == 0) {
+            trailMarkerState.remainingDots = style->length;
+        }
+        return;
+    }
+
+    trailMarkerState.remainingDots--;
+    trailMarkerState.remainingSpacing = style->spacing;
+    wmAddTrailDot(trailMarkerState.dots, &(trailMarkerState.dotCount), x, y);
+}
+
+void wmResetTrailMarkers()
+{
+    trailMarkerState.hasPattern = false;
+    trailMarkerState.dotCount = 0;
+    trailMarkerState.remainingDots = 0;
+    trailMarkerState.remainingSpacing = 0;
+}
+
+bool cityIsValid(int city)
+{
+    return city >= CITY_FIRST && city < wmMaxAreaNum;
+}
+
+// 0x4BC890 wmSetFlags
+static void wmSetFlags(MapFlags* flagsPtr, MapFlags flag, bool set)
+{
+    if (set) {
         *flagsPtr |= flag;
     } else {
         *flagsPtr &= ~flag;
     }
 }
 
-// 0x4BC89C
+// CE: Extracted from wmMapInit to support modular config loading.
+int wmParseMapsConfig(Config* cfg, bool reindex)
+{
+    if (cfg == nullptr) return -1;
+
+    char* str;
+    int num;
+    MapInfo* maps;
+    MapInfo* map;
+
+    Map mapIdx = static_cast<Map>(reindex ? MAP_FIRST : wmMaxMapNum);
+    int loop_safety_counter = 0;
+
+    while (loop_safety_counter < 5000) {
+        char section[40];
+        snprintf(section, sizeof(section), "Map %03d", mapIdx);
+
+        if (!configGetString(cfg, section, "lookup_name", &str)) {
+            break;
+        }
+
+        wmMaxMapNum++;
+
+        maps = (MapInfo*)internal_realloc(wmMapInfoList, sizeof(*wmMapInfoList) * wmMaxMapNum);
+        if (maps == nullptr) {
+            presenter()->errorBox("\nwmConfigInit::Error loading maps!");
+            exit(1);
+        }
+        wmMapInfoList = maps;
+
+        map = &(maps[wmMaxMapNum - 1]);
+        wmMapSlotInit(map);
+
+        strncpy(map->lookupName, str, 40);
+
+        if (!configGetString(cfg, section, "map_name", &str)) {
+            presenter()->errorBox("\nwmConfigInit::Error loading maps!");
+            exit(1);
+        }
+
+        strncpy(map->mapFileName, str, sizeof(map->mapFileName) - 1);
+        map->mapFileName[sizeof(map->mapFileName) - 1] = '\0';
+        compat_strlwr(map->mapFileName);
+
+        if (configGetString(cfg, section, "music", &str)) {
+            strncpy(map->music, str, 40);
+        }
+
+        if (configGetString(cfg, section, "ambient_sfx", &str)) {
+            while (str != nullptr) {
+                if (map->ambientSoundEffectsLength >= MAP_AMBIENT_SOUND_EFFECTS_CAPACITY) {
+                    debugPrint("\nwmParseMapsConfig::Error reading ambient sfx.  Too many!  Str: %s, MapIdx: %d", map->lookupName, mapIdx);
+                    break;
+                }
+
+                MapAmbientSoundEffectInfo* sfx = &(map->ambientSoundEffects[map->ambientSoundEffectsLength]);
+                if (strParseKeyValue(&str, sfx->name, &(sfx->chance), ":") == -1) {
+                    return -1;
+                }
+
+                map->ambientSoundEffectsLength++;
+
+                if (str != nullptr && *str == '\0') {
+                    str = nullptr;
+                }
+            }
+        }
+
+        if (configGetString(cfg, section, "saved", &str)) {
+            if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
+                return -1;
+            }
+
+            // NOTE: Uninline.
+            wmSetFlags(&(map->flags), MAP_SAVED, num);
+        }
+
+        if (configGetString(cfg, section, "dead_bodies_age", &str)) {
+            if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
+                return -1;
+            }
+
+            // NOTE: Uninline.
+            wmSetFlags(&(map->flags), MAP_DEAD_BODIES_AGE, num);
+        }
+
+        if (configGetString(cfg, section, "can_rest_here", &str)) {
+            if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
+                return -1;
+            }
+
+            // NOTE: Uninline.
+            wmSetFlags(&(map->flags), MAP_CAN_REST_ELEVATION_0, num);
+
+            if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
+                return -1;
+            }
+
+            // NOTE: Uninline.
+            wmSetFlags(&(map->flags), MAP_CAN_REST_ELEVATION_1, num);
+
+            if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
+                return -1;
+            }
+
+            // NOTE: Uninline.
+            wmSetFlags(&(map->flags), MAP_CAN_REST_ELEVATION_2, num);
+        }
+
+        if (configGetString(cfg, section, "pipboy_active", &str)) {
+            if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
+                return -1;
+            }
+
+            // NOTE: Uninline.
+            wmSetFlags(&(map->flags), MAP_PIPBOY_ACTIVE, num);
+        }
+
+        // SFALL: Pip-boy automaps patch.
+        if (configGetString(cfg, section, "automap", &str)) {
+            if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
+                return -1;
+            }
+
+            // automap has a fixed capacity of 160
+            // TODO: exapand capacity, introduce external sources support to automap
+            if (!reindex) automapSetDisplayMap(mapIdx, num);
+        }
+
+        if (configGetString(cfg, section, "random_start_point_0", &str)) {
+            int rspIndex = 0;
+            while (str != nullptr) {
+                while (*str != '\0') {
+                    if (map->startPointsLength >= MAP_STARTING_POINTS_CAPACITY) {
+                        break;
+                    }
+
+                    MapStartPointInfo* rsp = &(map->startPoints[map->startPointsLength]);
+
+                    // NOTE: Uninline.
+                    wmRStartSlotInit(rsp);
+
+                    strParseEnumWithKey<MapElevation>(&str, "elev", &(rsp->elevation), ":");
+                    strParseIntWithKey(&str, "tile_num", &(rsp->tile), ":");
+
+                    map->startPointsLength++;
+                }
+
+                char key[40];
+                snprintf(key, sizeof(key), "random_start_point_%1d", ++rspIndex);
+
+                if (!configGetString(cfg, section, key, &str)) {
+                    str = nullptr;
+                }
+            }
+        }
+
+        mapIdx++;
+        loop_safety_counter++;
+    }
+
+    return 0;
+}
+
+// CE: Extracted from wmAreaInit to support modular config loading.
+int wmParseAreasConfig(Config* cfg, bool reindex)
+{
+    if (cfg == nullptr) return -1;
+
+    char section[40];
+    char key[40];
+    char* str;
+    CityInfo* cities;
+    CityInfo* city;
+    EntranceInfo* entrance;
+
+    City area_idx = static_cast<City>(reindex ? CITY_FIRST : wmMaxAreaNum);
+    InterfaceFrameId frameId;
+
+    int loop_safety_counter = 0;
+
+    while (loop_safety_counter < 5000) {
+        snprintf(section, sizeof(section), "Area %02d", area_idx);
+        if (!configGetEnum<InterfaceFrameId>(cfg, section, "townmap_art_idx", &frameId)) {
+            break;
+        }
+
+        wmMaxAreaNum++;
+
+        cities = (CityInfo*)internal_realloc(wmAreaInfoList, sizeof(CityInfo) * wmMaxAreaNum);
+        if (cities == nullptr) {
+            presenter()->errorBox("\nwmConfigInit::Error loading areas!");
+            exit(1);
+        }
+        wmAreaInfoList = cities;
+
+        city = &(cities[wmMaxAreaNum - 1]);
+
+        // NOTE: Uninline.
+        wmAreaSlotInit(city);
+
+        city->areaId = City(wmMaxAreaNum - 1);
+
+        InterfaceFrmId frmId = InterfaceFrameId::Invalid;
+        if (frameId != InterfaceFrameId::Invalid) {
+            frmId = frameId;
+        }
+
+        city->mapFid = frmId.fid();
+
+        frmId = InterfaceFrameId::Invalid;
+        if (configGetEnum<InterfaceFrameId>(cfg, section, "townmap_label_art_idx", &frameId)) {
+            if (frameId != InterfaceFrameId::Invalid) {
+                frmId = frameId;
+            }
+
+            city->labelFid = frmId.fid();
+        }
+
+        if (!configGetString(cfg, section, "area_name", &str)) {
+            presenter()->errorBox("\nwmConfigInit::Error loading areas!");
+            exit(1);
+        }
+
+        strncpy(city->name, str, 40);
+
+        if (!configGetString(cfg, section, "world_pos", &str)) {
+            presenter()->errorBox("\nwmConfigInit::Error loading areas!");
+            exit(1);
+        }
+
+        if (strParseInt(&str, &(city->x)) == -1) {
+            return -1;
+        }
+
+        if (strParseInt(&str, &(city->y)) == -1) {
+            return -1;
+        }
+
+        if (!configGetString(cfg, section, "start_state", &str)) {
+            presenter()->errorBox("\nwmConfigInit::Error loading areas!");
+            exit(1);
+        }
+
+        if (strParseStrFromListEnum<CityState>(&str, &(city->state), wmStateStrs, 2) == -1) {
+            return -1;
+        }
+
+        if (configGetString(cfg, section, "lock_state", &str)) {
+            if (strParseStrFromListEnum<LockState>(&str, &(city->lockState), wmStateStrs, LOCK_STATE_COUNT) == -1) {
+                return -1;
+            }
+        }
+
+        if (!configGetString(cfg, section, "size", &str)) {
+            presenter()->errorBox("\nwmConfigInit::Error loading areas!");
+            exit(1);
+        }
+
+        if (strParseStrFromListEnum<CitySize>(&str, &(city->size), wmAreaSizeStrs, CITY_SIZE_COUNT) == -1) {
+            return -1;
+        }
+
+        while (city->entrancesLength < ENTRANCE_LIST_CAPACITY) {
+            snprintf(key, sizeof(key), "entrance_%d", city->entrancesLength);
+
+            if (!configGetString(cfg, section, key, &str)) {
+                break;
+            }
+
+            entrance = &(city->entrances[city->entrancesLength]);
+
+            // NOTE: Uninline.
+            wmEntranceSlotInit(entrance);
+
+            if (strParseStrFromList(&str, &(entrance->state), wmStateStrs, 2) == -1) {
+                return -1;
+            }
+
+            if (strParseInt(&str, &(entrance->x)) == -1) {
+                return -1;
+            }
+
+            if (strParseInt(&str, &(entrance->y)) == -1) {
+                return -1;
+            }
+
+            if (strParseStrFromFuncEnum<Map>(&str, &(entrance->map), &wmParseFindMapIdxMatch) == -1) {
+                return -1;
+            }
+
+            if (strParseEnum<MapElevation>(&str, &(entrance->elevation)) == -1) {
+                return -1;
+            }
+
+            if (strParseInt(&str, &(entrance->tile)) == -1) {
+                return -1;
+            }
+
+            if (strParseEnum<Rotation>(&str, &(entrance->rotation)) == -1) {
+                return -1;
+            }
+
+            city->entrancesLength++;
+        }
+
+        area_idx++;
+        loop_safety_counter++;
+    }
+
+    // SFALL: CitiesLimitFix (always on)
+    /*if (wmMaxAreaNum != CITY_COUNT) {
+        showMesageBox("\nwmAreaInit::Error loading Cities!");
+        exit(1);
+    }*/
+
+    return 0;
+}
+
+// 0x4BC89C wmWorldMap_init
 int wmWorldMap_init()
 {
     char path[COMPAT_MAX_PATH];
@@ -402,7 +932,7 @@ int wmWorldMap_init()
         return -1;
     }
 
-    snprintf(path, sizeof(path), "%s%s", asc_5186C8, "worldmap.msg");
+    snprintf(path, sizeof(path), "%s%s", gGameMsgPath, "worldmap.msg");
 
     if (!messageListLoad(&wmMsgFile, path)) {
         return -1;
@@ -412,24 +942,39 @@ int wmWorldMap_init()
         return -1;
     }
 
-    wmGenData.viewportMaxX = WM_TILE_WIDTH * wmNumHorizontalTiles - WM_VIEW_WIDTH;
-    wmGenData.viewportMaxY = WM_TILE_HEIGHT * (wmMaxTileNum / wmNumHorizontalTiles) - WM_VIEW_HEIGHT;
-    circleBlendTable = _getColorBlendTable(_colorTable[992]);
+    wmGenDataClampWorldPosToBounds();
+
+    wmUpdateViewportBounds();
+    wmSetStartWorldView();
+    circleBlendTable = _getColorBlendTable(COLOR_GREEN);
 
     wmMarkSubTileRadiusVisited(wmGenData.worldPosX, wmGenData.worldPosY);
     wmWorldMapSaveTempData();
 
     // SFALL
-    gTownMapHotkeysFix = true;
-    configGetBool(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_TOWN_MAP_HOTKEYS_FIX_KEY, &gTownMapHotkeysFix);
+    configGetBool(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "town_map_hotkeys_fix", &gTownMapHotkeysFix, true);
+    configGetBool(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "encounter_fix", &worldmapEncounterFix, false);
+    int encounterRate;
+    configGetInt(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "encounter_rate", &encounterRate, 5);
+    worldmapEncounterRate = static_cast<unsigned int>(encounterRate);
+    configGetInt(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "travel_delay", &worldmapTravelDelay, 0);
+    worldmapTravelDelay = std::clamp(worldmapTravelDelay, 0, 150);
+    configGetInt(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "trail_markers", &worldmapTrailMarkers, 0);
+    configGetBool(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "terrain_info", &worldmapTerrainInfo, false);
 
     // CE: City size fids should be initialized during startup. They are used
     // during |wmTeleportToArea| to calculate worldmap position when jumping
     // from Temple to Arroyo - before giving a chance to |wmInterfaceInit| to
     // initialize it.
-    for (int citySize = 0; citySize < CITY_SIZE_COUNT; citySize++) {
+    constexpr InterfaceFrmId kWorldSphereOverlayFrmIds[CITY_SIZE_COUNT] = {
+        InterfaceFrameId::WorldSphereOverlay0,
+        InterfaceFrameId::WorldSphereOverlay1,
+        InterfaceFrameId::WorldSphereOverlay2,
+    };
+
+    for (CitySize citySize = CITY_SIZE_FIRST; citySize < CITY_SIZE_COUNT; citySize++) {
         CitySizeDescription* citySizeDescription = &(wmSphereData[citySize]);
-        citySizeDescription->fid = buildFid(OBJ_TYPE_INTERFACE, 336 + citySize, 0, 0, 0);
+        citySizeDescription->fid = kWorldSphereOverlayFrmIds[citySize].fid();
     }
 
     messageListRepositorySetStandardMessageList(STANDARD_MESSAGE_LIST_WORLDMAP, &wmMsgFile);
@@ -437,13 +982,13 @@ int wmWorldMap_init()
     return 0;
 }
 
-// 0x4BC984
+// 0x4BC984 wmGenDataInit
 static int wmGenDataInit()
 {
-    wmGenData.didMeetFrankHorrigan = false;
-    wmGenData.currentAreaId = -1;
-    wmGenData.worldPosX = 173;
-    wmGenData.worldPosY = 122;
+    worldmapLayout = {};
+    gDidMeetFrankHorrigan = false;
+    wmGenData.currentAreaId = CITY_INVALID;
+    wmGenDataSetStartWorldPos();
     wmGenData.currentSubtile = nullptr;
     wmGenData.dword_672E18 = 0;
     wmGenData.isWalking = false;
@@ -457,20 +1002,20 @@ static int wmGenDataInit()
     wmGenData.walkWorldPosMainAxisStepY = 0;
     wmGenData.walkWorldPosCrossAxisStepY = 0;
     wmGenData.encounterIconIsVisible = false;
-    wmGenData.encounterMapId = -1;
+    wmGenData.encounterMapId = MAP_INVALID;
     wmGenData.encounterTableId = -1;
     wmGenData.encounterEntryId = -1;
     wmGenData.encounterCursorId = -1;
     wmGenData.oldWorldPosX = 0;
     wmGenData.oldWorldPosY = 0;
     wmGenData.isInCar = false;
-    wmGenData.currentCarAreaId = -1;
+    wmGenData.currentCarAreaId = CITY_INVALID;
     wmGenData.carFuel = CAR_FUEL_MAX;
     wmGenData.carImageFrmHandle = INVALID_CACHE_ENTRY;
     wmGenData.carImageFrmWidth = 0;
     wmGenData.carImageFrmHeight = 0;
     wmGenData.carImageCurrentFrameIndex = 0;
-    wmGenData.mousePressed = false;
+    mousePressed = false;
     wmGenData.walkWorldPosCrossAxisStepX = 0;
     wmGenData.carImageFrm = nullptr;
 
@@ -485,16 +1030,25 @@ static int wmGenDataInit()
     wmGenData.tabsScrollingDelta = 0;
     wmGenData.viewportMaxX = 0;
 
-    wmForceEncounterMapId = -1;
-    wmForceEncounterFlags = 0;
+    wmForceEncounterMapId = MAP_INVALID;
+    wmForceEncounterFlags = ENCOUNTER_FLAG_NONE;
+    wmEncounterDetectionEnabled = true;
+    wmTerrainNameOverrides.clear();
+    wmResetTrailMarkers();
+    wmTownTitleOverrides.clear();
+    wmTownNamesHidden = false;
+    carInterfaceArtFrmId = kDefaultCarInterfaceArtFrmId;
+    wmRestMode = RestModeFlag::None;
+    wmRestOverrides.clear();
 
     return 0;
 }
 
-// 0x4BCBFC
+// 0x4BCBFC wmGenDataReset
 static int wmGenDataReset()
 {
-    wmGenData.didMeetFrankHorrigan = false;
+    gDidMeetFrankHorrigan = false;
+    wmEncounterTravelUpdates = 0;
     wmGenData.currentSubtile = nullptr;
     wmGenData.dword_672E18 = 0;
     wmGenData.isWalking = false;
@@ -506,17 +1060,17 @@ static int wmGenDataReset()
     wmGenData.walkWorldPosMainAxisStepY = 0;
     wmGenData.walkWorldPosCrossAxisStepY = 0;
     wmGenData.encounterIconIsVisible = false;
-    wmGenData.mousePressed = false;
-    wmGenData.currentAreaId = -1;
-    wmGenData.worldPosX = 173;
-    wmGenData.worldPosY = 122;
+    mousePressed = false;
+    wmGenData.currentAreaId = CITY_INVALID;
+    wmGenDataSetStartWorldPos();
+    wmGenDataClampWorldPosToBounds();
     wmGenData.walkDestinationX = -1;
     wmGenData.walkDestinationY = -1;
-    wmGenData.encounterMapId = -1;
+    wmGenData.encounterMapId = MAP_INVALID;
     wmGenData.encounterTableId = -1;
     wmGenData.encounterEntryId = -1;
     wmGenData.encounterCursorId = -1;
-    wmGenData.currentCarAreaId = -1;
+    wmGenData.currentCarAreaId = CITY_INVALID;
     wmGenData.carFuel = CAR_FUEL_MAX;
     wmGenData.carImageFrmHandle = INVALID_CACHE_ENTRY;
     wmGenData.dialFrmHandle = INVALID_CACHE_ENTRY;
@@ -538,15 +1092,99 @@ static int wmGenDataReset()
 
     wmMarkSubTileRadiusVisited(wmGenData.worldPosX, wmGenData.worldPosY);
 
-    wmForceEncounterMapId = -1;
-    wmForceEncounterFlags = 0;
+    wmForceEncounterMapId = MAP_INVALID;
+    wmForceEncounterFlags = ENCOUNTER_FLAG_NONE;
+    wmEncounterDetectionEnabled = true;
+    wmTerrainNameOverrides.clear();
+    wmResetTrailMarkers();
+    carInterfaceArtFrmId = kDefaultCarInterfaceArtFrmId;
+    wmRestMode = RestModeFlag::None;
+    wmRestOverrides.clear();
 
     return 0;
 }
 
-// 0x4BCE00
+static void wmGenDataSetStartWorldPos()
+{
+    wmGenData.worldPosX = 173;
+    wmGenData.worldPosY = 122;
+
+    int value;
+    if (wmGetStartWorldMapConfigValue("worldmap_x", &value)) {
+        wmGenData.worldPosX = value;
+    }
+
+    if (wmGetStartWorldMapConfigValue("worldmap_y", &value)) {
+        wmGenData.worldPosY = value;
+    }
+}
+
+static bool wmGetStartWorldMapConfigValue(const char* key, int* valuePtr)
+{
+    assert(key != nullptr);
+    assert(valuePtr != nullptr);
+
+    int value;
+    if (!configGetInt(&gContentConfig, CONTENT_CONFIG_START_SECTION, key, &value)) {
+        return false;
+    }
+
+    if (value == -1) {
+        return false;
+    }
+
+    *valuePtr = std::max(value, 0);
+    return true;
+}
+
+static void wmGenDataClampWorldPosToBounds()
+{
+    if (wmNumHorizontalTiles <= 0 || wmMaxTileNum <= 0) {
+        return;
+    }
+
+    int worldMaxX = WM_TILE_WIDTH * wmNumHorizontalTiles;
+    int worldMaxY = WM_TILE_HEIGHT * (wmMaxTileNum / wmNumHorizontalTiles);
+    if (worldMaxX <= 0 || worldMaxY <= 0) {
+        return;
+    }
+
+    wmGenData.worldPosX = std::clamp(wmGenData.worldPosX, 0, worldMaxX - 1);
+    wmGenData.worldPosY = std::clamp(wmGenData.worldPosY, 0, worldMaxY - 1);
+}
+
+void wmUpdateViewportBounds()
+{
+    int columns = std::max(wmNumHorizontalTiles, 1);
+    wmGenData.viewportMaxX = std::max(0, WM_TILE_WIDTH * wmNumHorizontalTiles - worldmapLayout.viewWidth());
+    wmGenData.viewportMaxY = std::max(0, WM_TILE_HEIGHT * (wmMaxTileNum / columns) - worldmapLayout.viewHeight());
+    wmWorldOffsetX = std::clamp(wmWorldOffsetX, 0, wmGenData.viewportMaxX);
+    wmWorldOffsetY = std::clamp(wmWorldOffsetY, 0, wmGenData.viewportMaxY);
+}
+
+static void wmSetStartWorldView()
+{
+    wmWorldOffsetX = 0;
+    wmWorldOffsetY = 0;
+
+    int value;
+    if (wmGetStartWorldMapConfigValue("worldmap_view_x", &value)) {
+        wmWorldOffsetX = std::clamp(value, 0, std::max(wmGenData.viewportMaxX, 0));
+    }
+
+    if (wmGetStartWorldMapConfigValue("worldmap_view_y", &value)) {
+        wmWorldOffsetY = std::clamp(value, 0, std::max(wmGenData.viewportMaxY, 0));
+    }
+}
+
+// 0x4BCE00 wmWorldMap_exit
 void wmWorldMap_exit()
 {
+    wmTerrainNameOverrides.clear();
+    wmRestOverrides.clear();
+    wmTownTitleOverrides.clear();
+    wmResetTerrainInfo();
+
     if (wmTerrainTypeList != nullptr) {
         internal_free(wmTerrainTypeList);
         wmTerrainTypeList = nullptr;
@@ -588,7 +1226,7 @@ void wmWorldMap_exit()
     wmMaxMapNum = 0;
 
     if (circleBlendTable != nullptr) {
-        _freeColorBlendTable(_colorTable[992]);
+        _freeColorBlendTable(COLOR_GREEN);
         circleBlendTable = nullptr;
     }
 
@@ -596,22 +1234,26 @@ void wmWorldMap_exit()
     messageListFree(&wmMsgFile);
 }
 
-// 0x4BCEF8
+// 0x4BCEF8 wmWorldMap_reset
 int wmWorldMap_reset()
 {
+    worldmapLayout = {};
+    wmUpdateViewportBounds();
     wmWorldOffsetX = 0;
     wmWorldOffsetY = 0;
+    wmResetTerrainInfo();
 
     // CE: Fix Pathfinder perk.
-    gGameTimeIncRemainder = 0.0;
+    gameTimeIncRemainder = 0.0;
 
     wmWorldMapLoadTempData();
-    wmMarkAllSubTiles(0);
+    wmSetStartWorldView();
+    wmMarkAllSubTiles(SUBTILE_STATE_UNKNOWN);
 
     return wmGenDataReset();
 }
 
-// 0x4BCF28
+// 0x4BCF28 wmWorldMap_save
 int wmWorldMap_save(File* stream)
 {
     int i;
@@ -620,25 +1262,25 @@ int wmWorldMap_save(File* stream)
     EncounterTable* encounter_table;
     EncounterTableEntry* encounter_entry;
 
-    if (fileWriteBool(stream, wmGenData.didMeetFrankHorrigan) == -1) return -1;
-    if (fileWriteInt32(stream, wmGenData.currentAreaId) == -1) return -1;
+    if (fileWriteBool(stream, gDidMeetFrankHorrigan) == -1) return -1;
+    if (fileWriteInt32Enum<City>(stream, wmGenData.currentAreaId) == -1) return -1;
     if (fileWriteInt32(stream, wmGenData.worldPosX) == -1) return -1;
     if (fileWriteInt32(stream, wmGenData.worldPosY) == -1) return -1;
     if (fileWriteBool(stream, wmGenData.encounterIconIsVisible) == -1) return -1;
-    if (fileWriteInt32(stream, wmGenData.encounterMapId) == -1) return -1;
+    if (fileWriteInt32Enum<Map>(stream, wmGenData.encounterMapId) == -1) return -1;
     if (fileWriteInt32(stream, wmGenData.encounterTableId) == -1) return -1;
     if (fileWriteInt32(stream, wmGenData.encounterEntryId) == -1) return -1;
     if (fileWriteBool(stream, wmGenData.isInCar) == -1) return -1;
-    if (fileWriteInt32(stream, wmGenData.currentCarAreaId) == -1) return -1;
+    if (fileWriteInt32Enum<City>(stream, wmGenData.currentCarAreaId) == -1) return -1;
     if (fileWriteInt32(stream, wmGenData.carFuel) == -1) return -1;
     if (fileWriteInt32(stream, wmMaxAreaNum) == -1) return -1;
 
-    for (int areaIdx = 0; areaIdx < wmMaxAreaNum; areaIdx++) {
+    for (City areaIdx = CITY_FIRST; areaIdx < wmMaxAreaNum; areaIdx++) {
         CityInfo* cityInfo = &(wmAreaInfoList[areaIdx]);
         if (fileWriteInt32(stream, cityInfo->x) == -1) return -1;
         if (fileWriteInt32(stream, cityInfo->y) == -1) return -1;
-        if (fileWriteInt32(stream, cityInfo->state) == -1) return -1;
-        if (fileWriteInt32(stream, cityInfo->visitedState) == -1) return -1;
+        if (fileWriteInt32Enum<CityState>(stream, cityInfo->state) == -1) return -1;
+        if (fileWriteInt32Enum<VisitedState>(stream, cityInfo->visitedState) == -1) return -1;
         if (fileWriteInt32(stream, cityInfo->entrancesLength) == -1) return -1;
 
         for (int entranceIdx = 0; entranceIdx < cityInfo->entrancesLength; entranceIdx++) {
@@ -657,7 +1299,7 @@ int wmWorldMap_save(File* stream)
             for (int row = 0; row < SUBTILE_GRID_WIDTH; row++) {
                 SubtileInfo* subtile = &(tileInfo->subtiles[column][row]);
 
-                if (fileWriteInt32(stream, subtile->state) == -1) return -1;
+                if (fileWriteInt32Enum<SubtileState>(stream, subtile->state) == -1) return -1;
             }
         }
     }
@@ -694,31 +1336,50 @@ int wmWorldMap_save(File* stream)
     return 0;
 }
 
-// 0x4BD28C
+// 0x4BD28C wmWorldMap_load
 int wmWorldMap_load(File* stream)
 {
-    if (fileReadBool(stream, &(wmGenData.didMeetFrankHorrigan)) == -1) return -1;
-    if (fileReadInt32(stream, &(wmGenData.currentAreaId)) == -1) return -1;
+    worldmapLayout = {};
+    wmUpdateViewportBounds();
+    wmResetTrailMarkers();
+    wmResetTerrainInfo();
+
+    if (fileReadBool(stream, &gDidMeetFrankHorrigan) == -1) return -1;
+    if (fileReadInt32Enum<City>(stream, &(wmGenData.currentAreaId)) == -1) return -1;
     if (fileReadInt32(stream, &(wmGenData.worldPosX)) == -1) return -1;
     if (fileReadInt32(stream, &(wmGenData.worldPosY)) == -1) return -1;
     if (fileReadBool(stream, &(wmGenData.encounterIconIsVisible)) == -1) return -1;
-    if (fileReadInt32(stream, &(wmGenData.encounterMapId)) == -1) return -1;
+    if (fileReadInt32Enum<Map>(stream, &(wmGenData.encounterMapId)) == -1) return -1;
     if (fileReadInt32(stream, &(wmGenData.encounterTableId)) == -1) return -1;
     if (fileReadInt32(stream, &(wmGenData.encounterEntryId)) == -1) return -1;
     if (fileReadBool(stream, &(wmGenData.isInCar)) == -1) return -1;
-    if (fileReadInt32(stream, &(wmGenData.currentCarAreaId)) == -1) return -1;
+    if (fileReadInt32Enum<City>(stream, &(wmGenData.currentCarAreaId)) == -1) return -1;
     if (fileReadInt32(stream, &(wmGenData.carFuel)) == -1) return -1;
 
     int numCities;
     if (fileReadInt32(stream, &numCities) == -1) return -1;
 
-    for (int areaIdx = 0; areaIdx < numCities; areaIdx++) {
-        CityInfo* city = &(wmAreaInfoList[areaIdx]);
+    if (numCities != wmMaxAreaNum) {
+        debugPrint("WorldMap Error: number of cities %d in the save file is different from "
+                   "the number of cities %d in the worldmap.txt file.",
+            numCities, wmMaxAreaNum);
+    }
+
+    for (City areaIdx = CITY_FIRST; areaIdx < numCities; areaIdx++) {
+        CityInfo* city = nullptr;
+        CityInfo dummyCity = {};
+
+        if (areaIdx < wmMaxAreaNum) {
+            city = &(wmAreaInfoList[areaIdx]);
+        } else {
+            debugPrint("[WARNING] Reading extra city info [%d] into empty buffer\n", areaIdx);
+            city = &dummyCity;
+        }
 
         if (fileReadInt32(stream, &(city->x)) == -1) return -1;
         if (fileReadInt32(stream, &(city->y)) == -1) return -1;
-        if (fileReadInt32(stream, &(city->state)) == -1) return -1;
-        if (fileReadInt32(stream, &(city->visitedState)) == -1) return -1;
+        if (fileReadInt32Enum<CityState>(stream, &(city->state)) == -1) return -1;
+        if (fileReadInt32Enum<VisitedState>(stream, &(city->visitedState)) == -1) return -1;
 
         int entranceCount;
         if (fileReadInt32(stream, &(entranceCount)) == -1) {
@@ -726,7 +1387,15 @@ int wmWorldMap_load(File* stream)
         }
 
         for (int entranceIdx = 0; entranceIdx < entranceCount; entranceIdx++) {
-            EntranceInfo* entrance = &(city->entrances[entranceIdx]);
+            EntranceInfo* entrance = nullptr;
+            EntranceInfo dummyEntrance = {};
+
+            if (areaIdx < wmMaxAreaNum && entranceIdx < ENTRANCE_LIST_CAPACITY) {
+                entrance = &(city->entrances[entranceIdx]);
+            } else {
+                debugPrint("[WARNING] Reading extra entrance info [%d] into empty buffer\n", entranceIdx);
+                entrance = &dummyEntrance;
+            }
 
             if (fileReadInt32(stream, &(entrance->state)) == -1) {
                 return -1;
@@ -747,7 +1416,7 @@ int wmWorldMap_load(File* stream)
             for (int row = 0; row < SUBTILE_GRID_WIDTH; row++) {
                 SubtileInfo* subtile = &(tile->subtiles[column][row]);
 
-                if (fileReadInt32(stream, &(subtile->state)) == -1) return -1;
+                if (fileReadInt32Enum<SubtileState>(stream, &(subtile->state)) == -1) return -1;
             }
         }
     }
@@ -773,7 +1442,7 @@ int wmWorldMap_load(File* stream)
     return 0;
 }
 
-// 0x4BD678
+// 0x4BD678 wmWorldMapSaveTempData
 static int wmWorldMapSaveTempData()
 {
     File* stream = fileOpen("worldmap.dat", "wb");
@@ -791,7 +1460,7 @@ static int wmWorldMapSaveTempData()
     return rc;
 }
 
-// 0x4BD6B4
+// 0x4BD6B4 wmWorldMapLoadTempData
 static int wmWorldMapLoadTempData()
 {
     File* stream = fileOpen("worldmap.dat", "rb");
@@ -809,44 +1478,44 @@ static int wmWorldMapLoadTempData()
     return rc;
 }
 
-// 0x4BD6F0
+// 0x4BD6F0 wmConfigInit
 static int wmConfigInit()
 {
     if (wmAreaInit() == -1) {
         return -1;
     }
 
-    Config config;
-    if (!configInit(&config)) {
+    ScopedConfig config;
+    if (!config) {
         return -1;
     }
 
-    if (configRead(&config, "data\\worldmap.txt", true)) {
+    if (configRead(config.get(), "data\\worldmap.txt", true)) {
         for (int index = 0; index < ENCOUNTER_FREQUENCY_TYPE_COUNT; index++) {
-            if (!configGetInt(&config, "data", wmFreqStrs[index], &(wmFreqValues[index]))) {
+            if (!configGetInt(config.get(), "data", wmFreqStrs[index], &(wmFreqValues[index]))) {
                 break;
             }
         }
 
         char* terrainTypes;
-        configGetString(&config, "data", "terrain_types", &terrainTypes);
-        wmParseTerrainTypes(&config, terrainTypes);
+        configGetString(config.get(), "data", "terrain_types", &terrainTypes);
+        wmParseTerrainTypes(config.get(), terrainTypes);
 
         for (int index = 0;; index++) {
             char section[40];
             snprintf(section, sizeof(section), "Encounter Table %d", index);
 
             char* lookupName;
-            if (!configGetString(&config, section, "lookup_name", &lookupName)) {
+            if (!configGetString(config.get(), section, "lookup_name", &lookupName)) {
                 break;
             }
 
-            if (wmReadEncounterType(&config, lookupName, section) == -1) {
+            if (wmReadEncounterType(config.get(), lookupName, section) == -1) {
                 return -1;
             }
         }
 
-        if (!configGetInt(&config, "Tile Data", "num_horizontal_tiles", &wmNumHorizontalTiles)) {
+        if (!configGetInt(config.get(), "Tile Data", "num_horizontal_tiles", &wmNumHorizontalTiles)) {
             presenter()->errorBox("\nwmConfigInit::Error loading tile data!");
             return -1;
         }
@@ -855,8 +1524,8 @@ static int wmConfigInit()
             char section[40];
             snprintf(section, sizeof(section), "Tile %d", tileIndex);
 
-            int artIndex;
-            if (!configGetInt(&config, section, "art_idx", &artIndex)) {
+            InterfaceFrameId artIndex;
+            if (!configGetEnum<InterfaceFrameId>(config.get(), section, "art_idx", &artIndex)) {
                 break;
             }
 
@@ -875,15 +1544,15 @@ static int wmConfigInit()
             // NOTE: Uninline.
             wmTileSlotInit(tile);
 
-            tile->fid = buildFid(OBJ_TYPE_INTERFACE, artIndex, 0, 0, 0);
+            tile->fid = FrmId(artIndex).fid();
 
             int encounterDifficulty;
-            if (configGetInt(&config, section, "encounter_difficulty", &encounterDifficulty)) {
+            if (configGetInt(config.get(), section, "encounter_difficulty", &encounterDifficulty)) {
                 tile->encounterDifficultyModifier = encounterDifficulty;
             }
 
             char* walkMaskName;
-            if (configGetString(&config, section, "walk_mask_name", &walkMaskName)) {
+            if (configGetString(config.get(), section, "walk_mask_name", &walkMaskName)) {
                 strncpy(tile->walkMaskName, walkMaskName, TILE_WALK_MASK_NAME_SIZE);
             }
 
@@ -893,7 +1562,7 @@ static int wmConfigInit()
                     snprintf(key, sizeof(key), "%d_%d", row, column);
 
                     char* subtileProps;
-                    if (!configGetString(&config, section, key, &subtileProps)) {
+                    if (!configGetString(config.get(), section, key, &subtileProps)) {
                         presenter()->errorBox("\nwmConfigInit::Error loading tiles!");
                         exit(1);
                     }
@@ -907,12 +1576,10 @@ static int wmConfigInit()
         }
     }
 
-    configFree(&config);
-
     return 0;
 }
 
-// 0x4BD9F0
+// 0x4BD9F0 wmReadEncounterType
 static int wmReadEncounterType(Config* config, char* lookupName, char* sectionKey)
 {
     wmMaxEncounterInfoTables++;
@@ -940,7 +1607,7 @@ static int wmReadEncounterType(Config* config, char* lookupName, char* sectionKe
                 break;
             }
 
-            if (strParseStrFromFunc(&str, &(encounterTable->maps[encounterTable->mapsLength]), wmParseFindMapIdxMatch) == -1) {
+            if (strParseStrFromFuncEnum<Map>(&str, &(encounterTable->maps[encounterTable->mapsLength]), wmParseFindMapIdxMatch) == -1) {
                 break;
             }
 
@@ -974,7 +1641,7 @@ static int wmReadEncounterType(Config* config, char* lookupName, char* sectionKe
     return 0;
 }
 
-// 0x4BDB64
+// 0x4BDB64 wmParseEncounterTableIndex
 static int wmParseEncounterTableIndex(EncounterTableEntry* encounterTableEntry, char* string)
 {
     // NOTE: Uninline.
@@ -1005,7 +1672,7 @@ static int wmParseEncounterTableIndex(EncounterTableEntry* encounterTableEntry, 
             char* pch = strstr(string, "map:");
             if (pch != nullptr) {
                 string = pch + 4;
-                strParseStrFromFunc(&string, &(encounterTableEntry->map), wmParseFindMapIdxMatch);
+                strParseStrFromFuncEnum<Map>(&string, &(encounterTableEntry->map), wmParseFindMapIdxMatch);
             }
         }
 
@@ -1017,7 +1684,7 @@ static int wmParseEncounterTableIndex(EncounterTableEntry* encounterTableEntry, 
             char* pch = strstr(string, "scenery:");
             if (pch != nullptr) {
                 string = pch + 8;
-                strParseStrFromList(&string, &(encounterTableEntry->scenery), wmSceneryStrs, ENCOUNTER_SCENERY_TYPE_COUNT);
+                strParseStrFromListEnum<EncounterSceneryType>(&string, &(encounterTableEntry->scenery), wmSceneryStrs, ENCOUNTER_SCENERY_TYPE_COUNT);
             }
         }
 
@@ -1027,7 +1694,7 @@ static int wmParseEncounterTableIndex(EncounterTableEntry* encounterTableEntry, 
     return 0;
 }
 
-// 0x4BDCA8
+// 0x4BDCA8 wmParseEncounterSubEncStr
 static int wmParseEncounterSubEncStr(EncounterTableEntry* encounterTableEntry, char** stringPtr)
 {
     char* string = *stringPtr;
@@ -1108,7 +1775,7 @@ static int wmParseEncounterSubEncStr(EncounterTableEntry* encounterTableEntry, c
         *end = '\0';
 
         if (*string != '\0') {
-            strParseStrFromList(&string, &(encounterTableSubEntry->situation), wmEncOpStrs, ENCOUNTER_SITUATION_COUNT);
+            strParseStrFromListEnum<EncounterSituation>(&string, &(encounterTableSubEntry->situation), wmEncOpStrs, ENCOUNTER_SITUATION_COUNT);
         }
 
         *end = ch;
@@ -1131,7 +1798,7 @@ static int wmParseEncounterSubEncStr(EncounterTableEntry* encounterTableEntry, c
     return 0;
 }
 
-// 0x4BDE94
+// 0x4BDE94 wmParseFindSubEncTypeMatch
 static int wmParseFindSubEncTypeMatch(char* str, int* valuePtr)
 {
     *valuePtr = 0;
@@ -1152,7 +1819,7 @@ static int wmParseFindSubEncTypeMatch(char* str, int* valuePtr)
     return -1;
 }
 
-// 0x4BDED8
+// 0x4BDED8 wmFindEncBaseTypeMatch
 static int wmFindEncBaseTypeMatch(char* str, int* valuePtr)
 {
     for (int index = 0; index < wmMaxEncBaseTypes; index++) {
@@ -1166,7 +1833,7 @@ static int wmFindEncBaseTypeMatch(char* str, int* valuePtr)
     return -1;
 }
 
-// 0x4BDF34
+// 0x4BDF34 wmReadEncBaseType
 static int wmReadEncBaseType(char* name, int* valuePtr)
 {
     char section[40];
@@ -1212,13 +1879,13 @@ static int wmReadEncBaseType(char* name, int* valuePtr)
 
             for (int index = 0; index < encounter->entriesLength; index++) {
                 EncounterEntry* encounterEntry = &(encounter->entries[index]);
-                if (PID_TYPE(encounterEntry->pid) == OBJ_TYPE_CRITTER) {
+                if (ProtoId(encounterEntry->pid).objectType() == OBJ_TYPE_CRITTER) {
                     encounterEntry->team = team;
                 }
             }
 
             if (configGetString(pConfigCfg, section, "position", &string)) {
-                strParseStrFromList(&string, &(encounter->position), wmFormationStrs, ENCOUNTER_FORMATION_TYPE_COUNT);
+                strParseStrFromListEnum<EncounterFormationType>(&string, &(encounter->position), wmFormationStrs, ENCOUNTER_FORMATION_TYPE_COUNT);
                 strParseIntWithKey(&string, "spacing", &(encounter->spacing), ":");
                 strParseIntWithKey(&string, "distance", &(encounter->distance), ":");
             }
@@ -1232,7 +1899,7 @@ static int wmReadEncBaseType(char* name, int* valuePtr)
     return -1;
 }
 
-// 0x4BE140
+// 0x4BE140 wmParseEncBaseSubTypeStr
 static int wmParseEncBaseSubTypeStr(EncounterEntry* encounterEntry, char** stringPtr)
 {
     char* string = *stringPtr;
@@ -1253,7 +1920,7 @@ static int wmParseEncBaseSubTypeStr(EncounterEntry* encounterEntry, char** strin
 
     strParseIntWithKey(&string, "pid", &(encounterEntry->pid), ":");
     if (encounterEntry->pid == 0) {
-        encounterEntry->pid = -1;
+        encounterEntry->pid = ProtoId::kEmptyPid;
     }
 
     strParseIntWithKey(&string, "distance", &(encounterEntry->distance), ":");
@@ -1275,7 +1942,7 @@ static int wmParseEncBaseSubTypeStr(EncounterEntry* encounterEntry, char** strin
 
 // NOTE: Inlined.
 //
-// 0x4BE2A0
+// 0x4BE2A0 wmEncBaseTypeSlotInit
 static int wmEncBaseTypeSlotInit(Encounter* encounter)
 {
     encounter->name[0] = '\0';
@@ -1289,14 +1956,14 @@ static int wmEncBaseTypeSlotInit(Encounter* encounter)
 
 // NOTE: Inlined.
 //
-// 0x4BE2C4
+// 0x4BE2C4 wmEncBaseSubTypeSlotInit
 static int wmEncBaseSubTypeSlotInit(EncounterEntry* encounterEntry)
 {
     encounterEntry->field_28 = -1;
     encounterEntry->ratioMode = ENCOUNTER_RATIO_MODE_SINGLE;
     encounterEntry->ratio = 100;
-    encounterEntry->pid = -1;
-    encounterEntry->flags = 0;
+    encounterEntry->pid = ProtoId::kEmptyPid;
+    encounterEntry->flags = ENCOUNTER_SUBINFO_NONE;
     encounterEntry->distance = 0;
     encounterEntry->tile = -1;
     encounterEntry->itemsLength = 0;
@@ -1308,7 +1975,7 @@ static int wmEncBaseSubTypeSlotInit(EncounterEntry* encounterEntry)
 
 // NOTE: Inlined.
 //
-// 0x4BE32C
+// 0x4BE32C wmEncounterSubEncSlotInit
 static int wmEncounterSubEncSlotInit(EncounterTableSubEntry* encounterTableSubEntry)
 {
     encounterTableSubEntry->minimumCount = 1;
@@ -1321,11 +1988,11 @@ static int wmEncounterSubEncSlotInit(EncounterTableSubEntry* encounterTableSubEn
 
 // NOTE: Inlined.
 //
-// 0x4BE34C
+// 0x4BE34C wmEncounterTypeSlotInit
 static int wmEncounterTypeSlotInit(EncounterTableEntry* encounterTableEntry)
 {
-    encounterTableEntry->flags = 0;
-    encounterTableEntry->map = -1;
+    encounterTableEntry->flags = ENCOUNTER_ENTRY_NONE;
+    encounterTableEntry->map = MAP_INVALID;
     encounterTableEntry->scenery = ENCOUNTER_SCENERY_TYPE_NORMAL;
     encounterTableEntry->chance = 0;
     encounterTableEntry->counter = -1;
@@ -1336,7 +2003,7 @@ static int wmEncounterTypeSlotInit(EncounterTableEntry* encounterTableEntry)
 
 // NOTE: Inlined.
 //
-// 0x4BE3B8
+// 0x4BE3B8 wmEncounterTableSlotInit
 static int wmEncounterTableSlotInit(EncounterTable* encounterTable)
 {
     encounterTable->lookupName[0] = '\0';
@@ -1349,7 +2016,7 @@ static int wmEncounterTableSlotInit(EncounterTable* encounterTable)
 
 // NOTE: Inlined.
 //
-// 0x4BE3D4
+// 0x4BE3D4 wmTileSlotInit
 static int wmTileSlotInit(TileInfo* tile)
 {
     tile->fid = -1;
@@ -1364,7 +2031,7 @@ static int wmTileSlotInit(TileInfo* tile)
 
 // NOTE: Inlined.
 //
-// 0x4BE400
+// 0x4BE400 wmTerrainTypeSlotInit
 static int wmTerrainTypeSlotInit(Terrain* terrain)
 {
     terrain->lookupName[0] = '\0';
@@ -1394,7 +2061,7 @@ static int wmConditionalDataInit(EncounterCondition* condition)
     return 0;
 }
 
-// 0x4BE414
+// 0x4BE414 wmParseTerrainTypes
 static int wmParseTerrainTypes(Config* config, char* string)
 {
     if (*string == '\0') {
@@ -1459,7 +2126,7 @@ static int wmParseTerrainTypes(Config* config, char* string)
     return 0;
 }
 
-// 0x4BE598
+// 0x4BE598 wmParseTerrainRndMaps
 static int wmParseTerrainRndMaps(Config* config, Terrain* terrain)
 {
     char section[40];
@@ -1474,7 +2141,7 @@ static int wmParseTerrainRndMaps(Config* config, Terrain* terrain)
             break;
         }
 
-        if (strParseStrFromFunc(&string, &(terrain->maps[terrain->mapsLength]), wmParseFindMapIdxMatch) == -1) {
+        if (strParseStrFromFuncEnum<Map>(&string, &(terrain->maps[terrain->mapsLength]), wmParseFindMapIdxMatch) == -1) {
             return -1;
         }
 
@@ -1488,7 +2155,7 @@ static int wmParseTerrainRndMaps(Config* config, Terrain* terrain)
     return 0;
 }
 
-// 0x4BE61C
+// 0x4BE61C wmParseSubTileInfo
 static int wmParseSubTileInfo(TileInfo* tile, int row, int column, char* string)
 {
     SubtileInfo* subtile = &(tile->subtiles[column][row]);
@@ -1498,12 +2165,12 @@ static int wmParseSubTileInfo(TileInfo* tile, int row, int column, char* string)
         return -1;
     }
 
-    if (strParseStrFromList(&string, &(subtile->fill), wmFillStrs, SUBTILE_FILL_COUNT) == -1) {
+    if (strParseStrFromListEnum<SubtileFill>(&string, &(subtile->fill), wmFillStrs, SUBTILE_FILL_COUNT) == -1) {
         return -1;
     }
 
-    for (int index = 0; index < DAY_PART_COUNT; index++) {
-        if (strParseStrFromList(&string, &(subtile->encounterChance[index]), wmFreqStrs, ENCOUNTER_FREQUENCY_TYPE_COUNT) == -1) {
+    for (int index = DAY_PART_FIRST; index < DAY_PART_COUNT; index++) {
+        if (strParseStrFromListEnum<EncounterFrequencyType>(&string, &(subtile->encounterChance[index]), wmFreqStrs, ENCOUNTER_FREQUENCY_TYPE_COUNT) == -1) {
             return -1;
         }
     }
@@ -1515,7 +2182,7 @@ static int wmParseSubTileInfo(TileInfo* tile, int row, int column, char* string)
     return 0;
 }
 
-// 0x4BE6D4
+// 0x4BE6D4 wmParseFindEncounterTypeMatch
 static int wmParseFindEncounterTypeMatch(char* string, int* valuePtr)
 {
     for (int index = 0; index < wmMaxEncounterInfoTables; index++) {
@@ -1532,7 +2199,7 @@ static int wmParseFindEncounterTypeMatch(char* string, int* valuePtr)
     return -1;
 }
 
-// 0x4BE73C
+// 0x4BE73C wmParseFindTerrainTypeMatch
 static int wmParseFindTerrainTypeMatch(char* string, int* valuePtr)
 {
     for (int index = 0; index < wmMaxTerrainTypes; index++) {
@@ -1550,7 +2217,7 @@ static int wmParseFindTerrainTypeMatch(char* string, int* valuePtr)
     return -1;
 }
 
-// 0x4BE7A4
+// 0x4BE7A4 wmParseEncounterItemType
 static int wmParseEncounterItemType(char** stringPtr, EncounterItem* encounterItem, int* itemCountPtr, const char* delimeters)
 {
     char* string = *stringPtr;
@@ -1591,7 +2258,7 @@ static int wmParseEncounterItemType(char** stringPtr, EncounterItem* encounterIt
     return found ? 0 : -1;
 }
 
-// 0x4BE888
+// 0x4BE888 wmParseItemType
 static int wmParseItemType(char* string, EncounterItem* encounterItem)
 {
     while (*string == ' ') {
@@ -1652,12 +2319,12 @@ static int wmParseItemType(char* string, EncounterItem* encounterItem)
     return 0;
 }
 
-// 0x4BE988
-static int wmParseConditional(char** stringPtr, const char* a2, EncounterCondition* condition)
+// 0x4BE988 wmParseConditional
+static int wmParseConditional(char** stringPtr, const char* ifString, EncounterCondition* condition)
 {
     while (condition->entriesLength < 3) {
         EncounterConditionEntry* conditionEntry = &(condition->entries[condition->entriesLength]);
-        if (wmParseSubConditional(stringPtr, a2, &(conditionEntry->type), &(conditionEntry->conditionalOperator), &(conditionEntry->param), &(conditionEntry->value)) == -1) {
+        if (wmParseSubConditional(stringPtr, ifString, &(conditionEntry->type), &(conditionEntry->conditionalOperator), &(conditionEntry->param), &(conditionEntry->value)) == -1) {
             return -1;
         }
 
@@ -1683,8 +2350,8 @@ static int wmParseConditional(char** stringPtr, const char* a2, EncounterConditi
     return 0;
 }
 
-// 0x4BEA24
-static int wmParseSubConditional(char** stringPtr, const char* a2, int* typePtr, int* operatorPtr, int* paramPtr, int* valuePtr)
+// 0x4BEA24 wmParseSubConditional
+static int wmParseSubConditional(char** stringPtr, const char* ifString, EncounterConditionType* typePtr, EncounterConditionalOperator* operatorPtr, int* paramPtr, int* valuePtr)
 {
     char* string = *stringPtr;
 
@@ -1715,7 +2382,7 @@ static int wmParseSubConditional(char** stringPtr, const char* a2, int* typePtr,
     string[parenPos] = '\0';
 
     bool found = false;
-    if (strstr(string, a2) == string) {
+    if (strstr(string, ifString) == string) {
         found = true;
     }
 
@@ -1881,15 +2548,15 @@ static int wmParseSubConditional(char** stringPtr, const char* a2, int* typePtr,
     return -1;
 }
 
-// 0x4BEEBC
-static int wmParseConditionalEval(char** stringPtr, int* conditionalOperatorPtr)
+// 0x4BEEBC wmParseConditionalEval
+static int wmParseConditionalEval(char** stringPtr, EncounterConditionalOperator* conditionalOperatorPtr)
 {
     char* string = *stringPtr;
 
     *conditionalOperatorPtr = ENCOUNTER_CONDITIONAL_OPERATOR_NONE;
 
-    int index;
-    for (index = 0; index < ENCOUNTER_CONDITIONAL_OPERATOR_COUNT; index++) {
+    EncounterConditionalOperator index;
+    for (index = ENCOUNTER_CONDITIONAL_OPERATOR_FIRST; index < ENCOUNTER_CONDITIONAL_OPERATOR_COUNT; index++) {
         if (strstr(string, wmConditionalOpStrs[index]) == string) {
             break;
         }
@@ -1913,17 +2580,17 @@ static int wmParseConditionalEval(char** stringPtr, int* conditionalOperatorPtr)
 
 // NOTE: Inlined.
 //
-// 0x4BEF1C
+// 0x4BEF1C wmAreaSlotInit
 static int wmAreaSlotInit(CityInfo* area)
 {
     area->name[0] = '\0';
-    area->areaId = -1;
+    area->areaId = CITY_INVALID;
     area->x = 0;
     area->y = 0;
     area->size = CITY_SIZE_LARGE;
     area->state = CITY_STATE_UNKNOWN;
     area->lockState = LOCK_STATE_UNLOCKED;
-    area->visitedState = 0;
+    area->visitedState = VisitedState::Unknown;
     area->mapFid = -1;
     area->labelFid = -1;
     area->entrancesLength = 0;
@@ -1931,171 +2598,31 @@ static int wmAreaSlotInit(CityInfo* area)
     return 0;
 }
 
-// 0x4BEF68
+// 0x4BEF68 wmAreaInit
 static int wmAreaInit()
 {
-    Config cfg;
-    char section[40];
-    char key[40];
-    int area_idx;
-    int num;
-    char* str;
-    CityInfo* cities;
-    CityInfo* city;
-    EntranceInfo* entrance;
-
     if (wmMapInit() == -1) {
         return -1;
     }
 
-    if (!configInit(&cfg)) {
+    ScopedConfig cfg;
+    if (!cfg) {
         return -1;
     }
 
-    if (configRead(&cfg, "data\\city.txt", true)) {
-        area_idx = 0;
-        do {
-            snprintf(section, sizeof(section), "Area %02d", area_idx);
-            if (!configGetInt(&cfg, section, "townmap_art_idx", &num)) {
-                break;
-            }
-
-            wmMaxAreaNum++;
-
-            cities = (CityInfo*)internal_realloc(wmAreaInfoList, sizeof(CityInfo) * wmMaxAreaNum);
-            if (cities == nullptr) {
-                presenter()->errorBox("\nwmConfigInit::Error loading areas!");
-                exit(1);
-            }
-
-            wmAreaInfoList = cities;
-
-            city = &(cities[wmMaxAreaNum - 1]);
-
-            // NOTE: Uninline.
-            wmAreaSlotInit(city);
-
-            city->areaId = area_idx;
-
-            if (num != -1) {
-                num = buildFid(OBJ_TYPE_INTERFACE, num, 0, 0, 0);
-            }
-
-            city->mapFid = num;
-
-            if (configGetInt(&cfg, section, "townmap_label_art_idx", &num)) {
-                if (num != -1) {
-                    num = buildFid(OBJ_TYPE_INTERFACE, num, 0, 0, 0);
-                }
-
-                city->labelFid = num;
-            }
-
-            if (!configGetString(&cfg, section, "area_name", &str)) {
-                presenter()->errorBox("\nwmConfigInit::Error loading areas!");
-                exit(1);
-            }
-
-            strncpy(city->name, str, 40);
-
-            if (!configGetString(&cfg, section, "world_pos", &str)) {
-                presenter()->errorBox("\nwmConfigInit::Error loading areas!");
-                exit(1);
-            }
-
-            if (strParseInt(&str, &(city->x)) == -1) {
-                return -1;
-            }
-
-            if (strParseInt(&str, &(city->y)) == -1) {
-                return -1;
-            }
-
-            if (!configGetString(&cfg, section, "start_state", &str)) {
-                presenter()->errorBox("\nwmConfigInit::Error loading areas!");
-                exit(1);
-            }
-
-            if (strParseStrFromList(&str, &(city->state), wmStateStrs, 2) == -1) {
-                return -1;
-            }
-
-            if (configGetString(&cfg, section, "lock_state", &str)) {
-                if (strParseStrFromList(&str, &(city->lockState), wmStateStrs, 2) == -1) {
-                    return -1;
-                }
-            }
-
-            if (!configGetString(&cfg, section, "size", &str)) {
-                presenter()->errorBox("\nwmConfigInit::Error loading areas!");
-                exit(1);
-            }
-
-            if (strParseStrFromList(&str, &(city->size), wmAreaSizeStrs, 3) == -1) {
-                return -1;
-            }
-
-            while (city->entrancesLength < ENTRANCE_LIST_CAPACITY) {
-                snprintf(key, sizeof(key), "entrance_%d", city->entrancesLength);
-
-                if (!configGetString(&cfg, section, key, &str)) {
-                    break;
-                }
-
-                entrance = &(city->entrances[city->entrancesLength]);
-
-                // NOTE: Uninline.
-                wmEntranceSlotInit(entrance);
-
-                if (strParseStrFromList(&str, &(entrance->state), wmStateStrs, 2) == -1) {
-                    return -1;
-                }
-
-                if (strParseInt(&str, &(entrance->x)) == -1) {
-                    return -1;
-                }
-
-                if (strParseInt(&str, &(entrance->y)) == -1) {
-                    return -1;
-                }
-
-                if (strParseStrFromFunc(&str, &(entrance->map), &wmParseFindMapIdxMatch) == -1) {
-                    return -1;
-                }
-
-                if (strParseInt(&str, &(entrance->elevation)) == -1) {
-                    return -1;
-                }
-
-                if (strParseInt(&str, &(entrance->tile)) == -1) {
-                    return -1;
-                }
-
-                if (strParseInt(&str, &(entrance->rotation)) == -1) {
-                    return -1;
-                }
-
-                city->entrancesLength++;
-            }
-
-            area_idx++;
-        } while (area_idx < 5000);
-    }
-
-    configFree(&cfg);
-
-    if (wmMaxAreaNum != CITY_COUNT) {
-        presenter()->errorBox("\nwmAreaInit::Error loading Cities!");
-        exit(1);
+    if (configRead(cfg.get(), "data\\city.txt", true)) {
+        if (wmParseAreasConfig(cfg.get()) == -1) {
+            return -1;
+        }
     }
 
     return 0;
 }
 
-// 0x4BF3E0
+// 0x4BF3E0 wmParseFindMapIdxMatch
 static int wmParseFindMapIdxMatch(char* string, int* valuePtr)
 {
-    for (int index = 0; index < wmMaxMapNum; index++) {
+    for (Map index = MAP_FIRST; index < wmMaxMapNum; index++) {
         MapInfo* map = &(wmMapInfoList[index]);
         if (compat_stricmp(string, map->lookupName) == 0) {
             *valuePtr = index;
@@ -2105,27 +2632,27 @@ static int wmParseFindMapIdxMatch(char* string, int* valuePtr)
 
     debugPrint("\nWorldMap Error: Couldn't find match for Map Index!");
 
-    *valuePtr = -1;
+    *valuePtr = MAP_INVALID;
     return -1;
 }
 
 // NOTE: Inlined.
 //
-// 0x4BF448
+// 0x4BF448 wmEntranceSlotInit
 static int wmEntranceSlotInit(EntranceInfo* entrance)
 {
     entrance->state = 0;
     entrance->x = 0;
     entrance->y = 0;
-    entrance->map = -1;
-    entrance->elevation = 0;
+    entrance->map = MAP_INVALID;
+    entrance->elevation = ELEVATION_FIRST;
     entrance->tile = 0;
-    entrance->rotation = 0;
+    entrance->rotation = ROTATION_NE;
 
     return 0;
 }
 
-// 0x4BF47C
+// 0x4BF47C wmMapSlotInit
 static int wmMapSlotInit(MapInfo* map)
 {
     map->lookupName[0] = '\0';
@@ -2133,200 +2660,52 @@ static int wmMapSlotInit(MapInfo* map)
     map->field_2C = -1;
     map->mapFileName[0] = '\0';
     map->music[0] = '\0';
-    map->flags = 0x3F;
+    map->flags = MAP_SAVED | MAP_DEAD_BODIES_AGE | MAP_PIPBOY_ACTIVE | MAP_CAN_REST_ELEVATION_0 | MAP_CAN_REST_ELEVATION_1 | MAP_CAN_REST_ELEVATION_2;
     map->ambientSoundEffectsLength = 0;
     map->startPointsLength = 0;
 
     return 0;
 }
 
-// 0x4BF4BC
+// 0x4BF4BC wmMapInit
 static int wmMapInit()
 {
-    char* str;
-    int num;
-    MapInfo* maps;
-    MapInfo* map;
-
-    Config config;
-    if (!configInit(&config)) {
+    ScopedConfig config;
+    if (!config) {
         return -1;
     }
 
-    if (configRead(&config, "data\\maps.txt", true)) {
-        for (int mapIdx = 0;; mapIdx++) {
-            char section[40];
-            snprintf(section, sizeof(section), "Map %03d", mapIdx);
-
-            if (!configGetString(&config, section, "lookup_name", &str)) {
-                break;
-            }
-
-            wmMaxMapNum++;
-
-            maps = (MapInfo*)internal_realloc(wmMapInfoList, sizeof(*wmMapInfoList) * wmMaxMapNum);
-            if (maps == nullptr) {
-                presenter()->errorBox("\nwmConfigInit::Error loading maps!");
-                exit(1);
-            }
-
-            wmMapInfoList = maps;
-
-            map = &(maps[wmMaxMapNum - 1]);
-            wmMapSlotInit(map);
-
-            strncpy(map->lookupName, str, 40);
-
-            if (!configGetString(&config, section, "map_name", &str)) {
-                presenter()->errorBox("\nwmConfigInit::Error loading maps!");
-                exit(1);
-            }
-
-            compat_strlwr(str);
-            strncpy(map->mapFileName, str, 40);
-
-            if (configGetString(&config, section, "music", &str)) {
-                strncpy(map->music, str, 40);
-            }
-
-            if (configGetString(&config, section, "ambient_sfx", &str)) {
-                while (str) {
-                    MapAmbientSoundEffectInfo* sfx = &(map->ambientSoundEffects[map->ambientSoundEffectsLength]);
-                    if (strParseKeyValue(&str, sfx->name, &(sfx->chance), ":") == -1) {
-                        return -1;
-                    }
-
-                    map->ambientSoundEffectsLength++;
-
-                    if (*str == '\0') {
-                        str = nullptr;
-                    }
-
-                    if (map->ambientSoundEffectsLength >= MAP_AMBIENT_SOUND_EFFECTS_CAPACITY) {
-                        if (str != nullptr) {
-                            debugPrint("\nwmMapInit::Error reading ambient sfx.  Too many!  Str: %s, MapIdx: %d", map->lookupName, mapIdx);
-                            str = nullptr;
-                        }
-                    }
-                }
-            }
-
-            if (configGetString(&config, section, "saved", &str)) {
-                if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
-                    return -1;
-                }
-
-                // NOTE: Uninline.
-                wmSetFlags(&(map->flags), MAP_SAVED, num);
-            }
-
-            if (configGetString(&config, section, "dead_bodies_age", &str)) {
-                if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
-                    return -1;
-                }
-
-                // NOTE: Uninline.
-                wmSetFlags(&(map->flags), MAP_DEAD_BODIES_AGE, num);
-            }
-
-            if (configGetString(&config, section, "can_rest_here", &str)) {
-                if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
-                    return -1;
-                }
-
-                // NOTE: Uninline.
-                wmSetFlags(&(map->flags), MAP_CAN_REST_ELEVATION_0, num);
-
-                if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
-                    return -1;
-                }
-
-                // NOTE: Uninline.
-                wmSetFlags(&(map->flags), MAP_CAN_REST_ELEVATION_1, num);
-
-                if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
-                    return -1;
-                }
-
-                // NOTE: Uninline.
-                wmSetFlags(&(map->flags), MAP_CAN_REST_ELEVATION_2, num);
-            }
-
-            if (configGetString(&config, section, "pipboy_active", &str)) {
-                if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
-                    return -1;
-                }
-
-                // NOTE: Uninline.
-                wmSetFlags(&(map->flags), MAP_PIPBOY_ACTIVE, num);
-            }
-
-            // SFALL: Pip-boy automaps patch.
-            if (configGetString(&config, section, "automap", &str)) {
-                if (strParseStrFromList(&str, &num, wmYesNoStrs, 2) == -1) {
-                    return -1;
-                }
-
-                automapSetDisplayMap(mapIdx, num);
-            }
-
-            if (configGetString(&config, section, "random_start_point_0", &str)) {
-                int rspIndex = 0;
-                while (str != nullptr) {
-                    while (*str != '\0') {
-                        if (map->startPointsLength >= MAP_STARTING_POINTS_CAPACITY) {
-                            break;
-                        }
-
-                        MapStartPointInfo* rsp = &(map->startPoints[map->startPointsLength]);
-
-                        // NOTE: Uninline.
-                        wmRStartSlotInit(rsp);
-
-                        strParseIntWithKey(&str, "elev", &(rsp->elevation), ":");
-                        strParseIntWithKey(&str, "tile_num", &(rsp->tile), ":");
-
-                        map->startPointsLength++;
-                    }
-
-                    char key[40];
-                    snprintf(key, sizeof(key), "random_start_point_%1d", ++rspIndex);
-
-                    if (!configGetString(&config, section, key, &str)) {
-                        str = nullptr;
-                    }
-                }
-            }
+    if (configRead(config.get(), "data\\maps.txt", true)) {
+        if (wmParseMapsConfig(config.get()) == -1) {
+            return -1;
         }
     }
-
-    configFree(&config);
 
     return 0;
 }
 
 // NOTE: Inlined.
 //
-// 0x4BF954
+// 0x4BF954 wmRStartSlotInit
 static int wmRStartSlotInit(MapStartPointInfo* rsp)
 {
-    rsp->elevation = 0;
+    rsp->elevation = ELEVATION_FIRST;
     rsp->tile = -1;
-    rsp->rotation = -1;
+    rsp->rotation = ROTATION_INVALID;
 
     return 0;
 }
 
-// 0x4BF96C
+// 0x4BF96C wmMapMaxCount
 int wmMapMaxCount()
 {
     return wmMaxMapNum;
 }
 
-// 0x4BF974
-int wmMapIdxToName(int mapIdx, char* dest, size_t size)
+// 0x4BF974 wmMapIdxToName
+int wmMapIdxToName(Map mapIdx, char* dest, size_t size)
 {
-    if (mapIdx == -1 || mapIdx > wmMaxMapNum) {
+    if (!mapIsValid(mapIdx)) {
         dest[0] = '\0';
         return -1;
     }
@@ -2335,8 +2714,8 @@ int wmMapIdxToName(int mapIdx, char* dest, size_t size)
     return 0;
 }
 
-// 0x4BF9BC
-int wmMapMatchNameToIdx(char* name)
+// 0x4BF9BC wmMapMatchNameToIdx
+Map wmMapMatchNameToIdx(char* name)
 {
     compat_strlwr(name);
 
@@ -2351,9 +2730,9 @@ int wmMapMatchNameToIdx(char* name)
         truncated = true;
     }
 
-    int map = -1;
+    Map map = MAP_INVALID;
 
-    for (int index = 0; index < wmMaxMapNum; index++) {
+    for (Map index = MAP_FIRST; index < wmMaxMapNum; index++) {
         if (strcmp(wmMapInfoList[index].mapFileName, name) == 0) {
             map = index;
             break;
@@ -2367,56 +2746,185 @@ int wmMapMatchNameToIdx(char* name)
     return map;
 }
 
-// 0x4BFA44
-bool wmMapIdxIsSaveable(int mapIdx)
+// 0x4BFA44 wmMapIdxIsSaveable
+bool wmMapIdxIsSaveable(Map mapIdx)
 {
-    return (wmMapInfoList[mapIdx].flags & MAP_SAVED) != 0;
+    return (wmMapInfoList[mapIdx].flags & MAP_SAVED) != MAP_NONE;
 }
 
-// 0x4BFA64
+// 0x4BFA64 wmMapIsSaveable
 bool wmMapIsSaveable()
 {
-    return (wmMapInfoList[gMapHeader.index].flags & MAP_SAVED) != 0;
+    return (wmMapInfoList[gMapHeader.index].flags & MAP_SAVED) != MAP_NONE;
 }
 
-// 0x4BFA90
+// 0x4BFA90 wmMapDeadBodiesAge
 bool wmMapDeadBodiesAge()
 {
-    return (wmMapInfoList[gMapHeader.index].flags & MAP_DEAD_BODIES_AGE) != 0;
+    return (wmMapInfoList[gMapHeader.index].flags & MAP_DEAD_BODIES_AGE) != MAP_NONE;
 }
 
-// 0x4BFABC
+// 0x4BFABC wmMapCanRestHere
 bool wmMapCanRestHere(int elevation)
 {
-    int flags[3];
+    if (elevation < 0 || elevation >= ELEVATION_COUNT) {
+        return false;
+    }
+
+    int overrideValue = wmGetRestOverride(gMapHeader.index, elevation);
+    if (overrideValue != -1) {
+        return overrideValue != 0;
+    }
+
+    MapFlags flags[3];
 
     // NOTE: I'm not sure why they're copied.
     memcpy(flags, _can_rest_here, sizeof(flags));
 
     MapInfo* map = &(wmMapInfoList[gMapHeader.index]);
 
-    return (map->flags & flags[elevation]) != 0;
+    return (map->flags & flags[elevation]) != MAP_NONE;
 }
 
-// 0x4BFAFC
+void wmSetRestOverride(int map, int elevation, bool canRest)
+{
+    assert(map >= 0);
+    assert(elevation >= -1 && elevation < ELEVATION_COUNT);
+
+    auto result = wmRestOverrides.try_emplace(map, std::array<int8_t, 4> { -1, -1, -1, -1 });
+    auto& levels = result.first->second;
+    if (elevation == -1) {
+        std::fill_n(levels.begin(), static_cast<std::size_t>(ELEVATION_COUNT), canRest);
+    } else {
+        levels[elevation] = canRest;
+    }
+}
+
+int wmGetRestOverride(int map, int elevation)
+{
+    if (elevation < 0 || elevation >= ELEVATION_COUNT) {
+        return -1;
+    }
+    auto it = wmRestOverrides.find(map);
+    return it != wmRestOverrides.end() ? it->second[elevation] : -1;
+}
+
+// sfalldb.sav starts with a little-endian count, followed by map IDs and
+// four signed bytes per map (three elevations and an unused byte).
+static bool wmWriteRestMapInt(File* stream, uint32_t value)
+{
+    unsigned char bytes[4] = {
+        static_cast<unsigned char>(value),
+        static_cast<unsigned char>(value >> 8),
+        static_cast<unsigned char>(value >> 16),
+        static_cast<unsigned char>(value >> 24),
+    };
+    return fileWrite(bytes, sizeof(bytes), 1, stream) == 1;
+}
+
+static bool wmReadRestMapInt(File* stream, uint32_t& value)
+{
+    unsigned char bytes[4];
+    if (fileRead(bytes, sizeof(bytes), 1, stream) != 1) {
+        return false;
+    }
+    value = static_cast<uint32_t>(bytes[0])
+        | (static_cast<uint32_t>(bytes[1]) << 8)
+        | (static_cast<uint32_t>(bytes[2]) << 16)
+        | (static_cast<uint32_t>(bytes[3]) << 24);
+    return true;
+}
+
+bool wmRestOverridesSave(File* stream)
+{
+    if (!wmWriteRestMapInt(stream, wmRestOverrides.size())) {
+        return false;
+    }
+    for (const auto& entry : wmRestOverrides) {
+        if (!wmWriteRestMapInt(stream, entry.first)
+            || fileWrite(entry.second.data(), entry.second.size(), 1, stream) != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool wmRestOverridesLoad(File* stream)
+{
+    wmRestOverrides.clear();
+    uint32_t count;
+    if (!wmReadRestMapInt(stream, count)) {
+        return false;
+    }
+    long remaining = fileGetSize(stream) - fileTell(stream);
+    if (remaining < 0 || count > static_cast<unsigned long>(remaining) / 8) {
+        return false;
+    }
+
+    decltype(wmRestOverrides) overrides;
+    for (uint32_t index = 0; index < count; index++) {
+        uint32_t map;
+        std::array<int8_t, 4> levels;
+        if (!wmReadRestMapInt(stream, map)
+            || map > INT_MAX
+            || fileRead(levels.data(), levels.size(), 1, stream) != 1) {
+            return false;
+        }
+        for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+            if (levels[elevation] < -1 || levels[elevation] > 1) {
+                return false;
+            }
+        }
+        overrides.emplace(static_cast<int>(map), levels);
+    }
+    wmRestOverrides.swap(overrides);
+    return true;
+}
+
+void wmSetRestMode(RestModeFlag mode)
+{
+    wmRestMode = mode & (RestModeFlag::Disabled | RestModeFlag::Strict | RestModeFlag::NoHealing);
+}
+
+void wmSetEncounterDetection(bool enabled)
+{
+    wmEncounterDetectionEnabled = enabled;
+}
+
+bool wmRestModeIsDisabled()
+{
+    return (wmRestMode & RestModeFlag::Disabled) != RestModeFlag::None;
+}
+
+bool wmRestModeIsStrict()
+{
+    return (wmRestMode & RestModeFlag::Strict) != RestModeFlag::None;
+}
+
+bool wmRestModeNoHealing()
+{
+    return (wmRestMode & RestModeFlag::NoHealing) != RestModeFlag::None;
+}
+
+// 0x4BFAFC wmMapPipboyActive
 bool wmMapPipboyActive()
 {
     return gameMovieIsSeen(MOVIE_VSUIT);
 }
 
-// 0x4BFB08
-int wmMapMarkVisited(int mapIdx)
+// 0x4BFB08 wmMapMarkVisited
+int wmMapMarkVisited(Map mapIdx)
 {
-    if (mapIdx < 0 || mapIdx >= wmMaxMapNum) {
+    if (!mapIsValid(mapIdx)) {
         return -1;
     }
 
     MapInfo* map = &(wmMapInfoList[mapIdx]);
-    if ((map->flags & MAP_SAVED) == 0) {
+    if ((map->flags & MAP_SAVED) == MAP_NONE) {
         return 0;
     }
 
-    int areaIdx;
+    City areaIdx;
     if (wmMatchAreaContainingMapIdx(mapIdx, &areaIdx) == -1) {
         return -1;
     }
@@ -2427,8 +2935,8 @@ int wmMapMarkVisited(int mapIdx)
     return 0;
 }
 
-// 0x4BFB64
-static int wmMatchEntranceFromMap(int areaIdx, int mapIdx, int* entranceIdxPtr)
+// 0x4BFB64 wmMatchEntranceFromMap
+static int wmMatchEntranceFromMap(City areaIdx, Map mapIdx, int* entranceIdxPtr)
 {
     CityInfo* city = &(wmAreaInfoList[areaIdx]);
 
@@ -2445,15 +2953,15 @@ static int wmMatchEntranceFromMap(int areaIdx, int mapIdx, int* entranceIdxPtr)
     return -1;
 }
 
-// 0x4BFBE8
-static int wmMatchEntranceElevFromMap(int areaIdx, int mapIdx, int elevation, int* entranceIdxPtr)
+// 0x4BFBE8 wmMatchEntranceElevFromMap
+static int wmMatchEntranceElevFromMap(City areaIdx, Map mapIdx, MapElevation elevation, int* entranceIdxPtr)
 {
     CityInfo* city = &(wmAreaInfoList[areaIdx]);
 
     for (int entranceIdx = 0; entranceIdx < city->entrancesLength; entranceIdx++) {
         EntranceInfo* entrance = &(city->entrances[entranceIdx]);
         if (entrance->map == mapIdx) {
-            if (elevation == -1 || entrance->elevation == -1 || elevation == entrance->elevation) {
+            if (elevation == ELEVATION_INVALID || entrance->elevation == ELEVATION_INVALID || elevation == entrance->elevation) {
                 *entranceIdxPtr = entranceIdx;
                 return 0;
             }
@@ -2464,10 +2972,10 @@ static int wmMatchEntranceElevFromMap(int areaIdx, int mapIdx, int elevation, in
     return -1;
 }
 
-// 0x4BFC7C
-static int wmMatchAreaFromMap(int mapIdx, int* areaIdxPtr)
+// 0x4BFC7C wmMatchAreaFromMap
+static int wmMatchAreaFromMap(Map mapIdx, City* areaIdxPtr)
 {
-    for (int areaIdx = 0; areaIdx < wmMaxAreaNum; areaIdx++) {
+    for (City areaIdx = CITY_FIRST; areaIdx < wmMaxAreaNum; areaIdx++) {
         CityInfo* city = &(wmAreaInfoList[areaIdx]);
 
         for (int entranceIdx = 0; entranceIdx < city->entrancesLength; entranceIdx++) {
@@ -2479,25 +2987,25 @@ static int wmMatchAreaFromMap(int mapIdx, int* areaIdxPtr)
         }
     }
 
-    *areaIdxPtr = -1;
+    *areaIdxPtr = CITY_INVALID;
     return -1;
 }
 
 // Mark map entrance.
 //
-// 0x4BFD50
-int wmMapMarkMapEntranceState(int mapIdx, int elevation, int state)
+// 0x4BFD50 wmMapMarkMapEntranceState
+int wmMapMarkMapEntranceState(Map mapIdx, MapElevation elevation, int state)
 {
-    if (mapIdx < 0 || mapIdx >= wmMaxMapNum) {
+    if (!mapIsValid(mapIdx)) {
         return -1;
     }
 
     MapInfo* map = &(wmMapInfoList[mapIdx]);
-    if ((map->flags & MAP_SAVED) == 0) {
+    if ((map->flags & MAP_SAVED) == MAP_NONE) {
         return -1;
     }
 
-    int areaIdx;
+    City areaIdx;
     if (wmMatchAreaContainingMapIdx(mapIdx, &areaIdx) == -1) {
         return -1;
     }
@@ -2514,6 +3022,34 @@ int wmMapMarkMapEntranceState(int mapIdx, int elevation, int state)
     return 0;
 }
 
+// 0x4BFE0C wmWorldMap
+
+// 0x4BFE10 wmWorldMapFunc
+
+// 0x4C056C wmCheckGameAreaEvents
+int wmCheckGameAreaEvents()
+{
+    bool disableSpecialAreas;
+    configGetBool(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "disable_special_areas", &disableSpecialAreas, false);
+    if (wmGenData.currentAreaId == CITY_FAKE_VAULT_13_A && !disableSpecialAreas) {
+        // NOTE: Uninline.
+        wmAreaSetVisibleState(CITY_FAKE_VAULT_13_A, CITY_STATE_UNKNOWN, true);
+
+        // NOTE: Uninline.
+        wmAreaSetVisibleState(CITY_FAKE_VAULT_13_B, CITY_STATE_KNOWN, true);
+
+        wmAreaMarkVisitedState(CITY_FAKE_VAULT_13_B, VisitedState::Visited);
+    }
+
+    return 0;
+}
+
+// 0x4C05C4 wmInterfaceCenterOnParty
+
+// NOTE: Inlined.
+//
+// 0x4C0624 wmCheckGameEvents
+
 // Ledger H-13 (extracted from wmWorldMapFunc): one travel-sim movement step —
 // party walking step, car speed bonus steps from GVARs, car sprite frame
 // counter (moved with the block to preserve statement order), fuel burn
@@ -2523,6 +3059,11 @@ int wmMapMarkMapEntranceState(int mapIdx, int elevation, int state)
 // behavior, kept verbatim).
 void worldmapTravelStep(int worldX, int worldY)
 {
+    if (worldmapEncounterFix) {
+        // Sfall counts one update even when car travel adds movement steps.
+        wmEncounterTravelUpdates++;
+    }
+
     wmPartyWalkingStep();
 
     if (wmGenData.isInCar) {
@@ -2560,7 +3101,7 @@ void worldmapTravelStep(int worldX, int worldY)
 
             wmGenData.isInCar = false;
 
-            if (wmGenData.currentAreaId == -1) {
+            if (wmGenData.currentAreaId == CITY_INVALID) {
                 wmGenData.currentCarAreaId = CITY_CAR_OUT_OF_GAS;
 
                 CityInfo* city = &(wmAreaInfoList[CITY_CAR_OUT_OF_GAS]);
@@ -2580,7 +3121,7 @@ void worldmapTravelStep(int worldX, int worldY)
                 wmAreaSetWorldPos(CITY_CAR_OUT_OF_GAS, worldmapX, worldmapY);
 
                 city->state = CITY_STATE_KNOWN;
-                city->visitedState = 1;
+                city->visitedState = VisitedState::Known;
 
                 wmGenData.currentAreaId = CITY_CAR_OUT_OF_GAS;
             } else {
@@ -2638,10 +3179,13 @@ bool worldmapTravelClockTick()
 // re-test in the caller is equivalent to the original single test).
 bool worldmapTravelEncounterCheck()
 {
-    if (wmRndEncounterOccurred()) {
-        if (wmGenData.encounterMapId != -1) {
+    Map mapToLoad = MAP_INVALID;
+    if (wmRndEncounterOccurred(&mapToLoad)) {
+        // The travel drivers read the destination from the staged state.
+        wmGenData.encounterMapId = mapToLoad;
+        if (mapToLoad != MAP_INVALID) {
             if (wmGenData.isInCar) {
-                wmCarParkAtMapArea(wmGenData.encounterMapId);
+                wmCarParkAtMapArea(mapToLoad);
             }
         }
 
@@ -2656,22 +3200,6 @@ bool worldmapTravelEncounterCheck()
 bool wmPartyIsWalking()
 {
     return wmGenData.isWalking;
-}
-
-// 0x4C056C
-int wmCheckGameAreaEvents()
-{
-    if (wmGenData.currentAreaId == CITY_FAKE_VAULT_13_A) {
-        // NOTE: Uninline.
-        wmAreaSetVisibleState(CITY_FAKE_VAULT_13_A, CITY_STATE_UNKNOWN, true);
-
-        // NOTE: Uninline.
-        wmAreaSetVisibleState(CITY_FAKE_VAULT_13_B, CITY_STATE_KNOWN, true);
-
-        wmAreaMarkVisitedState(CITY_FAKE_VAULT_13_B, 2);
-    }
-
-    return 0;
 }
 
 // Co-op random-encounter prompt barrier (see worldmap.h). Mirrors the movie
@@ -2734,9 +3262,114 @@ static bool wmEncounterPromptBarrier(const char* title, const char* body)
     return bailed ? true : gEncounterAccepted;
 }
 
-// 0x4C0634
-static int wmRndEncounterOccurred()
+// Ledger H-14 (extracted from wmInterfaceInit): sim-side steps of the
+// map -> worldmap transition. Save & unload the active map...
+void wmTransitionSaveMap()
 {
+    // On a VIEWER the world is server-authoritative and gets torn down + rebuilt by
+    // the next rebaseline blob (applyBlob → mapLoad → _obj_remove_all). Running the
+    // vanilla local save here would _obj_remove_all NOW and free the client's
+    // player-actor objects — which lack OBJECT_NO_REMOVE on the viewer (stripped by
+    // _obj_load_player_actor so extras die on rebaseline) — leaving gDude and glide
+    // refs dangling → heap-use-after-free at the next interface paint
+    // (wmInterfaceExit → critterGetItem1(gDude)) and in advanceGlides. The server
+    // and single-player still save normally (their actors carry NO_REMOVE).
+    if (clientViewerActive()) {
+        return;
+    }
+    _map_save_in_game(true);
+}
+
+// ...and, once the worldmap session is up, suspend and clear the script
+// engine (pairs wmTransitionResumeScripts).
+void wmTransitionSuspendScripts()
+{
+    scriptsDisable();
+
+    // ►►►► THE VIEWER'S HALF OF @1b007f6, AND IT KILLED THE CLIENT. The server driver
+    // stopped doing this destructive step at screen-open for exactly one reason:
+    // vanilla's worldmap has ONE exit (enter a location) so a mapLoadById always
+    // rebuilds what was destroyed, while OURS can exit having loaded nothing (ESC, and
+    // every pump bail). The client's worldmap has the same two doors — and the same
+    // teardown, which nobody moved. The sibling above already refuses the object half
+    // for a viewer; this is the script half.
+    //
+    // Left in, it is a hard crash, not a degradation: _scr_remove_all SKIPS scripts
+    // flagged SCRIPT_FLAG_0x10 (the dude script and every party member) but still calls
+    // programListFree(), which frees their Program. Those survivors keep both the freed
+    // pointer AND SCRIPT_FLAG_0x01 ("program already loaded"), so scriptExecProc never
+    // reloads them — it reads program->flags out of freed memory and calls
+    // _executeProcedure on it. Cancelling the trip re-enables scripts over that
+    // wreckage, and the next map_update heartbeat runs it:
+    //   _executeProcedure -> _setupCall -> programReturnStackPushValue: "Stack overflow"
+    //   (a garbage return-stack count) -> programFatalError -> siglongjmp on a jmp_buf
+    //   that was never set -> SIGSEGV.
+    // Exactly the trace in the 2026-07-27 core (queueProcessEvents ->
+    // scriptsExecMapUpdateScripts -> scriptExecProc), and it is the SECOND worldmap trip
+    // that dies because the first one is what frees the programs.
+    //
+    // Skipping it costs the viewer nothing: scriptsDisable() alone covers the whole trip
+    // (scriptExecProc is the single funnel for every proc, queued timed events included,
+    // and early-returns while disabled), and the real teardown still happens where it
+    // belongs — the rebaseline's mapLoad -> _obj_remove_all -> _scr_remove_all. Single
+    // player keeps the vanilla behavior; it has no ESC out of the worldmap.
+    if (clientViewerActive()) {
+        return;
+    }
+
+    _scr_remove_all();
+}
+
+// Ledger H-15 (extracted from wmInterfaceExit): clear the staged random
+// encounter on leaving the worldmap...
+void wmEncounterStagingClear()
+{
+    wmGenData.encounterIconIsVisible = false;
+    wmGenData.encounterMapId = MAP_INVALID;
+    wmGenData.encounterTableId = -1;
+    wmGenData.encounterEntryId = -1;
+    // Drop an unflushed description with the encounter it describes. Single player
+    // never flushes (its presenter printed the line at the source, suppression flag
+    // and all), and this is the one call vanilla already makes on every worldmap
+    // exit — so the buffer cannot survive into a later, unrelated encounter.
+    wmEncounterDescription[0] = '\0';
+}
+
+// Emit the encounter description that mapLoad's suppression window swallowed. Called
+// by the server's worldmap driver immediately after the encounter map is loaded, i.e.
+// once emissions are live again and the world the line is about actually exists. A
+// no-op when there is nothing pending, so calling it on a plain city arrival is free.
+void worldmapForceNextEncounter()
+{
+    wmForceNextEncounter = true;
+}
+
+void wmEncounterDescriptionFlush()
+{
+    if (wmEncounterDescription[0] == '\0') {
+        return;
+    }
+    presenter()->consoleMessage(wmEncounterDescription);
+    wmEncounterDescription[0] = '\0';
+}
+
+// ...and resume the script engine for the entered map.
+void wmTransitionResumeScripts()
+{
+    scriptsEnable();
+}
+
+static bool wmEncounterCheckDue()
+{
+    if (worldmapEncounterFix) {
+        if (wmEncounterTravelUpdates < worldmapEncounterRate) {
+            return false;
+        }
+
+        wmEncounterTravelUpdates = 0;
+        return true;
+    }
+
     // The 1500ms encounter rate-limit rides the same time base as the rest of
     // the travel loop. Under the server loop the sim clock (fixed step) is that
     // base (SERVER_LOOP_DESIGN.md §1), so the wmtravel driver's per-step clock
@@ -2744,10 +3377,22 @@ static int wmRndEncounterOccurred()
     // many getTicks() calls happened to occur. Legacy path keeps getTicks().
     unsigned int now = serverLoopActive() ? simClockNow() : getTicks();
     if (getTicksBetween(now, wmLastRndTime) < 1500) {
-        return 0;
+        return false;
     }
 
     wmLastRndTime = now;
+    return true;
+}
+
+// 0x4C0634 wmRndEncounterOccurred
+static int wmRndEncounterOccurred(Map* mapToLoadPtr)
+{
+    assert(mapToLoadPtr != nullptr);
+    *mapToLoadPtr = MAP_INVALID;
+
+    if (!wmEncounterCheckDue()) {
+        return 0;
+    }
 
     if (abs(wmGenData.oldWorldPosX - wmGenData.worldPosX) < 3) {
         return 0;
@@ -2757,13 +3402,13 @@ static int wmRndEncounterOccurred()
         return 0;
     }
 
-    int areaIdx;
+    City areaIdx;
     wmMatchWorldPosToArea(wmGenData.worldPosX, wmGenData.worldPosY, &areaIdx);
-    if (areaIdx != -1) {
+    if (areaIdx != CITY_INVALID) {
         return 0;
     }
 
-    if (!wmGenData.didMeetFrankHorrigan) {
+    if (!gDidMeetFrankHorrigan) {
         unsigned int gameTime = gameTimeGetTime();
         if (gameTime / GAME_TIME_TICKS_PER_DAY > 35) {
             // SFALL: Add a flashing icon to the Horrigan encounter.
@@ -2771,14 +3416,13 @@ static int wmRndEncounterOccurred()
                 wmBlinkRndEncounterIcon(true);
             }
 
-            wmGenData.encounterMapId = -1;
-            wmGenData.didMeetFrankHorrigan = true;
+            wmGenData.encounterMapId = MAP_INVALID;
+            gDidMeetFrankHorrigan = true;
             if (wmGenData.isInCar) {
                 wmCarParkAtMapArea(MAP_IN_GAME_MOVIE1);
             }
 
             if (!serverLoopActive()) {
-                wmFadeOut();
                 mapLoadById(MAP_IN_GAME_MOVIE1);
             } else {
                 // The dedicated worldmap driver owns map loading. Calling mapLoadById
@@ -2786,7 +3430,7 @@ static int wmRndEncounterOccurred()
                 // viewers on an unclickable world map. Stage the movie exactly like a
                 // random encounter; server_worldmap.cc performs the load after ending
                 // the worldmap session.
-                wmGenData.encounterMapId = MAP_IN_GAME_MOVIE1;
+                *mapToLoadPtr = MAP_IN_GAME_MOVIE1;
             }
             return 1;
         }
@@ -2797,7 +3441,7 @@ static int wmRndEncounterOccurred()
     // for Horrigan encounter (above). This implemenation gives Horrigan
     // encounter a priority.
     if (wmForceEncounterMapId != -1) {
-        if ((wmForceEncounterFlags & ENCOUNTER_FLAG_NO_CAR) != 0) {
+        if ((wmForceEncounterFlags & ENCOUNTER_FLAG_NO_CAR) != ENCOUNTER_FLAG_NONE) {
             if (wmGenData.isInCar) {
                 wmCarParkAtMapArea(wmForceEncounterMapId);
             }
@@ -2805,18 +3449,29 @@ static int wmRndEncounterOccurred()
 
         if (!serverLoopActive()) {
             // For unknown reason fadeout and blinking icon are mutually exclusive.
-            if ((wmForceEncounterFlags & ENCOUNTER_FLAG_FADEOUT) != 0) {
-                wmFadeOut();
-            } else if ((wmForceEncounterFlags & ENCOUNTER_FLAG_NO_ICON) == 0) {
-                bool special = (wmForceEncounterFlags & ENCOUNTER_FLAG_ICON_SP) != 0;
+            if ((wmForceEncounterFlags & ENCOUNTER_FLAG_FADEOUT) != ENCOUNTER_FLAG_NONE) {
+                // Match sfall: leave the encounter screen black on worldmap exit.
+                // Its script is responsible for the next fade in.
+                paletteFadeTo(gPaletteBlack);
+            } else if ((wmForceEncounterFlags & ENCOUNTER_FLAG_NO_ICON) == ENCOUNTER_FLAG_NONE) {
+                bool special = (wmForceEncounterFlags & ENCOUNTER_FLAG_ICON_SP) != ENCOUNTER_FLAG_NONE;
                 wmBlinkRndEncounterIcon(special);
             }
         }
 
-        mapLoadById(wmForceEncounterMapId);
+        if (!serverLoopActive()) {
+            mapLoadById(wmForceEncounterMapId);
+        } else {
+            // Staged for the travel driver, as Frank Horrigan is above: a map loaded from in
+            // here would leave everybody on the world map. The encounter table has no part in
+            // it, so nothing from an earlier roll may be put on the map.
+            *mapToLoadPtr = wmForceEncounterMapId;
+            wmGenData.encounterTableId = -1;
+            wmGenData.encounterEntryId = -1;
+        }
 
-        wmForceEncounterMapId = -1;
-        wmForceEncounterFlags = 0;
+        wmForceEncounterMapId = MAP_INVALID;
+        wmForceEncounterFlags = ENCOUNTER_FLAG_NONE;
 
         return 1;
     }
@@ -2824,8 +3479,9 @@ static int wmRndEncounterOccurred()
     // NOTE: Uninline.
     wmPartyFindCurSubTile();
 
-    int dayPart;
+    Daytime dayPart;
     int gameTimeHour = gameTimeGetHour();
+    // CE: vanilla has gameTimeHour <= 600, so day doesn't start until 6:01
     if (gameTimeHour >= 1800 || gameTimeHour < 600) {
         dayPart = DAY_PART_NIGHT;
     } else if (gameTimeHour >= 1200) {
@@ -2844,6 +3500,8 @@ static int wmRndEncounterOccurred()
         case GAME_DIFFICULTY_HARD:
             frequency += modifier;
             break;
+        case GAME_DIFFICULTY_NORMAL:
+            break;
         }
     }
 
@@ -2857,147 +3515,173 @@ static int wmRndEncounterOccurred()
         return 0;
     }
 
-    wmRndEncounterPick();
+    // CE: No encounter candidate.
+    if (wmRndEncounterPick() == -1) {
+        return 0;
+    }
 
     EncounterTable* encounterTable = &(wmEncounterTableList[wmGenData.encounterTableId]);
     EncounterTableEntry* encounterTableEntry = &(encounterTable->entries[wmGenData.encounterEntryId]);
-    if ((encounterTableEntry->flags & ENCOUNTER_ENTRY_SPECIAL) != 0) {
-        wmMatchAreaContainingMapIdx(wmGenData.encounterMapId, &areaIdx);
+    Map encounterMapId = wmGenData.encounterMapId;
+    bool specialEncounter = (encounterTableEntry->flags & ENCOUNTER_ENTRY_SPECIAL) != ENCOUNTER_ENTRY_NONE;
+    switch (scriptHooks_Encounter(EncounterHookEventType::RandomEncounter, &encounterMapId, specialEncounter, wmGenData.encounterTableId, wmGenData.encounterEntryId)) {
+    case EncounterHookResult::ContinueTravel:
+        wmGenData.oldWorldPosX = wmGenData.worldPosX;
+        wmGenData.oldWorldPosY = wmGenData.worldPosY;
+        wmClearRandomEncounterState();
+        return 0;
+    case EncounterHookResult::LoadMapDirectly:
+        if (!serverLoopActive()) {
+            wmBlinkRndEncounterIcon(specialEncounter);
+        }
+        *mapToLoadPtr = encounterMapId;
+        wmGenData.oldWorldPosX = wmGenData.worldPosX;
+        wmGenData.oldWorldPosY = wmGenData.worldPosY;
+        wmClearRandomEncounterState();
+        return 1;
+    case EncounterHookResult::ContinueEncounter:
+        wmGenData.encounterMapId = encounterMapId;
+        break;
+    }
 
-        CityInfo* city = &(wmAreaInfoList[areaIdx]);
-        // Same lock-on-demand reason as the out-of-gas placement above: the
-        // encounter check runs server-side with no worldmap UI, so reading these
-        // sizes straight gave 0 and put the special-encounter marker in the wrong
-        // spot on the map every player then sees.
-        int sphereWidth;
-        int sphereHeight;
-        wmCitySizeDimensions(city->size, &sphereWidth, &sphereHeight);
-        int hotspotWidth;
-        int hotspotHeight;
-        wmHotspotDimensions(&hotspotWidth, &hotspotHeight);
-        int worldmapX = wmGenData.worldPosX + hotspotWidth / 2 + sphereWidth / 2;
-        int worldmapY = wmGenData.worldPosY + hotspotHeight / 2 + sphereHeight / 2;
-        wmAreaSetWorldPos(areaIdx, worldmapX, worldmapY);
-
-        if (areaIdx >= 0 && areaIdx < wmMaxAreaNum) {
+    if ((encounterTableEntry->flags & ENCOUNTER_ENTRY_SPECIAL) != ENCOUNTER_ENTRY_NONE) {
+        if (wmTryMatchAreaContainingMapIdx(wmGenData.encounterMapId, &areaIdx)) {
             CityInfo* city = &(wmAreaInfoList[areaIdx]);
+            // Same lock-on-demand reason as the out-of-gas placement above: the
+            // encounter check runs server-side with no worldmap UI, so reading these
+            // sizes straight gave 0 and put the special-encounter marker in the wrong
+            // spot on the map every player then sees.
+            int sphereWidth;
+            int sphereHeight;
+            wmCitySizeDimensions(city->size, &sphereWidth, &sphereHeight);
+            int hotspotWidth;
+            int hotspotHeight;
+            wmHotspotDimensions(&hotspotWidth, &hotspotHeight);
+            int worldmapX = wmGenData.worldPosX + hotspotWidth / 2 + sphereWidth / 2;
+            int worldmapY = wmGenData.worldPosY + hotspotHeight / 2 + sphereHeight / 2;
+            wmAreaSetWorldPos(areaIdx, worldmapX, worldmapY);
+
             if (city->lockState != LOCK_STATE_LOCKED) {
                 city->state = CITY_STATE_KNOWN;
             }
+        } else {
+            debugPrint("HOOK_ENCOUNTER: special encounter remapped to map %d without worldmap area", wmGenData.encounterMapId);
         }
     }
 
     // Blinking.
     if (!serverLoopActive()) {
-        wmBlinkRndEncounterIcon((encounterTableEntry->flags & ENCOUNTER_ENTRY_SPECIAL) != 0);
+        wmBlinkRndEncounterIcon((encounterTableEntry->flags & ENCOUNTER_ENTRY_SPECIAL) != ENCOUNTER_ENTRY_NONE);
     }
 
     if (wmGenData.isInCar) {
         int modifiers[DAY_PART_COUNT];
 
         // NOTE: I'm not sure why they're copied.
-        memcpy(modifiers, gDayPartEncounterFrequencyModifiers, sizeof(gDayPartEncounterFrequencyModifiers));
+        memcpy(modifiers, dayPartEncounterFrequencyModifiers, sizeof(dayPartEncounterFrequencyModifiers));
 
         frequency -= modifiers[dayPart];
     }
 
     bool randomEncounterIsDetected = false;
-    if (frequency > chance) {
-        // GROUP scope: travelling is something the whole party does, so every online
-        // living player's Outdoorsman counts (partyGetBestSkillValue widens to them).
-        // Before this an extra who was the party's designated scout contributed nothing
-        // and it read as bad luck.
-        int partyBest = partyGetBestSkillValue(SKILL_OUTDOORSMAN);
-        int outdoorsman = partyBest;
+    if (wmEncounterDetectionEnabled) {
+        if (frequency > chance) {
+            // GROUP scope: travelling is something the whole party does, so every online
+            // living player's Outdoorsman counts (partyGetBestSkillValue widens to them).
+            // Before this an extra who was the party's designated scout contributed nothing
+            // and it read as bad luck.
+            int partyBest = partyGetBestSkillValue(SKILL_OUTDOORSMAN);
+            int outdoorsman = partyBest;
 
-        // The Motion Sensor helps whoever is CARRYING it, not only the host: the bonus
-        // used to search gDude's inventory alone, so an extra packing the scanner gave
-        // the party no benefit at all.
-        int actorCount = playerActorCount();
-        for (int slot = 0; slot < actorCount; slot++) {
-            Object* carrier = playerActorAt(slot);
-            if (carrier == nullptr || !playerActorOnline(slot)) {
-                continue;
+            // The Motion Sensor helps whoever is CARRYING it, not only the host: the bonus
+            // used to search gDude's inventory alone, so an extra packing the scanner gave
+            // the party no benefit at all.
+            int actorCount = playerActorCount();
+            for (int slot = 0; slot < actorCount; slot++) {
+                Object* carrier = playerActorAt(slot);
+                if (carrier == nullptr || !playerActorOnline(slot)) {
+                    continue;
+                }
+                Object* scanner = objectGetCarriedObjectByProtoId(carrier, ItemProtoTypeId::MotionSensor);
+                if (scanner != nullptr && carrier == scanner->owner) {
+                    outdoorsman += 20;
+                    break;
+                }
             }
-            Object* scanner = objectGetCarriedObjectByPid(carrier, PROTO_ID_MOTION_SENSOR);
-            if (scanner != nullptr && carrier == scanner->owner) {
-                outdoorsman += 20;
-                break;
+
+            if (outdoorsman > 95) {
+                outdoorsman = 95;
             }
-        }
 
-        if (outdoorsman > 95) {
-            outdoorsman = 95;
-        }
+            TileInfo* tile;
+            // NOTE: Uninline.
+            wmFindCurTileFromPos(wmGenData.worldPosX, wmGenData.worldPosY, &tile);
+            debugPrint("\nEncounter Difficulty Mod: %d", tile->encounterDifficultyModifier);
 
-        TileInfo* tile;
-        // NOTE: Uninline.
-        wmFindCurTileFromPos(wmGenData.worldPosX, wmGenData.worldPosY, &tile);
-        debugPrint("\nEncounter Difficulty Mod: %d", tile->encounterDifficultyModifier);
+            int outdoorsmanBeforeTile = outdoorsman;
+            outdoorsman += tile->encounterDifficultyModifier;
 
-        int outdoorsmanBeforeTile = outdoorsman;
-        outdoorsman += tile->encounterDifficultyModifier;
+            // TEMP DIAGNOSTIC [wmenc]: THE DECISION POINT for "I have never once seen the
+            // encounter yes/no prompt". Detection is the ONLY gate in front of it, and it is
+            // this single comparison — so the question is whether the roll is unlucky or
+            // whether `outdoorsman` is simply 0, in which case the prompt is unreachable by
+            // construction and no amount of playing will ever show it. partyGetBestSkillValue
+            // is the suspect: on a dedicated server there is no acting-player scope out here
+            // on the worldmap, and a 0 from it looks exactly like bad luck from the outside.
+            // Vanilla start is ~25-35, so a party best of 0 is the tell.
+            int detectRoll = randomBetween(1, 100);
+            if (forced) {
+                // Arm detection too: an undetected encounter drops you straight in with no
+                // prompt, which is the one outcome this hook exists to skip past.
+                detectRoll = 0;
+            }
+            fprintf(stderr, "[wmenc] detect: partyBest=%d +sensor/cap=%d +tileMod=%d => outdoorsman=%d roll=%d -> %s\n",
+                partyBest, outdoorsmanBeforeTile,
+                tile->encounterDifficultyModifier, outdoorsman, detectRoll,
+                detectRoll < outdoorsman ? "DETECTED (prompt)" : "undetected (no prompt, straight in)");
 
-        // TEMP DIAGNOSTIC [wmenc]: THE DECISION POINT for "I have never once seen the
-        // encounter yes/no prompt". Detection is the ONLY gate in front of it, and it is
-        // this single comparison — so the question is whether the roll is unlucky or
-        // whether `outdoorsman` is simply 0, in which case the prompt is unreachable by
-        // construction and no amount of playing will ever show it. partyGetBestSkillValue
-        // is the suspect: on a dedicated server there is no acting-player scope out here
-        // on the worldmap, and a 0 from it looks exactly like bad luck from the outside.
-        // Vanilla start is ~25-35, so a party best of 0 is the tell.
-        int detectRoll = randomBetween(1, 100);
-        if (forced) {
-            // Arm detection too: an undetected encounter drops you straight in with no
-            // prompt, which is the one outcome this hook exists to skip past.
-            detectRoll = 0;
-        }
-        fprintf(stderr, "[wmenc] detect: partyBest=%d +sensor/cap=%d +tileMod=%d => outdoorsman=%d roll=%d -> %s\n",
-            partyBest, outdoorsmanBeforeTile,
-            tile->encounterDifficultyModifier, outdoorsman, detectRoll,
-            detectRoll < outdoorsman ? "DETECTED (prompt)" : "undetected (no prompt, straight in)");
+            if (detectRoll < outdoorsman) {
+                randomEncounterIsDetected = true;
 
-        if (detectRoll < outdoorsman) {
-            randomEncounterIsDetected = true;
+                int xp = 100 - outdoorsman;
+                if (xp > 0) {
+                    // SFALL: Display actual xp received.
+                    debugPrint("WorldMap: Giving Player [%d] Experience For Catching Rnd Encounter!", xp);
 
-            int xp = 100 - outdoorsman;
-            if (xp > 0) {
-                // SFALL: Display actual xp received.
-                debugPrint("WorldMap: Giving Player [%d] Experience For Catching Rnd Encounter!", xp);
+                    // Credit the player whose Outdoorsman actually carried the roll. The
+                    // award used to have no subject at all, so it landed on slot 0 however
+                    // the encounter was spotted — and the line was broadcast, telling every
+                    // player they had earned it.
+                    //
+                    // The party travels as one and is paid as one (stat.h, party
+                    // experience): everyone playing gets the award and their own copy of
+                    // the line. Not shared, the only recipient is the spotter, null
+                    // included, and this is the single award it always was.
+                    Object* spotter = partyGetBestSkillPlayerActor(SKILL_OUTDOORSMAN);
 
-                // Credit the player whose Outdoorsman actually carried the roll. The
-                // award used to have no subject at all, so it landed on slot 0 however
-                // the encounter was spotted — and the line was broadcast, telling every
-                // player they had earned it.
-                //
-                // The party travels as one and is paid as one (stat.h, party
-                // experience): everyone playing gets the award and their own copy of
-                // the line. Not shared, the only recipient is the spotter, null
-                // included, and this is the single award it always was.
-                Object* spotter = partyGetBestSkillPlayerActor(SKILL_OUTDOORSMAN);
+                    PartyXpShare shares[kMaxPlayerActors];
+                    int shareCount = pcPartyXpAward(xp, spotter, "encounter spotted", shares);
 
-                PartyXpShare shares[kMaxPlayerActors];
-                int shareCount = pcPartyXpAward(xp, spotter, "encounter spotted", shares);
+                    for (int index = 0; index < shareCount; index++) {
+                        Object* recipient = shares[index].actor;
+                        int xpGained = shares[index].gained;
 
-                for (int index = 0; index < shareCount; index++) {
-                    Object* recipient = shares[index].actor;
-                    int xpGained = shares[index].gained;
-
-                    MessageListItem messageListItem;
-                    char* text = getmsg(&gMiscMessageList, &messageListItem, 8500);
-                    if (strlen(text) < 110) {
-                        char formattedText[120];
-                        snprintf(formattedText, sizeof(formattedText), text, xpGained);
-                        presenter()->consoleMessageStyled(recipient != nullptr ? recipient->netId : 0,
-                            kMsgChannelReward, formattedText);
-                    } else {
-                        debugPrint("WorldMap: Error: Rnd Encounter string too long!");
+                        MessageListItem messageListItem;
+                        char* text = getmsg(&gMiscMessageList, &messageListItem, 8500);
+                        if (strlen(text) < 110) {
+                            char formattedText[120];
+                            snprintf(formattedText, sizeof(formattedText), text, xpGained);
+                            presenter()->consoleMessageStyled(recipient != nullptr ? recipient->netId : 0,
+                                kMsgChannelReward, formattedText);
+                        } else {
+                            debugPrint("WorldMap: Error: Rnd Encounter string too long!");
+                        }
                     }
                 }
             }
+        } else {
+            randomEncounterIsDetected = true;
         }
-    } else {
-        randomEncounterIsDetected = true;
     }
 
     wmGenData.oldWorldPosX = wmGenData.worldPosX;
@@ -3014,8 +3698,8 @@ static int wmRndEncounterOccurred()
     if (randomEncounterIsDetected) {
         MessageListItem messageListItem;
 
-        const char* title = gWorldmapEncDefaultMsg[0];
-        const char* body = gWorldmapEncDefaultMsg[1];
+        const char* title = worldmapEncDefaultMsg[0];
+        const char* body = worldmapEncDefaultMsg[1];
 
         title = getmsg(&wmMsgFile, &messageListItem, 2999);
         body = getmsg(&wmMsgFile, &messageListItem, 3000 + 50 * wmGenData.encounterTableId + wmGenData.encounterEntryId);
@@ -3028,29 +3712,42 @@ static int wmRndEncounterOccurred()
         if (serverDedicatedActive()) {
             enter = wmEncounterPromptBarrier(title, body);
         } else {
-            enter = showDialogBox(title, &body, 1, 169, 116, _colorTable[32328], nullptr, _colorTable[32328], DIALOG_BOX_LARGE | DIALOG_BOX_YES_NO) != 0;
+            enter = showDialogBox(title, &body, 1, 169, 116, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons) != 0;
         }
         if (!enter) {
-            wmGenData.encounterIconIsVisible = false;
-            wmGenData.encounterMapId = -1;
-            wmGenData.encounterTableId = -1;
-            wmGenData.encounterEntryId = -1;
+            wmClearRandomEncounterState();
             return 0;
         }
     }
 
+    *mapToLoadPtr = wmGenData.encounterMapId;
     return 1;
+}
+
+static void wmClearRandomEncounterState()
+{
+    wmGenData.encounterIconIsVisible = false;
+    wmGenData.encounterMapId = MAP_INVALID;
+    wmGenData.encounterTableId = -1;
+    wmGenData.encounterEntryId = -1;
+}
+
+static bool wmTryMatchAreaContainingMapIdx(Map mapIdx, City* areaIdxPtr)
+{
+    assert(areaIdxPtr != nullptr);
+
+    return wmMatchAreaContainingMapIdx(mapIdx, areaIdxPtr) == 0;
 }
 
 // NOTE: Inlined.
 //
-// 0x4C0BE4
+// 0x4C0BE4 wmPartyFindCurSubTile
 static int wmPartyFindCurSubTile()
 {
     return wmFindCurSubTileFromPos(wmGenData.worldPosX, wmGenData.worldPosY, &(wmGenData.currentSubtile));
 }
 
-// 0x4C0C00
+// 0x4C0C00 wmFindCurSubTileFromPos
 static int wmFindCurSubTileFromPos(int x, int y, SubtileInfo** subtilePtr)
 {
     int tileIndex = y / WM_TILE_HEIGHT * wmNumHorizontalTiles + x / WM_TILE_WIDTH % wmNumHorizontalTiles;
@@ -3065,7 +3762,7 @@ static int wmFindCurSubTileFromPos(int x, int y, SubtileInfo** subtilePtr)
 
 // NOTE: Inlined.
 //
-// 0x4C0CA8
+// 0x4C0CA8 wmFindCurTileFromPos
 static int wmFindCurTileFromPos(int x, int y, TileInfo** tilePtr)
 {
     int tileIndex = y / WM_TILE_HEIGHT * wmNumHorizontalTiles + x / WM_TILE_WIDTH % wmNumHorizontalTiles;
@@ -3074,7 +3771,7 @@ static int wmFindCurTileFromPos(int x, int y, TileInfo** tilePtr)
     return 0;
 }
 
-// 0x4C0CF4
+// 0x4C0CF4 wmRndEncounterPick
 static int wmRndEncounterPick()
 {
     if (wmGenData.currentSubtile == nullptr) {
@@ -3107,6 +3804,11 @@ static int wmRndEncounterPick()
         }
     }
 
+    // CE: Fix crash/getting stuck on an empty map when the encounter table has no available entries.
+    if (candidatesLength <= 0) {
+        return -1;
+    }
+
     int effectiveLuck = critterGetStat(gDude, STAT_LUCK) - 5;
     int chance = randomBetween(0, totalChance) + effectiveLuck;
 
@@ -3135,6 +3837,8 @@ static int wmRndEncounterPick()
             chance = 0;
         }
         break;
+    case GAME_DIFFICULTY_NORMAL:
+        break;
     }
 
     int index;
@@ -3158,7 +3862,7 @@ static int wmRndEncounterPick()
         encounterTableEntry->counter--;
     }
 
-    if (encounterTableEntry->map == -1) {
+    if (encounterTableEntry->map == MAP_INVALID) {
         if (encounterTable->mapsLength <= 0) {
             Terrain* terrain = &(wmTerrainTypeList[wmGenData.currentSubtile->terrain]);
             int randommapIdx = randomBetween(0, terrain->mapsLength - 1);
@@ -3174,34 +3878,37 @@ static int wmRndEncounterPick()
     return 0;
 }
 
-// 0x4C0FA4
+// 0x4C0FA4 wmSetupRandomEncounter
 int wmSetupRandomEncounter()
 {
     MessageListItem messageListItem;
 
-    if (wmGenData.encounterMapId == -1) {
+    // A map staged without a table entry (cutscene, hook-chosen map) has nothing to spawn.
+    if (wmGenData.encounterMapId == MAP_INVALID || wmGenData.encounterTableId == -1) {
         return 0;
     }
 
     EncounterTable* encounterTable = &(wmEncounterTableList[wmGenData.encounterTableId]);
     EncounterTableEntry* encounterTableEntry = &(encounterTable->entries[wmGenData.encounterEntryId]);
 
-    // SFALL: Display encounter description in one line.
-    char formattedText[512];
-    snprintf(formattedText, sizeof(formattedText),
-        "%s %s",
-        getmsg(&wmMsgFile, &messageListItem, 2998),
-        getmsg(&wmMsgFile, &messageListItem, 3000 + 50 * wmGenData.encounterTableId + wmGenData.encounterEntryId));
-    presenter()->consoleMessage(formattedText);
-    // ►► ...AND THAT CALL REACHES NO VIEWER, because we are INSIDE mapLoad's emission
-    // suppression window (map.cc opens it at the top and closes it at the very bottom;
-    // wmSetupRandomEncounter is called from the middle). The network presenter drops
-    // every console line for the duration — deliberately, so a joining client is not
-    // buried in the map's own lifecycle flood — while the local/SP presenter ignores
-    // the flag and prints as always. So single player names the encounter and co-op
-    // says nothing at all: you fade in surrounded by hostiles with no idea what they
-    // are. Keep a copy for the driver to emit once the window has closed.
-    snprintf(wmEncounterDescription, sizeof(wmEncounterDescription), "%s", formattedText);
+    char* prefix = getmsg(&wmMsgFile, &messageListItem, 2998);
+    if (prefix[0] != '\0') {
+        char formattedText[512];
+        snprintf(formattedText, sizeof(formattedText),
+            "%s %s",
+            prefix,
+            getmsg(&wmMsgFile, &messageListItem, 3000 + 50 * wmGenData.encounterTableId + wmGenData.encounterEntryId));
+        presenter()->consoleMessage(formattedText);
+        // ►► ...AND THAT CALL REACHES NO VIEWER, because we are INSIDE mapLoad's emission
+        // suppression window (map.cc opens it at the top and closes it at the very bottom;
+        // wmSetupRandomEncounter is called from the middle). The network presenter drops
+        // every console line for the duration — deliberately, so a joining client is not
+        // buried in the map's own lifecycle flood — while the local/SP presenter ignores
+        // the flag and prints as always. So single player names the encounter and co-op
+        // says nothing at all: you fade in surrounded by hostiles with no idea what they
+        // are. Keep a copy for the driver to emit once the window has closed.
+        snprintf(wmEncounterDescription, sizeof(wmEncounterDescription), "%s", formattedText);
+    }
 
     int gameDifficulty = settings.preferences.game_difficulty;
     switch (encounterTableEntry->scenery) {
@@ -3242,7 +3949,7 @@ int wmSetupRandomEncounter()
         }
 
         if (critterCount != 0) {
-            Object* critter;
+            Object* critter = nullptr;
             if (wmSetupCritterObjs(encounterTableSubEntry->encounterIndex, &critter, critterCount) == -1) {
                 scriptsRequestWorldMap();
                 return -1;
@@ -3252,7 +3959,7 @@ int wmSetupRandomEncounter()
                 if (prevCritter != nullptr) {
                     if (prevCritter != critter) {
                         if (encounterTableEntry->subEntiesLength != 1) {
-                            if (encounterTableEntry->subEntiesLength == 2 && !isInCombat()) {
+                            if (encounterTableEntry->subEntiesLength == 2 && !isInCombat() && critter != nullptr) {
                                 prevCritter->data.critter.combat.whoHitMe = critter;
                                 critter->data.critter.combat.whoHitMe = prevCritter;
 
@@ -3299,7 +4006,7 @@ int wmSetupRandomEncounter()
 }
 
 // wmSetupCritterObjs
-// 0x4C11FC
+// 0x4C11FC wmSetupCritterObjs
 static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critterCount)
 {
     if (encounterIndex == -1) {
@@ -3319,7 +4026,7 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
     for (int index = 0; index < encounter->entriesLength; index++) {
         EncounterEntry* encounterEntry = &(encounter->entries[index]);
 
-        if (encounterEntry->pid == -1) {
+        if (ProtoId(encounterEntry->pid) == ProtoId::Empty()) {
             continue;
         }
 
@@ -3350,23 +4057,23 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
                 continue;
             }
 
-            if (encounterEntry->pid == -1) {
+            if (ProtoId(encounterEntry->pid) == ProtoId::Empty()) {
                 continue;
             }
 
             Object* object;
-            if (objectCreateWithPid(&object, encounterEntry->pid) == -1) {
+            if (objectCreateWithProtoId(&object, ProtoId(encounterEntry->pid)) == -1) {
                 return -1;
             }
 
             if (*critterPtr == nullptr) {
-                if (PID_TYPE(encounterEntry->pid) == OBJ_TYPE_CRITTER) {
+                if (ProtoId(encounterEntry->pid).objectType() == OBJ_TYPE_CRITTER) {
                     *critterPtr = object;
                 }
             }
 
             if (encounterEntry->team != -1) {
-                if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
+                if (ProtoId(object).objectType() == OBJ_TYPE_CRITTER) {
                     object->data.critter.combat.team = encounterEntry->team;
                 }
             }
@@ -3377,17 +4084,17 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
                     object->sid = -1;
                 }
 
-                _obj_new_sid_inst(object, SCRIPT_TYPE_CRITTER, encounterEntry->scriptIdx - 1);
+                objectSetScript(object, SCRIPT_TYPE_CRITTER, encounterEntry->scriptIdx - 1);
             }
 
             if (encounter->position != ENCOUNTER_FORMATION_TYPE_SURROUNDING) {
                 objectSetLocation(object, tile, gElevation, nullptr);
             } else {
-                _obj_attempt_placement(object, tile, 0, 0);
+                objectAttemptPlacement(object, tile, ELEVATION_FIRST, 0);
             }
 
-            int direction = tileGetRotationTo(tile, gDude->tile);
-            objectSetRotation(object, direction, nullptr);
+            Rotation rotation = tileGetRotationTo(tile, gDude->tile);
+            objectSetRotation(object, rotation, nullptr);
 
             for (int itemIndex = 0; itemIndex < encounterEntry->itemsLength; itemIndex++) {
                 EncounterItem* encounterItem = &(encounterEntry->items[itemIndex]);
@@ -3404,11 +4111,12 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
                 }
 
                 Object* item;
-                if (objectCreateWithPid(&item, encounterItem->pid) == -1) {
+                const ProtoId protoId = ProtoId(encounterItem->pid);
+                if (objectCreateWithProtoId(&item, protoId) == -1) {
                     return -1;
                 }
 
-                if (encounterItem->pid == PROTO_ID_MONEY) {
+                if (protoId == ItemProtoTypeId::Money) {
                     if (perkHasRank(gDude, PERK_FORTUNE_FINDER)) {
                         quantity *= 2;
                     }
@@ -3421,10 +4129,15 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
                 _obj_disconnect(item, nullptr);
 
                 if (encounterItem->isEquipped) {
-                    if (_inven_wield(object, item, HAND_RIGHT) == -1) {
+                    if (inventoryEquip(object, item, HAND_RIGHT) == -1) {
                         debugPrint("\nERROR: wmSetupCritterObjs: Inven Wield Failed: %d on %s: Critter Fid: %d", item->pid, critterGetName(object), object->fid);
                     }
                 }
+            }
+
+            if ((encounterEntry->flags & ENCOUNTER_SUBINFO_DEAD) != 0
+                && ProtoId(object).objectType() == OBJ_TYPE_CRITTER) {
+                critterKill(object, ANIM_INVALID, false);
             }
         }
     }
@@ -3432,12 +4145,12 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
     return 0;
 }
 
-// 0x4C155C
+// 0x4C155C wmSetupRndNextTileNumInit
 static int wmSetupRndNextTileNumInit(Encounter* encounter)
 {
     for (int index = 0; index < 2; index++) {
-        wmRndCenterRotations[index] = 0;
-        wmRndTileDirs[index] = 0;
+        wmRndCenterRotations[index] = ROTATION_NE;
+        wmRndTileDirs[index] = ROTATION_NE;
         wmRndCenterTiles[index] = -1;
 
         if (index & 1) {
@@ -3452,7 +4165,7 @@ static int wmSetupRndNextTileNumInit(Encounter* encounter)
     switch (encounter->position) {
     case ENCOUNTER_FORMATION_TYPE_SURROUNDING:
         wmRndCenterTiles[0] = gDude->tile;
-        wmRndTileDirs[0] = randomBetween(0, ROTATION_COUNT - 1);
+        wmRndTileDirs[0] = static_cast<Rotation>(randomBetween(ROTATION_FIRST, ROTATION_LAST));
 
         wmRndOriginalCenterTile = wmRndCenterTiles[0];
 
@@ -3473,8 +4186,8 @@ static int wmSetupRndNextTileNumInit(Encounter* encounter)
             wmRndCenterRotations[0] = rsp->rotation;
             wmRndCenterRotations[1] = wmRndCenterRotations[0];
         } else {
-            wmRndCenterRotations[0] = 0;
-            wmRndCenterRotations[1] = 0;
+            wmRndCenterRotations[0] = ROTATION_NE;
+            wmRndCenterRotations[1] = ROTATION_NE;
 
             wmRndCenterTiles[0] = gDude->tile;
             wmRndCenterTiles[1] = gDude->tile;
@@ -3497,7 +4210,7 @@ static int wmSetupRndNextTileNumInit(Encounter* encounter)
 // Determines tile to place the next object in the EncounterEntry at.
 //
 // wmSetupRndNextTileNum
-// 0x4C16F0
+// 0x4C16F0 wmSetupRndNextTileNum
 static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounterEntry, int* tilePtr)
 {
     int tile;
@@ -3515,7 +4228,7 @@ static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounter
                 distance += critterGetStat(gDude, STAT_PERCEPTION);
 
                 if (perkHasRank(gDude, PERK_CAUTIOUS_NATURE)) {
-                    distance += 3;
+                    distance += perkGetCautiousNatureBonus();
                 }
             }
 
@@ -3528,19 +4241,20 @@ static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounter
                 origin = tileGetTileInDirection(gDude->tile, wmRndTileDirs[0], distance);
             }
 
-            if (++wmRndTileDirs[0] >= ROTATION_COUNT) {
-                wmRndTileDirs[0] = 0;
+            wmRndTileDirs[0]++;
+            if (wmRndTileDirs[0] >= ROTATION_COUNT) {
+                wmRndTileDirs[0] = ROTATION_FIRST;
             }
 
             int randomizedDistance = randomBetween(0, distance / 2);
-            int randomizedRotation = randomBetween(0, ROTATION_COUNT - 1);
+            Rotation randomizedRotation = static_cast<Rotation>(randomBetween(ROTATION_FIRST, ROTATION_LAST));
             tile = tileGetTileInDirection(origin, (randomizedRotation + wmRndTileDirs[0]) % ROTATION_COUNT, randomizedDistance);
             break;
         }
         case ENCOUNTER_FORMATION_TYPE_STRAIGHT_LINE:
             tile = wmRndCenterTiles[wmRndIndex];
             if (wmRndCallCount != 0) {
-                int rotation = (wmRndRotOffsets[wmRndIndex] + wmRndTileDirs[wmRndIndex]) % ROTATION_COUNT;
+                Rotation rotation = (wmRndTileDirs[wmRndIndex] + wmRndRotOffsets[wmRndIndex]) % ROTATION_COUNT;
                 int origin = tileGetTileInDirection(wmRndCenterTiles[wmRndIndex], rotation, encounter->spacing);
                 tile = tileGetTileInDirection(origin, (rotation + wmRndRotOffsets[wmRndIndex]) % ROTATION_COUNT, encounter->spacing);
                 wmRndCenterTiles[wmRndIndex] = tile;
@@ -3550,7 +4264,7 @@ static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounter
         case ENCOUNTER_FORMATION_TYPE_DOUBLE_LINE:
             tile = wmRndCenterTiles[wmRndIndex];
             if (wmRndCallCount != 0) {
-                int rotation = (wmRndRotOffsets[wmRndIndex] + wmRndTileDirs[wmRndIndex]) % ROTATION_COUNT;
+                Rotation rotation = (wmRndTileDirs[wmRndIndex] + wmRndRotOffsets[wmRndIndex]) % ROTATION_COUNT;
                 int origin = tileGetTileInDirection(wmRndCenterTiles[wmRndIndex], rotation, encounter->spacing);
                 tile = tileGetTileInDirection(origin, (rotation + wmRndRotOffsets[wmRndIndex]) % ROTATION_COUNT, encounter->spacing);
                 wmRndCenterTiles[wmRndIndex] = tile;
@@ -3560,7 +4274,7 @@ static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounter
         case ENCOUNTER_FORMATION_TYPE_WEDGE:
             tile = wmRndCenterTiles[wmRndIndex];
             if (wmRndCallCount != 0) {
-                tile = tileGetTileInDirection(wmRndCenterTiles[wmRndIndex], (wmRndRotOffsets[wmRndIndex] + wmRndTileDirs[wmRndIndex]) % ROTATION_COUNT, encounter->spacing);
+                tile = tileGetTileInDirection(wmRndCenterTiles[wmRndIndex], (wmRndTileDirs[wmRndIndex] + wmRndRotOffsets[wmRndIndex]) % ROTATION_COUNT, encounter->spacing);
                 wmRndCenterTiles[wmRndIndex] = tile;
                 wmRndIndex = 1 - wmRndIndex;
             }
@@ -3610,7 +4324,7 @@ static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounter
     return 0;
 }
 
-// 0x4C1A64
+// 0x4C1A64 wmEvalTileNumForPlacement
 bool wmEvalTileNumForPlacement(int tile)
 {
     if (_obj_blocking_at(gDude, tile, gElevation) != nullptr) {
@@ -3624,7 +4338,7 @@ bool wmEvalTileNumForPlacement(int tile)
     return true;
 }
 
-// 0x4C1AC8
+// 0x4C1AC8 wmEvalConditional
 static bool wmEvalConditional(EncounterCondition* condition, int* critterCountPtr)
 {
     int value;
@@ -3636,7 +4350,7 @@ static bool wmEvalConditional(EncounterCondition* condition, int* critterCountPt
         matches = true;
         switch (conditionEntry->type) {
         case ENCOUNTER_CONDITION_TYPE_GLOBAL:
-            value = gameGetGlobalVar(conditionEntry->param);
+            value = gameGetGlobalVar(static_cast<GameGlobalVar>(conditionEntry->param));
             if (!wmEvalSubConditional(value, conditionEntry->conditionalOperator, conditionEntry->value)) {
                 matches = false;
             }
@@ -3670,6 +4384,8 @@ static bool wmEvalConditional(EncounterCondition* condition, int* critterCountPt
                 matches = false;
             }
             break;
+        default:
+            break;
         }
 
         if (!matches) {
@@ -3683,8 +4399,8 @@ static bool wmEvalConditional(EncounterCondition* condition, int* critterCountPt
     return matches;
 }
 
-// 0x4C1C0C
-static bool wmEvalSubConditional(int operand1, int condionalOperator, int operand2)
+// 0x4C1C0C wmEvalSubConditional
+static bool wmEvalSubConditional(int operand1, EncounterConditionalOperator condionalOperator, int operand2)
 {
     switch (condionalOperator) {
     case ENCOUNTER_CONDITIONAL_OPERATOR_EQUAL:
@@ -3695,12 +4411,12 @@ static bool wmEvalSubConditional(int operand1, int condionalOperator, int operan
         return operand1 < operand2;
     case ENCOUNTER_CONDITIONAL_OPERATOR_GREATER_THAN:
         return operand1 > operand2;
+    default:
+        return false;
     }
-
-    return false;
 }
 
-// 0x4C1C50
+// 0x4C1C50 wmGameTimeIncrement
 static bool wmGameTimeIncrement(int ticksToAdd)
 {
     if (ticksToAdd == 0) {
@@ -3709,14 +4425,18 @@ static bool wmGameTimeIncrement(int ticksToAdd)
 
     // SFALL: Fix Pathfinder perk.
     int pathfinderRank = perkGetRank(gDude, PERK_PATHFINDER);
-    double bonus = static_cast<double>(ticksToAdd) * static_cast<double>(pathfinderRank) * 0.25 + gGameTimeIncRemainder;
-    gGameTimeIncRemainder = modf(bonus, &bonus);
-    ticksToAdd -= static_cast<int>(bonus);
+    double newTicks = static_cast<double>(ticksToAdd) * (1.0 - static_cast<double>(pathfinderRank) * 0.25) * gScriptWorldMapMulti + gameTimeIncRemainder;
+    gameTimeIncRemainder = modf(newTicks, &newTicks);
+    ticksToAdd = static_cast<int>(newTicks);
 
     while (ticksToAdd != 0) {
         unsigned int gameTime = gameTimeGetTime();
         unsigned int nextEventTime = queueGetNextEventTime();
-        int ticksToNextEvent = nextEventTime >= gameTime ? ticksToAdd : nextEventTime - gameTime;
+        int ticksToNextEvent = ticksToAdd;
+        if (ticksToAdd > 0 && nextEventTime != 0) {
+            const unsigned int ticksUntilEvent = nextEventTime > gameTime ? nextEventTime - gameTime : 0;
+            ticksToNextEvent = static_cast<int>(std::min(ticksUntilEvent, static_cast<unsigned int>(ticksToAdd)));
+        }
         ticksToAdd -= ticksToNextEvent;
 
         gameTimeAddTicks(ticksToNextEvent);
@@ -3727,7 +4447,9 @@ static bool wmGameTimeIncrement(int ticksToAdd)
             wmInterfaceRefreshDate(true);
         }
 
-        if (queueProcessEvents()) {
+        EventType interruption;
+        queueProcessEvents(&interruption);
+        if (interruption == EVENT_TYPE_POISON || _game_user_wants_to_quit != GAME_QUIT_REQUEST_NONE) {
             break;
         }
     }
@@ -3737,7 +4459,7 @@ static bool wmGameTimeIncrement(int ticksToAdd)
 
 // Reads .msk file if needed.
 //
-// 0x4C1CE8
+// 0x4C1CE8 wmGrabTileWalkMask
 static int wmGrabTileWalkMask(int tileIdx)
 {
     TileInfo* tileInfo = &(wmTileInfoList[tileIdx]);
@@ -3773,7 +4495,7 @@ static int wmGrabTileWalkMask(int tileIdx)
     return rc;
 }
 
-// 0x4C1D9C
+// 0x4C1D9C wmWorldPosInvalid
 static bool wmWorldPosInvalid(int x, int y)
 {
     int tileIdx = y / WM_TILE_HEIGHT * wmNumHorizontalTiles + x / WM_TILE_WIDTH % wmNumHorizontalTiles;
@@ -3795,17 +4517,14 @@ static bool wmWorldPosInvalid(int x, int y)
     return (mask[pos] & bit) != 0;
 }
 
-// Ledger H-13: non-static — the walk-destination setter (Bresenham line
-// state) is the sim-side entry the UI click/hotkey handlers call, and the
-// headless probe drives the extracted travel tick through it.
-//
-// 0x4C1E54
+// 0x4C1E54 wmPartyInitWalking
 void wmPartyInitWalking(int x, int y)
 {
     wmGenData.walkDestinationX = x;
     wmGenData.walkDestinationY = y;
-    wmGenData.currentAreaId = -1;
+    wmGenData.currentAreaId = CITY_INVALID;
     wmGenData.isWalking = true;
+    wmLastTravelTick = getTicks();
 
     int dx = abs(x - wmGenData.worldPosX);
     int dy = abs(y - wmGenData.worldPosY);
@@ -3845,7 +4564,26 @@ void wmPartyInitWalking(int x, int y)
     }
 }
 
-// 0x4C1F90
+bool wmTravelTickDue(unsigned int now)
+{
+    // The default previously advanced once per rendered frame. Use the normal
+    // frame budget in gameplay time so slow motion doesn't slow input/rendering.
+    unsigned int delay = worldmapTravelDelay == 0 ? 1000 / 60 : worldmapTravelDelay;
+
+    if (getTicksBetween(now, wmLastTravelTick) < delay) {
+        return false;
+    }
+
+    wmLastTravelTick += delay;
+    if (getTicksBetween(now, wmLastTravelTick) >= delay) {
+        // Drop accumulated ticks after a stall instead of advancing in bursts.
+        wmLastTravelTick = now;
+    }
+
+    return true;
+}
+
+// 0x4C1F90 wmPartyWalkingStep
 static void wmPartyWalkingStep()
 {
     if (wmGenData.walkDistance <= 0) {
@@ -3914,6 +4652,12 @@ static void wmPartyWalkingStep()
             }
         }
 
+        if (worldmapTrailMarkers) {
+            SubtileInfo* markerSubtile;
+            wmFindCurSubTileFromPos(wmGenData.worldPosX, wmGenData.worldPosY, &markerSubtile);
+            wmAddTrailMarker(markerSubtile->terrain, wmGenData.worldPosX, wmGenData.worldPosY);
+        }
+
         wmGenData.walkDistance -= 1;
         if (wmGenData.walkDistance == 0) {
             wmGenData.walkDestinationY = 0;
@@ -3923,106 +4667,35 @@ static void wmPartyWalkingStep()
     }
 }
 
-// Ledger H-14 (extracted from wmInterfaceInit): sim-side steps of the
-// map -> worldmap transition. Save & unload the active map...
-void wmTransitionSaveMap()
-{
-    // On a VIEWER the world is server-authoritative and gets torn down + rebuilt by
-    // the next rebaseline blob (applyBlob → mapLoad → _obj_remove_all). Running the
-    // vanilla local save here would _obj_remove_all NOW and free the client's
-    // player-actor objects — which lack OBJECT_NO_REMOVE on the viewer (stripped by
-    // _obj_load_player_actor so extras die on rebaseline) — leaving gDude and glide
-    // refs dangling → heap-use-after-free at the next interface paint
-    // (wmInterfaceExit → critterGetItem1(gDude)) and in advanceGlides. The server
-    // and single-player still save normally (their actors carry NO_REMOVE).
-    if (clientViewerActive()) {
-        return;
-    }
-    _map_save_in_game(true);
-}
+// 0x4C219C wmInterfaceScrollTabsStart
 
-// ...and, once the worldmap session is up, suspend and clear the script
-// engine (pairs wmTransitionResumeScripts).
-void wmTransitionSuspendScripts()
-{
-    scriptsDisable();
-
-    // ►►►► THE VIEWER'S HALF OF @1b007f6, AND IT KILLED THE CLIENT. The server driver
-    // stopped doing this destructive step at screen-open for exactly one reason:
-    // vanilla's worldmap has ONE exit (enter a location) so a mapLoadById always
-    // rebuilds what was destroyed, while OURS can exit having loaded nothing (ESC, and
-    // every pump bail). The client's worldmap has the same two doors — and the same
-    // teardown, which nobody moved. The sibling above already refuses the object half
-    // for a viewer; this is the script half.
-    //
-    // Left in, it is a hard crash, not a degradation: _scr_remove_all SKIPS scripts
-    // flagged SCRIPT_FLAG_0x10 (the dude script and every party member) but still calls
-    // programListFree(), which frees their Program. Those survivors keep both the freed
-    // pointer AND SCRIPT_FLAG_0x01 ("program already loaded"), so scriptExecProc never
-    // reloads them — it reads program->flags out of freed memory and calls
-    // _executeProcedure on it. Cancelling the trip re-enables scripts over that
-    // wreckage, and the next map_update heartbeat runs it:
-    //   _executeProcedure -> _setupCall -> programReturnStackPushValue: "Stack overflow"
-    //   (a garbage return-stack count) -> programFatalError -> siglongjmp on a jmp_buf
-    //   that was never set -> SIGSEGV.
-    // Exactly the trace in the 2026-07-27 core (queueProcessEvents ->
-    // scriptsExecMapUpdateScripts -> scriptExecProc), and it is the SECOND worldmap trip
-    // that dies because the first one is what frees the programs.
-    //
-    // Skipping it costs the viewer nothing: scriptsDisable() alone covers the whole trip
-    // (scriptExecProc is the single funnel for every proc, queued timed events included,
-    // and early-returns while disabled), and the real teardown still happens where it
-    // belongs — the rebaseline's mapLoad -> _obj_remove_all -> _scr_remove_all. Single
-    // player keeps the vanilla behavior; it has no ESC out of the worldmap.
-    if (clientViewerActive()) {
-        return;
-    }
-
-    _scr_remove_all();
-}
-
-// Ledger H-15 (extracted from wmInterfaceExit): clear the staged random
-// encounter on leaving the worldmap...
-void wmEncounterStagingClear()
-{
-    wmGenData.encounterIconIsVisible = false;
-    wmGenData.encounterMapId = -1;
-    wmGenData.encounterTableId = -1;
-    wmGenData.encounterEntryId = -1;
-    // Drop an unflushed description with the encounter it describes. Single player
-    // never flushes (its presenter printed the line at the source, suppression flag
-    // and all), and this is the one call vanilla already makes on every worldmap
-    // exit — so the buffer cannot survive into a later, unrelated encounter.
-    wmEncounterDescription[0] = '\0';
-}
-
-// Emit the encounter description that mapLoad's suppression window swallowed. Called
-// by the server's worldmap driver immediately after the encounter map is loaded, i.e.
-// once emissions are live again and the world the line is about actually exists. A
-// no-op when there is nothing pending, so calling it on a plain city arrival is free.
-void worldmapForceNextEncounter()
-{
-    wmForceNextEncounter = true;
-}
-
-void wmEncounterDescriptionFlush()
-{
-    if (wmEncounterDescription[0] == '\0') {
-        return;
-    }
-    presenter()->consoleMessage(wmEncounterDescription);
-    wmEncounterDescription[0] = '\0';
-}
-
-// ...and resume the script engine for the entered map.
-void wmTransitionResumeScripts()
-{
-    scriptsEnable();
-}
+// 0x4C2270 wmInterfaceScrollTabsStop
 
 // NOTE: Inlined.
 //
-// 0x4C340C
+// 0x4C2290 wmInterfaceScrollTabsUpdate
+
+// 0x4C2324 wmInterfaceInit
+
+// 0x4C2E44 wmInterfaceExit
+
+// NOTE: Inlined.
+//
+// 0x4C31E8 wmInterfaceScroll
+
+// FIXME: There is small bug in this function. There is [success] flag returned
+// by reference so that calling code can update scrolling mouse cursor to invalid
+// range. It works OK on straight directions. But in diagonals when scrolling in
+// one direction is possible (and in fact occured), it will still be reported as
+// error.
+//
+// 0x4C3200 wmInterfaceScrollPixel
+
+// 0x4C32EC wmMouseBkProc
+
+// NOTE: Inlined.
+//
+// 0x4C340C wmMarkSubTileOffsetVisited
 static int wmMarkSubTileOffsetVisited(int tile, int subtileX, int subtileY, int offsetX, int offsetY)
 {
     return wmMarkSubTileOffsetVisitedFunc(tile, subtileX, subtileY, offsetX, offsetY, SUBTILE_STATE_VISITED);
@@ -4030,14 +4703,14 @@ static int wmMarkSubTileOffsetVisited(int tile, int subtileX, int subtileY, int 
 
 // NOTE: Inlined.
 //
-// 0x4C3420
+// 0x4C3420 wmMarkSubTileOffsetKnown
 static int wmMarkSubTileOffsetKnown(int tile, int subtileX, int subtileY, int offsetX, int offsetY)
 {
     return wmMarkSubTileOffsetVisitedFunc(tile, subtileX, subtileY, offsetX, offsetY, SUBTILE_STATE_KNOWN);
 }
 
-// 0x4C3434
-static int wmMarkSubTileOffsetVisitedFunc(int tile, int subtileX, int subtileY, int offsetX, int offsetY, int subtileState)
+// 0x4C3434 wmMarkSubTileOffsetVisitedFunc
+static int wmMarkSubTileOffsetVisitedFunc(int tile, int subtileX, int subtileY, int offsetX, int offsetY, SubtileState subtileState)
 {
     int actualTile;
     int actualSubtileX;
@@ -4094,7 +4767,7 @@ static int wmMarkSubTileOffsetVisitedFunc(int tile, int subtileX, int subtileY, 
     return 0;
 }
 
-// 0x4C3550
+// 0x4C3550 wmMarkSubTileRadiusVisited
 static void wmMarkSubTileRadiusVisited(int x, int y)
 {
     int radius = 1;
@@ -4106,7 +4779,52 @@ static void wmMarkSubTileRadiusVisited(int x, int y)
     wmSubTileMarkRadiusVisited(x, y, radius);
 }
 
-// 0x4C35A8
+static void wmSubTileMarkRadiusKnown(int x, int y, int radius)
+{
+    int tile = x / WM_TILE_WIDTH % wmNumHorizontalTiles + y / WM_TILE_HEIGHT * wmNumHorizontalTiles;
+    int subtileX = x % WM_TILE_WIDTH / WM_SUBTILE_SIZE;
+    int subtileY = y % WM_TILE_HEIGHT / WM_SUBTILE_SIZE;
+
+    for (int offsetY = -radius; offsetY <= radius; offsetY++) {
+        for (int offsetX = -radius; offsetX <= radius; offsetX++) {
+            // NOTE: Uninline.
+            wmMarkSubTileOffsetKnown(tile, subtileX, subtileY, offsetX, offsetY);
+        }
+    }
+}
+
+void wmAreaGetMarkWorldPos(CityInfo* city, int* xPtr, int* yPtr)
+{
+    assert(city != nullptr);
+    assert(xPtr != nullptr);
+    assert(yPtr != nullptr);
+
+    int markHalfWidth = WM_VIEW_X;
+    int markHalfHeight = WM_VIEW_Y;
+
+    switch (city->size) {
+    case CITY_SIZE_SMALL:
+        markHalfWidth = 7;
+        markHalfHeight = 6;
+        break;
+    case CITY_SIZE_MEDIUM:
+        markHalfWidth = 12;
+        markHalfHeight = 11;
+        break;
+    case CITY_SIZE_LARGE:
+        break;
+    default:
+        break;
+    }
+
+    int x = city->x + markHalfWidth - WM_VIEW_X;
+    int y = city->y + markHalfHeight - WM_VIEW_Y;
+
+    *xPtr = std::max(x, 0);
+    *yPtr = std::max(y, 0);
+}
+
+// 0x4C35A8 wmSubTileMarkRadiusVisited
 int wmSubTileMarkRadiusVisited(int x, int y, int radius)
 {
     int tile;
@@ -4150,12 +4868,14 @@ int wmSubTileMarkRadiusVisited(int x, int y, int radius)
             }
         }
         break;
+    default:
+        break;
     }
 
     return 0;
 }
 
-// 0x4C3740
+// 0x4C3740 wmSubTileGetVisitedState
 int wmSubTileGetVisitedState(int x, int y, int* statePtr)
 {
     TileInfo* tile;
@@ -4168,6 +4888,14 @@ int wmSubTileGetVisitedState(int x, int y, int* statePtr)
     return 0;
 }
 
+// Load tile art if needed.
+//
+// 0x4C37EC wmTileGrabArt
+
+// 0x4C3830 wmInterfaceRefresh
+
+// 0x4C3C9C wmInterfaceRefreshDate
+
 // The city-circle sprite dimensions are pure GEOMETRY that the sim reads (area
 // hit-testing, worldmap positioning) but only the worldmap UI ever locks the art:
 // `wmSphereData[].frmImage` is locked by wmInterfaceInit and unlocked by
@@ -4179,13 +4907,13 @@ int wmSubTileGetVisitedState(int x, int y, int* statePtr)
 // Lock on demand and restore, exactly like the CE fix already carried by
 // wmTeleportToArea below. Locking is idempotent-safe: when the UI already holds
 // the lock we read straight through and leave it alone.
-static void wmCitySizeDimensions(int citySize, int* widthPtr, int* heightPtr)
+static void wmCitySizeDimensions(CitySize citySize, int* widthPtr, int* heightPtr)
 {
     CitySizeDescription* citySizeDescription = &(wmSphereData[citySize]);
 
     bool wasLocked = citySizeDescription->frmImage.isLocked();
     if (!wasLocked) {
-        citySizeDescription->frmImage.lock(citySizeDescription->fid);
+        citySizeDescription->frmImage.lock(FrmId(citySizeDescription->fid));
     }
 
     *widthPtr = citySizeDescription->frmImage.getWidth();
@@ -4206,7 +4934,7 @@ static void wmHotspotDimensions(int* widthPtr, int* heightPtr)
 {
     bool wasLocked = wmGenData.hotspotNormalFrmImage.isLocked();
     if (!wasLocked) {
-        wmGenData.hotspotNormalFrmImage.lock(buildFid(OBJ_TYPE_INTERFACE, 168, 0, 0, 0));
+        wmGenData.hotspotNormalFrmImage.lock(InterfaceFrameId::TownMapHotspot1);
     }
 
     *widthPtr = wmGenData.hotspotNormalFrmImage.getWidth();
@@ -4217,21 +4945,36 @@ static void wmHotspotDimensions(int* widthPtr, int* heightPtr)
     }
 }
 
-int wmAreaCount()
+// 0x4C3F00 wmMatchWorldPosToArea
+int wmMatchWorldPosToArea(int x, int y, City* areaIdxPtr)
 {
-    return wmMaxAreaNum;
-}
+    assert(wmAreaInfoList != nullptr);
+    assert(areaIdxPtr != nullptr);
 
-// 0x4C3F00
-int wmMatchWorldPosToArea(int x, int y, int* areaIdxPtr)
-{
     int v3 = y + WM_VIEW_Y;
     int v4 = x + WM_VIEW_X;
 
-    int index;
-    for (index = 0; index < wmMaxAreaNum; index++) {
+    CityInfo* carCity = cityIsValid(CITY_CAR_OUT_OF_GAS)
+        ? &(wmAreaInfoList[CITY_CAR_OUT_OF_GAS])
+        : nullptr;
+    if (carCity != nullptr && carCity->state != CITY_STATE_UNKNOWN) {
+        int sphereWidth;
+        int sphereHeight;
+        wmCitySizeDimensions(carCity->size, &sphereWidth, &sphereHeight);
+        if (v4 >= carCity->x && v3 >= carCity->y && v4 <= carCity->x + sphereWidth && v3 <= carCity->y + sphereHeight) {
+            *areaIdxPtr = CITY_CAR_OUT_OF_GAS;
+            return 0;
+        }
+    }
+
+    City index;
+    for (index = CITY_FIRST; index < wmMaxAreaNum; index++) {
+        if (index == CITY_CAR_OUT_OF_GAS) {
+            continue;
+        }
+
         CityInfo* city = &(wmAreaInfoList[index]);
-        if (city->state) {
+        if (city->state != CITY_STATE_UNKNOWN) {
             if (v4 >= city->x && v3 >= city->y) {
                 int sphereWidth;
                 int sphereHeight;
@@ -4244,7 +4987,7 @@ int wmMatchWorldPosToArea(int x, int y, int* areaIdxPtr)
     }
 
     if (index == wmMaxAreaNum) {
-        *areaIdxPtr = -1;
+        *areaIdxPtr = CITY_INVALID;
     } else {
         *areaIdxPtr = index;
     }
@@ -4252,9 +4995,32 @@ int wmMatchWorldPosToArea(int x, int y, int* areaIdxPtr)
     return 0;
 }
 
+int wmAreaCount()
+{
+    return wmMaxAreaNum;
+}
+
+// 0x4C3FA8 wmInterfaceDrawCircleOverlay
+
+// Helper function that dims specified rectangle in given buffer. It's used to
+// slightly darken subtile which is known, but not visited.
+//
+// 0x4C40A8 wmInterfaceDrawSubTileRectFogged
+
+// 0x4C40E4 wmInterfaceDrawSubTileList
+
+// 0x4C41EC wmDrawCursorStopped
+
+// 0x4C4490 wmCursorIsVisible
+
+void wmResetTerrainInfo()
+{
+    wmTerrainInfoIsVisible = false;
+}
+
 // NOTE: Inlined.
 //
-// 0x4C44D8
+// 0x4C44D8 wmGetAreaName
 int wmGetAreaName(CityInfo* city, char* name)
 {
     MessageListItem messageListItem;
@@ -4267,8 +5033,8 @@ int wmGetAreaName(CityInfo* city, char* name)
 
 // Copy city short name.
 //
-// 0x4C450C
-int wmGetAreaIdxName(int areaIdx, char* name)
+// 0x4C450C wmGetAreaIdxName
+int wmGetAreaIdxName(City areaIdx, char* name)
 {
     MessageListItem messageListItem;
 
@@ -4280,15 +5046,17 @@ int wmGetAreaIdxName(int areaIdx, char* name)
 
 // Returns true if world area is known.
 //
-// 0x4C453C
-bool wmAreaIsKnown(int areaIdx)
+// 0x4C453C wmAreaIsKnown
+bool wmAreaIsKnown(City areaIdx)
 {
     if (!cityIsValid(areaIdx)) {
         return false;
     }
 
     CityInfo* city = &(wmAreaInfoList[areaIdx]);
-    if (city->visitedState) {
+    if (city->visitedState == VisitedState::Known
+        || city->visitedState == VisitedState::Visited
+        || city->visitedState == VisitedState::KnownFo1) {
         if (city->state == CITY_STATE_KNOWN) {
             return true;
         }
@@ -4297,25 +5065,28 @@ bool wmAreaIsKnown(int areaIdx)
     return false;
 }
 
-// 0x4C457C
-int wmAreaVisitedState(int areaIdx)
+// 0x4C457C wmAreaVisitedState
+VisitedState wmAreaVisitedState(City areaIdx)
 {
     if (!cityIsValid(areaIdx)) {
-        return 0;
+        return VisitedState::Unknown;
     }
 
     CityInfo* city = &(wmAreaInfoList[areaIdx]);
-    if (city->visitedState && city->state == CITY_STATE_KNOWN) {
+    if ((city->visitedState == VisitedState::Known
+            || city->visitedState == VisitedState::Visited
+            || city->visitedState == VisitedState::KnownFo1)
+        && city->state == CITY_STATE_KNOWN) {
         return city->visitedState;
     }
 
-    return 0;
+    return VisitedState::Unknown;
 }
 
-// 0x4C45BC
-bool wmMapIsKnown(int mapIdx)
+// 0x4C45BC wmMapIsKnown
+bool wmMapIsKnown(Map mapIdx)
 {
-    int areaIdx;
+    City areaIdx;
     if (wmMatchAreaFromMap(mapIdx, &areaIdx) != 0) {
         return false;
     }
@@ -4335,43 +5106,60 @@ bool wmMapIsKnown(int mapIdx)
     return true;
 }
 
-// 0x4C4624
-int wmAreaMarkVisited(int areaIdx)
+// 0x4C4624 wmAreaMarkVisited
+int wmAreaMarkVisited(City areaIdx)
 {
-    return wmAreaMarkVisitedState(areaIdx, CITY_STATE_VISITED);
+    return wmAreaMarkVisitedState(areaIdx, VisitedState::Visited);
 }
 
-// 0x4C4634
-bool wmAreaMarkVisitedState(int areaIdx, int state)
+// 0x4C4634 wmAreaMarkVisitedState
+bool wmAreaMarkVisitedState(City areaIdx, VisitedState state)
 {
     if (!cityIsValid(areaIdx)) {
         return false;
     }
 
     CityInfo* city = &(wmAreaInfoList[areaIdx]);
-    int oldVisitedState = city->visitedState;
-    if (city->state == CITY_STATE_KNOWN && state != 0) {
-        wmMarkSubTileRadiusVisited(city->x, city->y);
+    VisitedState oldVisitedState = city->visitedState;
+    bool noRadius = state == VisitedState::KnownFo1;
+    if (noRadius) {
+        state = VisitedState::Known;
+    }
+
+    int x;
+    int y;
+    wmAreaGetMarkWorldPos(city, &x, &y);
+
+    SubtileInfo* subtile;
+    if (wmFindCurSubTileFromPos(x, y, &subtile) == -1) {
+        return false;
+    }
+
+    SubtileState oldSubtileState = subtile->state;
+
+    if (city->state == CITY_STATE_KNOWN && state != VisitedState::Unknown) {
+        if (state == VisitedState::Visited) {
+            wmMarkSubTileRadiusVisited(x, y);
+        } else if (!noRadius) {
+            wmSubTileMarkRadiusKnown(x, y, 1);
+        }
     }
 
     city->visitedState = state;
 
-    SubtileInfo* subtile;
-    if (wmFindCurSubTileFromPos(city->x, city->y, &subtile) == -1) {
-        return false;
-    }
-
-    if (state == 1) {
-        subtile->state = SUBTILE_STATE_KNOWN;
-    } else if (state == 2 && oldVisitedState == 0) {
-        city->visitedState = 1;
+    if (state == VisitedState::Known) {
+        subtile->state = oldSubtileState == SUBTILE_STATE_UNKNOWN
+            ? SUBTILE_STATE_KNOWN
+            : oldSubtileState;
+    } else if (state == VisitedState::Visited && oldVisitedState == VisitedState::Unknown) {
+        city->visitedState = VisitedState::Known;
     }
 
     return true;
 }
 
-// 0x4C46CC
-bool wmAreaSetVisibleState(int areaIdx, int state, bool force)
+// 0x4C46CC wmAreaSetVisibleState
+bool wmAreaSetVisibleState(City areaIdx, CityState state, bool force)
 {
     if (!cityIsValid(areaIdx)) {
         return false;
@@ -4386,8 +5174,8 @@ bool wmAreaSetVisibleState(int areaIdx, int state, bool force)
     return false;
 }
 
-// 0x4C4710
-int wmAreaSetWorldPos(int areaIdx, int x, int y)
+// 0x4C4710 wmAreaSetWorldPos
+int wmAreaSetWorldPos(City areaIdx, int x, int y)
 {
     if (!cityIsValid(areaIdx)) {
         return -1;
@@ -4410,7 +5198,7 @@ int wmAreaSetWorldPos(int areaIdx, int x, int y)
 
 // Returns current town x/y.
 //
-// 0x4C47A4
+// 0x4C47A4 wmGetPartyWorldPos
 int wmGetPartyWorldPos(int* xPtr, int* yPtr)
 {
     if (xPtr != nullptr) {
@@ -4426,8 +5214,8 @@ int wmGetPartyWorldPos(int* xPtr, int* yPtr)
 
 // Returns current town.
 //
-// 0x4C47C0
-int wmGetPartyCurArea(int* areaIdxPtr)
+// 0x4C47C0 wmGetPartyCurArea
+int wmGetPartyCurArea(City* areaIdxPtr)
 {
     if (areaIdxPtr != nullptr) {
         *areaIdxPtr = wmGenData.currentAreaId;
@@ -4437,8 +5225,16 @@ int wmGetPartyCurArea(int* areaIdxPtr)
     return -1;
 }
 
-// 0x4C47D8
-static void wmMarkAllSubTiles(int state)
+bool wmStartWorldPosIsConfigured()
+{
+    int x;
+    int y;
+    return wmGetStartWorldMapConfigValue("worldmap_x", &x)
+        || wmGetStartWorldMapConfigValue("worldmap_y", &y);
+}
+
+// 0x4C47D8 wmMarkAllSubTiles
+static void wmMarkAllSubTiles(SubtileState state)
 {
     for (int tileIndex = 0; tileIndex < wmMaxTileNum; tileIndex++) {
         TileInfo* tile = &(wmTileInfoList[tileIndex]);
@@ -4451,7 +5247,17 @@ static void wmMarkAllSubTiles(int state)
     }
 }
 
-// 0x4C4DA4
+// 0x4C4850 wmTownMap
+
+// 0x4C485C wmTownMapFunc
+
+// 0x4C4A6C wmTownMapInit
+
+// 0x4C4BD0 wmTownMapRefresh
+
+// 0x4C4D00 wmTownMapExit
+
+// 0x4C4DA4 wmCarUseGas
 int wmCarUseGas(int amount)
 {
     if (gameGetGlobalVar(GVAR_NEW_RENO_SUPER_CAR) != 0) {
@@ -4477,7 +5283,7 @@ int wmCarUseGas(int amount)
 
 // Returns amount of fuel that does not fit into tank.
 //
-// 0x4C4E34
+// 0x4C4E34 wmCarFillGas
 int wmCarFillGas(int amount)
 {
     if ((amount + wmGenData.carFuel) <= CAR_FUEL_MAX) {
@@ -4492,29 +5298,87 @@ int wmCarFillGas(int amount)
     return remaining;
 }
 
-// 0x4C4E74
+// 0x4C4E74 wmCarGasAmount
 int wmCarGasAmount()
 {
     return wmGenData.carFuel;
 }
 
-// 0x4C4E7C
+bool wmLockCarInterfaceArt(InterfaceFrameId artIndex, Art** artPtr, CacheEntry** handlePtr)
+{
+    if (artIndex < InterfaceFrameId::First || artIndex > InterfaceFrameId::Last) {
+        return false;
+    }
+
+    CacheEntry* handle = INVALID_CACHE_ENTRY;
+    Art* art = artLock(artIndex, &handle);
+    if (art == nullptr) {
+        return false;
+    }
+
+    int width = artGetWidth(art);
+    int height = artGetHeight(art);
+    if (width <= 0 || height <= 0 || worldmapLayout.carX() + width > worldmapLayout.width() || worldmapLayout.carY() + height > worldmapLayout.height()) {
+        artUnlock(handle);
+        return false;
+    }
+
+    *artPtr = art;
+    *handlePtr = handle;
+
+    return true;
+}
+
+void wmSetCarInterfaceArt(InterfaceFrameId artIndex)
+{
+    Art* art = nullptr;
+    CacheEntry* handle = INVALID_CACHE_ENTRY;
+    if (!wmLockCarInterfaceArt(artIndex, &art, &handle)) {
+        artIndex = kDefaultCarInterfaceArtFrmId;
+
+        if (!wmLockCarInterfaceArt(artIndex, &art, &handle)) {
+            return;
+        }
+    }
+
+    carInterfaceArtFrmId = artIndex;
+
+    if (wmGenData.carImageFrm == nullptr) {
+        artUnlock(handle);
+        return;
+    }
+
+    artUnlock(wmGenData.carImageFrmHandle);
+    wmGenData.carImageFrmHandle = handle;
+    wmGenData.carImageFrm = art;
+    wmGenData.carImageFrmWidth = artGetWidth(wmGenData.carImageFrm);
+    wmGenData.carImageFrmHeight = artGetHeight(wmGenData.carImageFrm);
+
+    int frameCount = artGetFrameCount(wmGenData.carImageFrm);
+    if (frameCount <= 0 || wmGenData.carImageCurrentFrameIndex >= frameCount) {
+        wmGenData.carImageCurrentFrameIndex = 0;
+    }
+
+    wmRefreshInterfaceOverlay(true);
+}
+
+// 0x4C4E7C wmCarIsOutOfGas
 bool wmCarIsOutOfGas()
 {
     return wmGenData.carFuel <= 0;
 }
 
-// 0x4C4E8C
+// 0x4C4E8C wmCarCurrentArea
 int wmCarCurrentArea()
 {
     return wmGenData.currentCarAreaId;
 }
 
-// 0x4C4E94
+// 0x4C4E94 wmCarGiveToParty
 int wmCarGiveToParty()
 {
     MessageListItem messageListItem;
-    memcpy(&messageListItem, &gWorldmapMessageListItem, sizeof(MessageListItem));
+    memcpy(&messageListItem, &worldmapMessageListItem, sizeof(MessageListItem));
 
     if (wmGenData.carFuel <= 0) {
         // The car is out of power.
@@ -4528,21 +5392,21 @@ int wmCarGiveToParty()
     MapTransition transition;
     memset(&transition, 0, sizeof(transition));
 
-    transition.map = -2;
+    transition.map = MAP_TRANSITION;
     mapSetTransition(&transition);
 
     CityInfo* city = &(wmAreaInfoList[CITY_CAR_OUT_OF_GAS]);
     city->state = CITY_STATE_UNKNOWN;
-    city->visitedState = 0;
+    city->visitedState = VisitedState::Unknown;
 
     return 0;
 }
 
-// 0x4C4F28
+// 0x4C4F28 wmSfxMaxCount
 int wmSfxMaxCount()
 {
-    int mapIdx = mapGetCurrentMap();
-    if (mapIdx < 0 || mapIdx >= wmMaxMapNum) {
+    Map mapIdx = mapGetCurrentMap();
+    if (!mapIsValid(mapIdx)) {
         return -1;
     }
 
@@ -4550,11 +5414,11 @@ int wmSfxMaxCount()
     return map->ambientSoundEffectsLength;
 }
 
-// 0x4C4F5C
+// 0x4C4F5C wmSfxRollNextIdx
 int wmSfxRollNextIdx()
 {
-    int mapIdx = mapGetCurrentMap();
-    if (mapIdx < 0 || mapIdx >= wmMaxMapNum) {
+    Map mapIdx = mapGetCurrentMap();
+    if (!mapIsValid(mapIdx)) {
         return -1;
     }
 
@@ -4580,7 +5444,7 @@ int wmSfxRollNextIdx()
     return -1;
 }
 
-// 0x4C5004
+// 0x4C5004 wmSfxIdxName
 int wmSfxIdxName(int sfxIdx, char** namePtr)
 {
     if (namePtr == nullptr) {
@@ -4589,8 +5453,8 @@ int wmSfxIdxName(int sfxIdx, char** namePtr)
 
     *namePtr = nullptr;
 
-    int mapIdx = mapGetCurrentMap();
-    if (mapIdx < 0 || mapIdx >= wmMaxMapNum) {
+    Map mapIdx = mapGetCurrentMap();
+    if (!mapIsValid(mapIdx)) {
         return -1;
     }
 
@@ -4611,7 +5475,7 @@ int wmSfxIdxName(int sfxIdx, char** namePtr)
     }
 
     if (remapped != 0) {
-        int dayPart;
+        Daytime dayPart;
 
         int gameTimeHour = gameTimeGetHour();
         if (gameTimeHour <= 600 || gameTimeHour >= 1800) {
@@ -4630,12 +5494,46 @@ int wmSfxIdxName(int sfxIdx, char** namePtr)
     return 0;
 }
 
-// 0x4C5804
-int wmAreaFindFirstValidMap(int* mapIdxPtr)
-{
-    *mapIdxPtr = -1;
+// 0x4C50F4 wmRefreshInterfaceOverlay
 
-    if (wmGenData.currentAreaId == -1) {
+// 0x4C5244 wmInterfaceRefreshCarFuel
+
+// 0x4C52B0 wmRefreshTabs
+
+// Creates array of cities available as quick destinations.
+//
+// 0x4C55D4 wmMakeTabsLabelList
+
+// 0x4C56C8 wmTabsCompareNames
+
+// NOTE: Inlined.
+//
+// 0x4C5710 wmFreeTabsLabelList
+
+// 0x4C5734 wmRefreshInterfaceDial
+
+// NOTE: Inlined.
+//
+// 0x4C57BC wmInterfaceDialSyncTime
+
+void wmRunLocalMapEnterHook(Map* mapIdxPtr)
+{
+    Map originalMap = *mapIdxPtr;
+    scriptHooks_Encounter(EncounterHookEventType::LocalMapEnter, mapIdxPtr, false, -1, -1);
+    if (*mapIdxPtr != originalMap) {
+        mapSetEnteringLocation(ELEVATION_INVALID, -1, ROTATION_INVALID);
+    }
+}
+
+// 0x4C5804 wmAreaFindFirstValidMap
+int wmAreaFindFirstValidMap(Map* mapIdxPtr, MapElevation* elevationPtr, int* tilePtr, Rotation* rotationPtr)
+{
+    *mapIdxPtr = MAP_INVALID;
+    *elevationPtr = ELEVATION_INVALID;
+    *tilePtr = -1;
+    *rotationPtr = ROTATION_INVALID;
+
+    if (wmGenData.currentAreaId == CITY_INVALID) {
         return -1;
     }
 
@@ -4644,18 +5542,31 @@ int wmAreaFindFirstValidMap(int* mapIdxPtr)
         return -1;
     }
 
+    EntranceInfo* entrance = nullptr;
     for (int index = 0; index < city->entrancesLength; index++) {
-        EntranceInfo* entrance = &(city->entrances[index]);
-        if (entrance->state != 0) {
-            *mapIdxPtr = entrance->map;
-            return 0;
+        if (city->entrances[index].state != 0) {
+            entrance = &(city->entrances[index]);
+            break;
         }
     }
 
-    EntranceInfo* entrance = &(city->entrances[0]);
-    entrance->state = 1;
+    if (entrance == nullptr) {
+        entrance = &(city->entrances[0]);
+        entrance->state = 1;
+    }
 
     *mapIdxPtr = entrance->map;
+
+    // CE: An entrance without a tile enters at the map's own start, as the
+    // original did (it only took the map here). Golgotha and the whale
+    // encounter in city.txt have elevation 0 with tile -1, and the map
+    // failed to load with it (an empty map).
+    if (entrance->tile != -1) {
+        *elevationPtr = entrance->elevation;
+        *tilePtr = entrance->tile;
+        *rotationPtr = entrance->rotation;
+    }
+
     return 0;
 }
 
@@ -4672,11 +5583,11 @@ int wmAreaFindFirstValidMap(int* mapIdxPtr)
 // elevator rule, and for the same reason: a map index arriving off the wire would be a
 // teleport-anywhere primitive. An out-of-range index, or an entrance this world has not
 // discovered yet, is refused rather than clamped.
-int wmAreaResolveEntrance(int entranceIndex, int* mapIdxPtr)
+int wmAreaResolveEntrance(int entranceIndex, Map* mapIdxPtr)
 {
-    *mapIdxPtr = -1;
+    *mapIdxPtr = MAP_INVALID;
 
-    if (wmGenData.currentAreaId == -1) {
+    if (wmGenData.currentAreaId == CITY_INVALID) {
         return -1;
     }
 
@@ -4692,18 +5603,21 @@ int wmAreaResolveEntrance(int entranceIndex, int* mapIdxPtr)
 
     // Where in the map you appear is part of the entrance, not of the map — this is
     // what makes "the north gate" different from "the docks".
-    mapSetEnteringLocation(entrance->elevation, entrance->tile, entrance->rotation);
+    // An entrance without a tile enters at the map's own start.
+    if (entrance->tile != -1) {
+        mapSetEnteringLocation(entrance->elevation, entrance->tile, entrance->rotation);
+    }
 
     *mapIdxPtr = entrance->map;
     return 0;
 }
 
-// 0x4C58C0
+// 0x4C58C0 wmMapMusicStart
 int wmMapMusicStart()
 {
     do {
-        int mapIdx = mapGetCurrentMap();
-        if (mapIdx == -1 || mapIdx >= wmMaxMapNum) {
+        Map mapIdx = mapGetCurrentMap();
+        if (!mapIsValid(mapIdx)) {
             break;
         }
 
@@ -4728,10 +5642,10 @@ int wmMapMusicStart()
     return -1;
 }
 
-// 0x4C5928
-int wmSetMapMusic(int mapIdx, const char* name)
+// 0x4C5928 wmSetMapMusic
+int wmSetMapMusic(Map mapIdx, const char* name)
 {
-    if (mapIdx == -1 || mapIdx >= wmMaxMapNum) {
+    if (!mapIsValid(mapIdx)) {
         return -1;
     }
 
@@ -4754,7 +5668,6 @@ int wmSetMapMusic(int mapIdx, const char* name)
     return 0;
 }
 
-// 0x4C59A4
 // Park the car at whatever worldmap AREA owns `mapIdx`, and leave it where it is
 // when no area owns that map.
 //
@@ -4776,10 +5689,10 @@ int wmSetMapMusic(int mapIdx, const char* name)
 // Deliberate divergence from vanilla, and an unambiguous one: writing a failed
 // lookup's default into persistent state is a defect, not a design. Leaving the car
 // parked where it already was is what every caller here actually means.
-void wmCarParkAtMapArea(int mapIdx)
+void wmCarParkAtMapArea(Map mapIdx)
 {
-    int areaIdx;
-    if (wmMatchAreaContainingMapIdx(mapIdx, &areaIdx) == 0) {
+    City areaIdx;
+    if (wmTryMatchAreaContainingMapIdx(mapIdx, &areaIdx)) {
         wmGenData.currentCarAreaId = areaIdx;
     }
 }
@@ -4820,8 +5733,8 @@ void wmCarRepinPlacedTile()
     }
 
     for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
-        for (Object* obj = objectFindFirstAtElevation(elevation); obj != nullptr; obj = objectFindNextAtElevation()) {
-            if (obj->pid == PROTO_ID_CAR) {
+        for (Object* obj = objectFindFirstAtElevation(static_cast<MapElevation>(elevation)); obj != nullptr; obj = objectFindNextAtElevation()) {
+            if (ProtoId(obj) == SceneryProtoTypeId::Car) {
                 gameSetGlobalVar(GVAR_CAR_PLACED_TILE, obj->tile);
                 return;
             }
@@ -4829,11 +5742,12 @@ void wmCarRepinPlacedTile()
     }
 }
 
-int wmMatchAreaContainingMapIdx(int mapIdx, int* areaIdxPtr)
+// 0x4C59A4 wmMatchAreaContainingMapIdx
+int wmMatchAreaContainingMapIdx(Map mapIdx, City* areaIdxPtr)
 {
-    *areaIdxPtr = 0;
+    *areaIdxPtr = CITY_FIRST;
 
-    for (int areaIdx = 0; areaIdx < wmMaxAreaNum; areaIdx++) {
+    for (City areaIdx = CITY_FIRST; areaIdx < wmMaxAreaNum; areaIdx++) {
         CityInfo* cityInfo = &(wmAreaInfoList[areaIdx]);
         for (int entranceIdx = 0; entranceIdx < cityInfo->entrancesLength; entranceIdx++) {
             EntranceInfo* entranceInfo = &(cityInfo->entrances[entranceIdx]);
@@ -4847,38 +5761,22 @@ int wmMatchAreaContainingMapIdx(int mapIdx, int* areaIdxPtr)
     return -1;
 }
 
-// 0x4C5A1C
-int wmTeleportToArea(int areaIdx)
+// 0x4C5A1C wmTeleportToArea
+int wmTeleportToArea(City areaIdx)
 {
     if (!cityIsValid(areaIdx)) {
         return -1;
+    }
+
+    if (wmGenData.currentAreaId != areaIdx) {
+        CityInfo* city = &(wmAreaInfoList[areaIdx]);
+        wmAreaGetMarkWorldPos(city, &wmGenData.worldPosX, &wmGenData.worldPosY);
     }
 
     wmGenData.currentAreaId = areaIdx;
     wmGenData.walkDestinationX = 0;
     wmGenData.walkDestinationY = 0;
     wmGenData.isWalking = false;
-
-    CityInfo* city = &(wmAreaInfoList[areaIdx]);
-
-    // SFALL: Fix for incorrect positioning after exiting small/medium
-    // locations.
-    // CE: See `wmWorldMapFunc` for explanation.
-    CitySizeDescription* citySizeDescription = &(wmSphereData[city->size]);
-
-    // CE: This function might be called outside |wmWorldmapFunc|, so it's
-    // image might not be locked.
-    bool wasLocked = citySizeDescription->frmImage.isLocked();
-    if (!wasLocked) {
-        citySizeDescription->frmImage.lock(citySizeDescription->fid);
-    }
-
-    wmGenData.worldPosX = city->x + citySizeDescription->frmImage.getWidth() / 2 - WM_VIEW_X;
-    wmGenData.worldPosY = city->y + citySizeDescription->frmImage.getHeight() / 2 - WM_VIEW_Y;
-
-    if (!wasLocked) {
-        citySizeDescription->frmImage.unlock();
-    }
 
     return 0;
 }
@@ -4889,14 +5787,26 @@ void wmSetPartyWorldPos(int x, int y)
     wmGenData.worldPosY = y;
 }
 
-void wmCarSetCurrentArea(int area)
+void wmSetPartyCurArea(City areaIdx)
+{
+    wmGenData.currentAreaId = cityIsValid(areaIdx) ? areaIdx : CITY_INVALID;
+}
+
+void wmClearPartyWalking()
+{
+    wmGenData.walkDestinationX = 0;
+    wmGenData.walkDestinationY = 0;
+    wmGenData.isWalking = false;
+}
+
+void wmCarSetCurrentArea(City area)
 {
     wmGenData.currentCarAreaId = area;
 }
 
-void wmForceEncounter(int map, unsigned int flags)
+void wmForceEncounter(Map map, EncounterFlag flags)
 {
-    if ((wmForceEncounterFlags & (1 << 31)) != 0) {
+    if ((wmForceEncounterFlags & ENCOUNTER_FLAG_LOCK2) != ENCOUNTER_FLAG_NONE) {
         return;
     }
 
@@ -4904,10 +5814,10 @@ void wmForceEncounter(int map, unsigned int flags)
     wmForceEncounterFlags = flags;
 
     // I don't quite understand the reason why locking needs one more flag.
-    if ((wmForceEncounterFlags & ENCOUNTER_FLAG_LOCK) != 0) {
-        wmForceEncounterFlags |= (1 << 31);
+    if ((wmForceEncounterFlags & ENCOUNTER_FLAG_LOCK) != ENCOUNTER_FLAG_NONE) {
+        wmForceEncounterFlags |= ENCOUNTER_FLAG_LOCK2;
     } else {
-        wmForceEncounterFlags &= ~(1 << 31);
+        wmForceEncounterFlags &= ~ENCOUNTER_FLAG_LOCK2;
     }
 }
 

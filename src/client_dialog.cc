@@ -160,13 +160,15 @@ void clientModalWindowsSync()
         // headFid + reaction come off the WIRE (the script's own start_gdialog args,
         // captured server-side). Assign the GLOBALS, not just the init args:
         // _gdialogInitFromScript never stores headFid, and gameDialogStartLips /
-        // _gdSetupFidget read gGameDialogHeadFid to locate the head art for lipsync
+        // _gdSetupFidget read gGameDialogHeadFrmId to locate the head art for lipsync
         // and the idle fidget. See client_dialog history for the Arroyo Elder repro.
         gGameDialogSpeaker = speaker;
         gGameDialogSpeakerIsPartyMember = gPendingSpeakerIsPartyMember; // party-member window (Combat Control)
-        gGameDialogHeadFid = gPendingHeadFid;
+        // The wire carries the head's art number, -1 for no head.
+        const FrmId headArt(gPendingHeadFid);
+        gGameDialogHeadFrmId = headArt.valid() ? HeadFrmId(headArt.frameId<HeadFrameId>()) : HeadFrmId();
         gGameDialogFidget = gPendingReaction;
-        _gdialogInitFromScript(gPendingHeadFid, gPendingReaction);
+        _gdialogInitFromScript(gGameDialogHeadFrmId, static_cast<HeadFidget>(gPendingReaction));
         gClientDialogSessionBuilt = true;
     }
 
@@ -300,7 +302,7 @@ bool clientDialogHandleKey(int keyCode)
     // "Talk" button posts KEY_LOWERCASE_T, but _gdProcess mode-3 branch —
     // which calls inventoryOpenTrade — is skipped on the viewer).
     if (keyCode == KEY_LOWERCASE_T) {
-        _barter_end_to_talk_to();
+        gameDialogEndBarter();
         // gameDialogTicker processes _dialogue_switch_mode=1 next tick:
         // destroys barter window, recreates dialog, unhides reply/options.
         return true;

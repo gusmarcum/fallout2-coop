@@ -37,13 +37,16 @@
 #include "pipboy.h"
 #include "platform_compat.h"
 #include "preferences.h"
+#include "scheduler.h"
 #include "scripts.h"
 #include "settings.h"
 #include "skill.h"
 #include "skilldex.h"
+#include "string_utils.h"
 #include "svga.h"
 #include "text_font.h"
 #include "tile.h"
+#include "platform/git_version.h"
 #include "version.h"
 #include "window_manager.h"
 
@@ -66,10 +69,12 @@ namespace fallout {
 #define SPLASH_HEIGHT (480)
 #define SPLASH_COUNT (10)
 
-static void showHelp();
+// showHelp is declared in game.h: the help screen moved here with the rest
+// of the viewer chrome, but callers outside this TU still reach it.
 
-// 0x5020B8
-static char _aDec11199816543[] = VERSION_BUILD_TIME;
+// 0x5020B8 aDec11199816543
+static char _aBuildDate[] = _BUILD_DATE;
+static char _aBuildHash[] = _BUILD_HASH;
 
 // 0x5186B4
 static bool gGameUiDisabled = false;
@@ -78,12 +83,12 @@ static bool gGameUiDisabled = false;
 int gameHandleKey(int eventCode, bool isInCombatMode)
 {
     // NOTE: Uninline.
-    if (gameGetState() == GAME_STATE_5) {
+    if (gameGetState() == GameState::DialogRequested) {
         _gdialogSystemEnter();
     }
 
     if (eventCode == -1) {
-        if ((mouseGetEvent() & MOUSE_EVENT_WHEEL) != 0) {
+        if ((mouseGetEvent() & MouseButtonEvent::Wheel) != MouseButtonEvent::None) {
             int wheelX;
             int wheelY;
             mouseGetWheel(&wheelX, &wheelY);
@@ -108,13 +113,13 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
     }
 
     if (eventCode == -2) {
-        int mouseState = mouseGetEvent();
+        MouseButtonEvent mouseEvent = mouseGetEvent();
         int mouseX;
         int mouseY;
         mouseGetPosition(&mouseX, &mouseY);
 
-        if ((mouseState & MOUSE_EVENT_LEFT_BUTTON_DOWN) != 0) {
-            if ((mouseState & MOUSE_EVENT_LEFT_BUTTON_REPEAT) == 0) {
+        if ((mouseEvent & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None) {
+            if ((mouseEvent & MouseButtonEvent::LeftButtonRepeat) == MouseButtonEvent::None) {
                 if (mouseX == _scr_size.left || mouseX == _scr_size.right
                     || mouseY == _scr_size.top || mouseY == _scr_size.bottom) {
                     _gmouse_clicked_on_edge = true;
@@ -123,12 +128,12 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
                 }
             }
         } else {
-            if ((mouseState & MOUSE_EVENT_LEFT_BUTTON_UP) != 0) {
+            if ((mouseEvent & MouseButtonEvent::LeftButtonUp) != MouseButtonEvent::None) {
                 _gmouse_clicked_on_edge = false;
             }
         }
 
-        _gmouse_handle_event(mouseX, mouseY, mouseState);
+        _gmouse_handle_event(mouseX, mouseY, mouseEvent);
         return 0;
     }
 
@@ -144,13 +149,13 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
         break;
     case -2:
         if (1) {
-            int mouseEvent = mouseGetEvent();
+            MouseButtonEvent mouseEvent = mouseGetEvent();
             int mouseX;
             int mouseY;
             mouseGetPosition(&mouseX, &mouseY);
 
-            if ((mouseEvent & MOUSE_EVENT_LEFT_BUTTON_DOWN) != 0) {
-                if ((mouseEvent & MOUSE_EVENT_LEFT_BUTTON_REPEAT) == 0) {
+            if ((mouseEvent & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None) {
+                if ((mouseEvent & MouseButtonEvent::LeftButtonRepeat) == MouseButtonEvent::None) {
                     if (mouseX == _scr_size.left || mouseX == _scr_size.right
                         || mouseY == _scr_size.top || mouseY == _scr_size.bottom) {
                         _gmouse_clicked_on_edge = true;
@@ -159,7 +164,7 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
                     }
                 }
             } else {
-                if ((mouseEvent & MOUSE_EVENT_LEFT_BUTTON_UP) != 0) {
+                if ((mouseEvent & MouseButtonEvent::LeftButtonUp) != MouseButtonEvent::None) {
                     _gmouse_clicked_on_edge = false;
                 }
             }
@@ -250,11 +255,11 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
                 // Pipboy not available in combat!
                 MessageListItem messageListItem;
                 char title[128];
-                strcpy(title, getmsg(&gMiscMessageList, &messageListItem, 7));
-                showDialogBox(title, nullptr, 0, 192, 116, _colorTable[32328], nullptr, _colorTable[32328], 0);
+                stringCopy(title, getmsg(&gMiscMessageList, &messageListItem, 7));
+                showDialogBox(title, nullptr, 0, 192, 116, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::None);
             } else {
                 soundPlayFile("ib1p1xx1");
-                pipboyOpen(PIPBOY_OPEN_INTENT_UNSPECIFIED);
+                pipboyOpen(PipboyOpenIntent::Unspecified);
             }
         }
         break;
@@ -264,49 +269,11 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
         if (interfaceBarEnabled()) {
             soundPlayFile("ib1p1xx1");
 
-            int mode = -1;
-
             // NOTE: There is an `inc` for this value to build jump table which
             // is not needed.
-            int rc = skilldexOpen();
+            SkilldexRC rc = skilldexOpen();
 
-            // Remap Skilldex result code to action.
-            switch (rc) {
-            case SKILLDEX_RC_ERROR:
-                debugPrint("\n ** Error calling skilldex_select()! ** \n");
-                break;
-            case SKILLDEX_RC_SNEAK:
-                _action_skill_use(SKILL_SNEAK);
-                break;
-            case SKILLDEX_RC_LOCKPICK:
-                mode = GAME_MOUSE_MODE_USE_LOCKPICK;
-                break;
-            case SKILLDEX_RC_STEAL:
-                mode = GAME_MOUSE_MODE_USE_STEAL;
-                break;
-            case SKILLDEX_RC_TRAPS:
-                mode = GAME_MOUSE_MODE_USE_TRAPS;
-                break;
-            case SKILLDEX_RC_FIRST_AID:
-                mode = GAME_MOUSE_MODE_USE_FIRST_AID;
-                break;
-            case SKILLDEX_RC_DOCTOR:
-                mode = GAME_MOUSE_MODE_USE_DOCTOR;
-                break;
-            case SKILLDEX_RC_SCIENCE:
-                mode = GAME_MOUSE_MODE_USE_SCIENCE;
-                break;
-            case SKILLDEX_RC_REPAIR:
-                mode = GAME_MOUSE_MODE_USE_REPAIR;
-                break;
-            default:
-                break;
-            }
-
-            if (mode != -1) {
-                gameMouseSetCursor(MOUSE_CURSOR_USE_CROSSHAIR);
-                gameMouseSetMode(mode);
-            }
+            gameHandleSkilldexResult(rc);
         }
         break;
     case KEY_UPPERCASE_Z:
@@ -318,11 +285,11 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
                 // Pipboy not available in combat!
                 MessageListItem messageListItem;
                 char title[128];
-                strcpy(title, getmsg(&gMiscMessageList, &messageListItem, 7));
-                showDialogBox(title, nullptr, 0, 192, 116, _colorTable[32328], nullptr, _colorTable[32328], 0);
+                stringCopy(title, getmsg(&gMiscMessageList, &messageListItem, 7));
+                showDialogBox(title, nullptr, 0, 192, 116, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::None);
             } else {
                 soundPlayFile("ib1p1xx1");
-                pipboyOpen(PIPBOY_OPEN_INTENT_REST);
+                pipboyOpen(PipboyOpenIntent::Rest);
             }
         }
         break;
@@ -342,7 +309,6 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
     case KEY_EXCLAMATION:
         if (interfaceBarEnabled()) {
             soundPlayFile("ib1p1xx1");
-            gameMouseSetCursor(MOUSE_CURSOR_USE_CROSSHAIR);
             _action_skill_use(SKILL_SNEAK);
         }
         break;
@@ -437,7 +403,7 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
             MessageList messageList;
             if (messageListInit(&messageList)) {
                 char path[COMPAT_MAX_PATH];
-                snprintf(path, sizeof(path), "%s%s", asc_5186C8, "editor.msg");
+                snprintf(path, sizeof(path), "%s%s", gGameMsgPath, "editor.msg");
 
                 if (messageListLoad(&messageList, path)) {
                     MessageListItem messageListItem;
@@ -469,14 +435,14 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
     case KEY_CTRL_S:
     case KEY_F4:
         soundPlayFile("ib1p1xx1");
-        if (lsgSaveGame(1) == -1) {
+        if (lsgSaveGame(LoadSaveMode::Normal) == -1) {
             debugPrint("\n ** Error calling SaveGame()! **\n");
         }
         break;
     case KEY_CTRL_L:
     case KEY_F5:
         soundPlayFile("ib1p1xx1");
-        if (lsgLoadGame(LOAD_SAVE_MODE_NORMAL) == -1) {
+        if (lsgLoadGame(LoadSaveMode::Normal) == -1) {
             debugPrint("\n ** Error calling LoadGame()! **\n");
         }
         break;
@@ -484,7 +450,7 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
         if (1) {
             soundPlayFile("ib1p1xx1");
 
-            int rc = lsgSaveGame(LOAD_SAVE_MODE_QUICK);
+            int rc = lsgSaveGame(LoadSaveMode::Quick);
             if (rc == -1) {
                 debugPrint("\n ** Error calling SaveGame()! **\n");
             } else if (rc == 1) {
@@ -499,7 +465,7 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
         if (1) {
             soundPlayFile("ib1p1xx1");
 
-            int rc = lsgLoadGame(LOAD_SAVE_MODE_QUICK);
+            int rc = lsgLoadGame(LoadSaveMode::Quick);
             if (rc == -1) {
                 debugPrint("\n ** Error calling LoadGame()! **\n");
             } else if (rc == 1) {
@@ -517,7 +483,8 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
             char version[VERSION_MAX];
             versionGetVersion(version, sizeof(version));
             displayMonitorAddMessage(version);
-            displayMonitorAddMessage(_aDec11199816543);
+            displayMonitorAddMessage(_aBuildHash);
+            displayMonitorAddMessage(_aBuildDate);
         }
         break;
     case KEY_ARROW_LEFT:
@@ -539,11 +506,11 @@ int gameHandleKey(int eventCode, bool isInCombatMode)
 
 // game_ui_disable
 // 0x443BFC
-void gameUiDisable(int a1)
+void gameUiDisable(int allowScrolling)
 {
     if (!gGameUiDisabled) {
         gameMouseObjectsHide();
-        _gmouse_disable(a1);
+        _gmouse_disable(allowScrolling);
         keyboardDisable();
         interfaceBarDisable();
         gGameUiDisabled = true;
@@ -572,68 +539,61 @@ bool gameUiIsDisabled()
 }
 
 // 0x443F74
-static void showHelp()
+void showHelp()
 {
     ScopedGameMode gm(GameMode::kHelp);
 
     bool isoWasEnabled = isoDisable();
-    gameMouseObjectsHide();
+    bool gameMouseWasVisible;
+    if (isoWasEnabled) {
+        gameMouseWasVisible = gameMouseObjectsIsVisible();
+    } else {
+        gameMouseWasVisible = false;
+    }
+
+    if (gameMouseWasVisible) {
+        gameMouseObjectsHide();
+    }
 
     gameMouseSetCursor(MOUSE_CURSOR_NONE);
 
     bool colorCycleWasEnabled = colorCycleEnabled();
     colorCycleDisable();
 
-    // CE: Help screen uses separate color palette which is incompatible with
-    // colors in other windows. Setup overlay to hide everything.
-    int overlay = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), 0, WINDOW_HIDDEN | WINDOW_MOVE_ON_TOP);
-
-    int helpWindowX = (screenGetWidth() - HELP_SCREEN_WIDTH) / 2;
-    int helpWindowY = (screenGetHeight() - HELP_SCREEN_HEIGHT) / 2;
-    int win = windowCreate(helpWindowX, helpWindowY, HELP_SCREEN_WIDTH, HELP_SCREEN_HEIGHT, 0, WINDOW_HIDDEN | WINDOW_MOVE_ON_TOP);
+    // Cover other windows because Help uses its own palette. Modded Help art
+    // can be larger than 640x480; keep its native size unless it needs to fit.
+    int helpWidth = screenGetWidth();
+    int helpHeight = screenGetHeight();
+    int win = windowCreate(0, 0, helpWidth, helpHeight, COLOR_FIRST, WINDOW_HIDDEN | WINDOW_MOVE_ON_TOP);
     if (win != -1) {
         unsigned char* windowBuffer = windowGetBuffer(win);
         if (windowBuffer != nullptr) {
             FrmImage backgroundFrmImage;
-            int backgroundFid = buildFid(OBJ_TYPE_INTERFACE, 297, 0, 0, 0);
-            if (backgroundFrmImage.lock(backgroundFid)) {
+            if (backgroundFrmImage.lock(InterfaceFrameId::HelpBackground)) {
                 paletteSetEntries(gPaletteBlack);
-                blitBufferToBuffer(backgroundFrmImage.getData(), HELP_SCREEN_WIDTH, HELP_SCREEN_HEIGHT, HELP_SCREEN_WIDTH, windowBuffer, HELP_SCREEN_WIDTH);
-
                 colorPaletteLoad("art\\intrface\\helpscrn.pal");
+                blitBuffer2DCenteredAspectFit(backgroundFrmImage.getBuffer(),
+                    Buffer2D(windowBuffer, helpWidth, helpHeight),
+                    intensityColorTable[COLOR_BLACK][0],
+                    false);
+
+                windowShow(win);
                 paletteSetEntries(_cmap);
 
-                // CE: Fill overlay with darkest color in the palette. It might
-                // not be completely black, but at least it's uniform.
-                bufferFill(windowGetBuffer(overlay),
-                    screenGetWidth(),
-                    screenGetHeight(),
-                    screenGetWidth(),
-                    intensityColorTable[_colorTable[0]][0]);
-
-                windowShow(overlay);
-                windowShow(win);
-
-                while (inputGetInput() == -1 && _game_user_wants_to_quit == 0) {
-                    sharedFpsLimiter.mark();
-                    renderPresent();
-                    sharedFpsLimiter.throttle();
+                while (inputGetInput() == -1 && _game_user_wants_to_quit == GAME_QUIT_REQUEST_NONE) {
+                    scheduler.finishUpdate();
                 }
 
-                while (mouseGetEvent() != 0) {
-                    sharedFpsLimiter.mark();
-
+                while (mouseGetEvent() != MouseButtonEvent::None) {
                     inputGetInput();
 
-                    renderPresent();
-                    sharedFpsLimiter.throttle();
+                    scheduler.finishUpdate();
                 }
 
                 paletteSetEntries(gPaletteBlack);
             }
         }
 
-        windowDestroy(overlay);
         windowDestroy(win);
         colorPaletteLoad("color.pal");
         paletteSetEntries(_cmap);
@@ -643,7 +603,9 @@ static void showHelp()
         colorCycleEnable();
     }
 
-    gameMouseObjectsShow();
+    if (gameMouseWasVisible) {
+        gameMouseObjectsShow();
+    }
 
     if (isoWasEnabled) {
         isoEnable();
@@ -671,7 +633,7 @@ int showQuitConfirmationDialog()
         mouseShowCursor();
     }
 
-    int oldCursor = gameMouseGetCursor();
+    MouseCursorType oldCursor = gameMouseGetCursor();
     gameMouseSetCursor(MOUSE_CURSOR_ARROW);
 
     int rc;
@@ -680,9 +642,9 @@ int showQuitConfirmationDialog()
     MessageListItem messageListItem;
     messageListItem.num = 0;
     if (messageListGetItem(&gMiscMessageList, &messageListItem)) {
-        rc = showDialogBox(messageListItem.text, nullptr, 0, 169, 117, _colorTable[32328], nullptr, _colorTable[32328], DIALOG_BOX_YES_NO);
+        rc = showDialogBox(messageListItem.text, nullptr, 0, 169, 117, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::YesNoButtons);
         if (rc != 0) {
-            _game_user_wants_to_quit = 2;
+            _game_user_wants_to_quit = GAME_QUIT_REQUEST_MAIN_MENU;
         }
     } else {
         rc = -1;
@@ -770,17 +732,20 @@ void showSplash()
     fileRead(data, 1, width * height, stream);
     fileClose(stream);
 
-    int size = 0;
-
-    // TODO: Move to settings.
-    Config config;
-    if (configInit(&config)) {
-        if (configRead(&config, "f2_res.ini", false)) {
-            configGetInt(&config, "STATIC_SCREENS", "SPLASH_SCRN_SIZE", &size);
+    // Use the darkest palette color for the border without changing the artwork.
+    int darkestIndex = 0;
+    int darkestBrightness = palette[0] + palette[1] + palette[2];
+    for (int index = 1; index < 256; index++) {
+        int brightness = palette[index * 3] + palette[index * 3 + 1] + palette[index * 3 + 2];
+        if (brightness < darkestBrightness) {
+            darkestIndex = index;
+            darkestBrightness = brightness;
         }
-
-        configFree(&config);
     }
+
+    screenClear(darkestIndex);
+
+    int size = settings.ui.splash_screen_size;
 
     int screenWidth = screenGetWidth();
     int screenHeight = screenGetHeight();
@@ -802,7 +767,7 @@ void showSplash()
             }
         }
 
-        unsigned char* scaled = reinterpret_cast<unsigned char*>(internal_malloc(scaledWidth * scaledHeight));
+        unsigned char* scaled = reinterpret_cast<unsigned char*>(internal_malloc(static_cast<size_t>(scaledWidth) * scaledHeight));
         if (scaled != nullptr) {
             blitBufferToBufferStretch(data, width, height, width, scaled, scaledWidth, scaledHeight, scaledWidth);
 
@@ -846,13 +811,13 @@ int gameShowDeathDialog(const char* message)
         mouseShowCursor();
     }
 
-    int oldCursor = gameMouseGetCursor();
+    MouseCursorType oldCursor = gameMouseGetCursor();
     gameMouseSetCursor(MOUSE_CURSOR_ARROW);
 
-    int oldUserWantsToQuit = _game_user_wants_to_quit;
-    _game_user_wants_to_quit = 0;
+    GameQuitRequest oldUserWantsToQuit = _game_user_wants_to_quit;
+    _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
 
-    int rc = showDialogBox(message, nullptr, 0, 169, 117, _colorTable[32328], nullptr, _colorTable[32328], DIALOG_BOX_LARGE);
+    int rc = showDialogBox(message, nullptr, 0, 169, 117, COLOR_AMBER, nullptr, COLOR_AMBER, DialogBoxOptions::Large);
 
     _game_user_wants_to_quit = oldUserWantsToQuit;
 

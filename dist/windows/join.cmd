@@ -23,9 +23,20 @@ if not exist "%~dp0fallout2-ce.exe" (
     echo Extract the release zip into your Fallout 2 folder, then run join.cmd again.
     goto :fail
 )
-if not exist "%~dp0master.dat" (
+set "DATA_OK="
+if exist "%~dp0master.dat" set "DATA_OK=1"
+rem Fallout Et Tu uses the master.dat of the Fallout 2 folder its own folder is in.
+if exist "%~dp0..\master.dat" (
+    findstr /i /l /c:"=..\master.dat" "%~dp0fallout2.cfg" >nul 2>&1 && set "DATA_OK=1"
+)
+if not defined DATA_OK (
     echo There is no master.dat here, so this is not a Fallout 2 folder.
     echo Put join.cmd and fallout2-ce.exe in your Fallout 2 folder and run it there.
+    goto :fail
+)
+if not exist "%~dp0ce.dat" (
+    echo ce.dat is missing. Since version 2.0 the game needs it next to the exe.
+    echo Extract the whole release zip into this folder, then run join.cmd again.
     goto :fail
 )
 
@@ -108,6 +119,7 @@ echo  - Another copy of Fallout 2 is running on this PC. Close it and try again.
 echo  - The server is not running yet, or the address is wrong. The address is
 echo    saved in join-settings.cmd; delete that file to enter it again.
 echo  - Windows Firewall on the host is blocking f2_server.exe.
+echo  - The host runs a different release. Everyone needs the same one.
 goto :fail
 
 :no_answer

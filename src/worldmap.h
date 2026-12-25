@@ -3,27 +3,54 @@
 
 #include <functional>
 
+#include "color.h"
+#include "config.h"
 #include "db.h"
+#include "enums.h"
 
 namespace fallout {
 
 #define CAR_FUEL_MAX (80000)
 
-typedef enum MapFlags {
+enum MapFlags : int {
+    MAP_NONE = 0x00,
     MAP_SAVED = 0x01,
     MAP_DEAD_BODIES_AGE = 0x02,
     MAP_PIPBOY_ACTIVE = 0x04,
     MAP_CAN_REST_ELEVATION_0 = 0x08,
     MAP_CAN_REST_ELEVATION_1 = 0x10,
-    MAP_CAN_REST_ELEVATION_2 = 0x20,
-} MapFlags;
+    MAP_CAN_REST_ELEVATION_2 = 0x20
+};
 
-typedef enum CityState {
+constexpr inline MapFlags operator&(MapFlags lhs, MapFlags rhs)
+{
+    return static_cast<MapFlags>(static_cast<int>(lhs) & static_cast<int>(rhs));
+}
+
+constexpr inline MapFlags operator|(MapFlags lhs, MapFlags rhs)
+{
+    return static_cast<MapFlags>(static_cast<int>(lhs) | static_cast<int>(rhs));
+}
+
+constexpr inline MapFlags operator~(MapFlags rhs)
+{
+    return static_cast<MapFlags>(~static_cast<int>(rhs));
+}
+
+inline MapFlags& operator&=(MapFlags& lhs, MapFlags rhs)
+{
+    return lhs = lhs & rhs;
+}
+
+inline MapFlags& operator|=(MapFlags& lhs, MapFlags rhs)
+{
+    return lhs = lhs | rhs;
+}
+
+enum CityState : int {
     CITY_STATE_UNKNOWN,
-    CITY_STATE_KNOWN,
-    CITY_STATE_VISITED,
-    CITY_STATE_INVISIBLE = -66,
-} CityState;
+    CITY_STATE_KNOWN
+};
 
 // Co-op random-encounter accept/decline prompt (dedicated server). The server
 // streams EVENT_ENCOUNTER_PROMPT and block-and-pumps this seam for the first
@@ -33,7 +60,8 @@ typedef enum CityState {
 void worldmapEncounterSetServerPump(std::function<bool()> pump);
 void worldmapEncounterAnswer(bool accept);
 
-typedef enum City {
+enum City : int {
+    CITY_INVALID = -1,
     CITY_ARROYO,
     CITY_DEN,
     CITY_KLAMATH,
@@ -83,10 +111,19 @@ typedef enum City {
     CITY_FAKE_VAULT_13_B,
     CITY_SHADOW_WORLDS,
     CITY_RENO_STABLES,
-    CITY_COUNT,
-} City;
+    CITY_FIRST = CITY_ARROYO
+};
 
-typedef enum Map {
+inline City operator++(City& e, int)
+{
+    City result = e;
+    e = static_cast<City>(static_cast<int>(e) + 1);
+    return result;
+}
+
+enum Map : int {
+    MAP_TRANSITION = -2,
+    MAP_INVALID = -1,
     MAP_RND_DESERT_1 = 0,
     MAP_RND_DESERT_2 = 1,
     MAP_RND_DESERT_3 = 2,
@@ -237,15 +274,80 @@ typedef enum Map {
     MAP_NEW_RENO_VB = 147,
     MAP_SHI_TEMPLE = 148,
     MAP_IN_GAME_MOVIE1 = 149,
-} Map;
+    MAP_FIRST = MAP_RND_DESERT_1
+};
 
-#define ENCOUNTER_FLAG_NO_CAR 0x1
-#define ENCOUNTER_FLAG_LOCK 0x2
-#define ENCOUNTER_FLAG_NO_ICON 0x4
-#define ENCOUNTER_FLAG_ICON_SP 0x8
-#define ENCOUNTER_FLAG_FADEOUT 0x10
+inline Map operator++(Map& e, int)
+{
+    Map result = e;
+    e = static_cast<Map>(static_cast<int>(e) + 1);
+    return result;
+}
 
-extern unsigned char* circleBlendTable;
+enum class RestModeFlag : int {
+    None = 0x00,
+    Disabled = 0x01,
+    Strict = 0x02,
+    NoHealing = 0x04,
+};
+
+constexpr inline RestModeFlag operator&(RestModeFlag lhs, RestModeFlag rhs)
+{
+    return static_cast<RestModeFlag>(static_cast<int>(lhs) & static_cast<int>(rhs));
+}
+
+constexpr inline RestModeFlag operator|(RestModeFlag lhs, RestModeFlag rhs)
+{
+    return static_cast<RestModeFlag>(static_cast<int>(lhs) | static_cast<int>(rhs));
+}
+
+enum EncounterFlag : unsigned int {
+    ENCOUNTER_FLAG_NONE = 0x00,
+    ENCOUNTER_FLAG_NO_CAR = 0x01,
+    ENCOUNTER_FLAG_LOCK = 0x02,
+    ENCOUNTER_FLAG_NO_ICON = 0x04,
+    ENCOUNTER_FLAG_ICON_SP = 0x08,
+    ENCOUNTER_FLAG_FADEOUT = 0x10,
+    ENCOUNTER_FLAG_LOCK2 = 0x80000000
+};
+
+constexpr inline EncounterFlag operator~(EncounterFlag rhs)
+{
+    return static_cast<EncounterFlag>(~static_cast<unsigned int>(rhs));
+}
+
+inline EncounterFlag& operator&=(EncounterFlag& lhs, EncounterFlag rhs)
+{
+    lhs = static_cast<EncounterFlag>(static_cast<unsigned int>(lhs) & static_cast<unsigned int>(rhs));
+    return lhs;
+}
+
+inline EncounterFlag& operator|=(EncounterFlag& lhs, EncounterFlag rhs)
+{
+    lhs = static_cast<EncounterFlag>(static_cast<unsigned int>(lhs) | static_cast<unsigned int>(rhs));
+    return lhs;
+}
+
+enum class VisitedState : int {
+    Unknown = 0,
+    Known = 1,
+    Visited = 2,
+    KnownFo1 = 3,
+    Invisible = -66,
+};
+
+inline bool visitedStateIsValid(int visited)
+{
+    VisitedState state = static_cast<VisitedState>(visited);
+    return state == VisitedState::Unknown
+        || state == VisitedState::Known
+        || state == VisitedState::Visited
+        || state == VisitedState::KnownFo1
+        || state == VisitedState::Invisible;
+}
+
+extern Color* circleBlendTable;
+extern bool gDidMeetFrankHorrigan;
 
 int wmWorldMap_init();
 void wmWorldMap_exit();
@@ -272,15 +374,33 @@ int wmWorldMap_reset();
 int wmWorldMap_save(File* stream);
 int wmWorldMap_load(File* stream);
 int wmMapMaxCount();
-int wmMapIdxToName(int mapIdx, char* dest, size_t size);
-int wmMapMatchNameToIdx(char* name);
-bool wmMapIdxIsSaveable(int mapIdx);
+
+inline bool mapIsValid(int map)
+{
+    return map >= MAP_FIRST && map < wmMapMaxCount();
+}
+
+bool cityIsValid(int city);
+int wmParseMapsConfig(Config* cfg, bool reindex = false);
+int wmParseAreasConfig(Config* cfg, bool reindex = false);
+int wmMapIdxToName(Map mapIdx, char* dest, size_t size);
+Map wmMapMatchNameToIdx(char* name);
+bool wmMapIdxIsSaveable(Map mapIdx);
 bool wmMapIsSaveable();
 bool wmMapDeadBodiesAge();
 bool wmMapCanRestHere(int elevation);
+void wmSetRestOverride(int map, int elevation, bool canRest);
+int wmGetRestOverride(int map, int elevation);
+bool wmRestOverridesSave(File* stream);
+bool wmRestOverridesLoad(File* stream);
+void wmSetRestMode(RestModeFlag mode);
+void wmSetEncounterDetection(bool enabled);
+bool wmRestModeIsDisabled();
+bool wmRestModeIsStrict();
+bool wmRestModeNoHealing();
 bool wmMapPipboyActive();
-int wmMapMarkVisited(int mapIdx);
-int wmMapMarkMapEntranceState(int mapIdx, int elevation, int state);
+int wmMapMarkVisited(Map mapIdx);
+int wmMapMarkMapEntranceState(Map mapIdx, MapElevation elevation, int state);
 void wmWorldMap();
 int wmCheckGameAreaEvents();
 int wmSetupRandomEncounter();
@@ -291,20 +411,21 @@ int wmSubTileGetVisitedState(int x, int y, int* statePtr);
 // validate an index without duplicating worldmap.cc's file-static cityIsValid.
 int wmAreaCount();
 
-int wmGetAreaIdxName(int areaIdx, char* name);
-bool wmAreaIsKnown(int areaIdx);
-int wmAreaVisitedState(int areaIdx);
-bool wmMapIsKnown(int mapIdx);
-int wmAreaMarkVisited(int areaIdx);
-bool wmAreaMarkVisitedState(int areaIdx, int state);
-bool wmAreaSetVisibleState(int areaIdx, int state, bool force);
-int wmAreaSetWorldPos(int areaIdx, int x, int y);
+int wmGetAreaIdxName(City areaIdx, char* name);
+bool wmAreaIsKnown(City areaIdx);
+VisitedState wmAreaVisitedState(City areaIdx);
+bool wmMapIsKnown(Map mapIdx);
+int wmAreaMarkVisited(City areaIdx);
+bool wmAreaMarkVisitedState(City areaIdx, VisitedState state);
+bool wmAreaSetVisibleState(City areaIdx, CityState state, bool force);
+int wmAreaSetWorldPos(City areaIdx, int x, int y);
 int wmGetPartyWorldPos(int* xPtr, int* yPtr);
-int wmGetPartyCurArea(int* areaIdxPtr);
+int wmGetPartyCurArea(City* areaIdxPtr);
 void wmTownMap();
 int wmCarUseGas(int amount);
 int wmCarFillGas(int amount);
 int wmCarGasAmount();
+void wmSetCarInterfaceArt(InterfaceFrameId artIndex);
 bool wmCarIsOutOfGas();
 int wmCarCurrentArea();
 int wmCarGiveToParty();
@@ -312,15 +433,14 @@ int wmSfxMaxCount();
 int wmSfxRollNextIdx();
 int wmSfxIdxName(int sfxIdx, char** namePtr);
 int wmMapMusicStart();
-int wmSetMapMusic(int mapIdx, const char* name);
-int wmMatchAreaContainingMapIdx(int mapIdx, int* areaIdxPtr);
-
+int wmSetMapMusic(Map mapIdx, const char* name);
+int wmMatchAreaContainingMapIdx(Map mapIdx, City* areaIdxPtr);
 // Park the car at the area owning `mapIdx`, or leave it parked where it is when no
-// area owns that map. ►► USE THIS, never wmMatchAreaContainingMapIdx directly, to
+// area owns that map. USE THIS, never wmMatchAreaContainingMapIdx directly, to
 // write currentCarAreaId: a failed lookup leaves 0 (= CITY_ARROYO) in the out-param,
 // which is the vanilla "car disappeared after a random encounter" bug. See the
 // definition for the full chain (it takes the trunk's contents with it).
-void wmCarParkAtMapArea(int mapIdx);
+void wmCarParkAtMapArea(Map mapIdx);
 
 // SFALL CarPlacedTileFix: clear GVAR_CAR_PLACED_TILE on worldmap entry so the car
 // placement scripts do not skip placing the car on the next map. Call from every
@@ -329,11 +449,25 @@ void wmCarClearPlacedTile();
 // The inverse, for a worldmap session that lands nowhere: point the gvar back at the
 // car still standing on the current map. No-ops on a viewer.
 void wmCarRepinPlacedTile();
-int wmTeleportToArea(int areaIdx);
 
+
+int wmTeleportToArea(City areaIdx);
+
+// CE
+bool wmStartWorldPosIsConfigured();
+void wmSetPartyCurArea(City areaIdx);
+void wmClearPartyWalking();
 void wmSetPartyWorldPos(int x, int y);
-void wmCarSetCurrentArea(int area);
-void wmForceEncounter(int map, unsigned int flags);
+void wmCarSetCurrentArea(City area);
+void wmForceEncounter(Map map, EncounterFlag flags);
+void wmSetScriptWorldMapMulti(float value);
+bool wmTerrainNameIsValidSubtile(int x, int y);
+void wmSetTerrainName(int x, int y, const char* name);
+const char* wmGetTerrainName(int x, int y);
+const char* wmGetCurrentTerrainName();
+void wmSetTownTitle(City areaIdx, const char* title);
+void wmRemoveTownNames(bool state);
+int worldmapGetWindow();
 
 } // namespace fallout
 

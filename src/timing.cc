@@ -46,6 +46,11 @@ static unsigned int gTickerLastTimestamp;
 // in which case getTicks() falls back to a core-only monotonic ms counter.
 static unsigned int (*gClockProvider)() = nullptr;
 
+// The unscaled wall clock behind getRealTicks(), bound by the client to
+// SDL_GetTicks. Unlike the provider above it ignores game speed and
+// F2_FAKE_CLOCK.
+static unsigned int (*gRealClockProvider)() = nullptr;
+
 // Reset the ticker list to its initial (empty, enabled) state. Called by the
 // client's inputInit(); the server relies on static zero-init instead.
 void tickersReset()
@@ -157,6 +162,22 @@ bool getTicksIsSynthetic()
 {
     static bool useFakeClock = getenv("F2_FAKE_CLOCK") != nullptr;
     return useFakeClock;
+}
+
+void realClockProviderSet(unsigned int (*provider)())
+{
+    gRealClockProvider = provider;
+}
+
+unsigned int getRealTicks()
+{
+    if (gRealClockProvider != nullptr) {
+        return gRealClockProvider();
+    }
+
+    static auto origin = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
+    return (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(now - origin).count();
 }
 
 // 0x4C9370

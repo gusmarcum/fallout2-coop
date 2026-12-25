@@ -2,6 +2,8 @@
 #define FALLOUT_SAVEGAME_H_
 
 #include "db.h"
+#include "obj_types.h"
+#include "worldmap.h"
 
 namespace fallout {
 
@@ -26,6 +28,9 @@ namespace fallout {
 // cannot land on it by accident.
 constexpr int kSaveSlotSpace = 16;
 
+// Header rows held in memory: the paged slot screen browses this many.
+constexpr int kSaveSlotHeaderCount = 1000;
+
 typedef struct LoadSaveSlotData {
     char signature[24];
     short versionMinor;
@@ -44,8 +49,8 @@ typedef struct LoadSaveSlotData {
     short gameDay;
     short gameYear;
     unsigned int gameTime;
-    short elevation;
-    short map;
+    MapElevation elevation;
+    Map map;
     char fileName[16];
 } LoadSaveSlotData;
 

@@ -1,8 +1,13 @@
-Fallout 2 Co-op v1.4.3 (https://github.com/gusmarcum/fallout2-coop)
+Fallout 2 Co-op v2.0.0 (https://github.com/gusmarcum/fallout2-coop)
 
 You need your own Fallout 2 (Steam or GOG, US 1.02d) and Windows 10 or 11,
 64-bit. Everyone must run the same release of this project with identical game
 files.
+
+UPDATING FROM 1.4.3 OR OLDER
+Extract the whole zip over the old files: ce.dat is new and the game needs it.
+Everybody has to update. An older game cannot join a 2.0 server, and it does
+not say why. Your saves load, but copy your world folder first anyway.
 
 HOST
 1. Copy your Fallout 2 folder somewhere new, for example D:\Games\Fallout2Coop.
@@ -18,6 +23,12 @@ OTHER PLAYERS
 Extract this zip into your own Fallout 2 folder, double-click join.cmd, pick
 your character name, and enter the host's address (for example their ZeroTier
 IP). Your answers are saved in join-settings.cmd; delete it to change them.
+
+BIG MODS
+The Restoration Project, Fallout Et Tu and Fallout Sonora can be played in
+co-op. Install the mod first, then extract this zip over it, and let it replace
+ce.dat. Everybody needs the same mod and version. The README on the project
+page has the details ("With a big mod").
 
 Your name is your character: use the same one every time, and a different one
 from your friends. Letters, digits, - and _ only.

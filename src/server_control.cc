@@ -23,6 +23,7 @@
 #include "combat_intent.h" // COMBAT_INTENT_* / combatIntentPush (P3)
 #include "critter.h" // critterIsDead
 #include "rest.h" // restPerform — player-initiated rest (the server owns the clock)
+#include "pipboy.h" // pipboyRestOptionWakeHour
 #include "party_member.h" // restOptionDecode / restHealReset — the pipboy menu's own kinds
 #include "elevator.h" // elevatorLevelCount / elevatorResolveDestination / elevatorRideApply
 #include "dialog_intent.h" // DIALOG_INTENT_* / dialogIntentPush (A2 dialog streaming)
@@ -30,11 +31,11 @@
 #include "worldmap_intent.h" // WM_INTENT_* / worldmapIntentPush (worldmap streaming)
 #include "server_worldmap.h" // worldmapServerActive — gate for wmmove/wmenter/wmesc
 #include "game.h" // gDude / gMiscMessageList
-#include "game_sound.h" // sfxBuildWeaponName / WEAPON_SOUND_EFFECT_READY — the reload click
+#include "game_sound.h" // sfxBuildWeaponName / WeaponSoundEffect::Ready — the reload click
 #include "game_movie.h" // gameMovieAck — the movie barrier's release
 #include "game_dialog.h" // _gdialogActive — dialog-active gate for dsay/dend
 #include "input.h" // getTicks — wall-clock rate limit on the busy refusal (feature A)
-#include "inventory.h" // _inven_wield / _inven_unwield / critterGetArmor / _adjust_ac / HAND_*
+#include "inventory.h" // inventoryEquip / inventoryUnequip / critterGetArmor / adjustCritterStatsOnArmorChange / HAND_*
 #include "item.h" // itemGetType / ITEM_TYPE_CONTAINER / itemDropStack / itemRemove
 #include "map.h" // mapGetLoadGeneration — drop latches on a map change
 #include "message.h" // messageListGetItem / MessageListItem
@@ -46,7 +47,7 @@
 #include "pres_record.h" // presRecord* — record the interaction gesture as a presentation sequence
 #include "presenter.h" // presenter()->consoleMessage
 #include "proto.h" // protoGetProto / Proto / SCENERY_TYPE_DOOR
-#include "proto_instance.h" // _obj_use_door / _obj_examine (INTERACTION verbs)
+#include "proto_instance.h" // objectUseDoor / objectExamine (INTERACTION verbs)
 #include "scripts.h" // scriptsRequestDialog
 #include "server_accounts.h" // the account name -> slot table (login verb)
 #include "server_admin.h" // serverAdminRequestQuick — F6/F7 latch (quicksave/quickload)
@@ -417,7 +418,7 @@ static void interactionCannotGetThere(Object* actor)
 
 // A GET latch's target vanished from the world before the actor arrived — the
 // contested-pickup loser (MP_PROPOSAL Ch 7.x). Server race resolution already
-// reparented the item to the WINNER (_obj_pickup → _obj_disconnect), so the
+// reparented the item to the WINNER (objectPickup → _obj_disconnect), so the
 // loser's objectFindByNetId now misses it (that lookup walks the world tile list
 // only, never inventories) and this is the specific "another player took it"
 // case — distinct from "you can't get there" (the approach failed with the item
@@ -571,7 +572,7 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
         // is why the skill verb is allowed through in combat rather than dropped
         // at the wire: dropping it silently left the player with no feedback at
         // all. Sneak is the exception and toggles as normal (actions.cc:1760).
-        actionUseSkill(actor, target, arg);
+        actionUseSkill(actor, target, static_cast<Skill>(arg));
         break;
     case kInteractTalk:
         // _talk_to's body: latch a dialog request consumed by scriptsHandleRequests
@@ -607,21 +608,21 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
         // (viewerPollPendingLoot), and take/put verbs do the transfer.
         //
         // Charge the same 3 AP vanilla does. _action_loot_container hangs
-        // _check_scenery_ap_cost off a reg_anim callback (actions.cc:1621) that
+        // checkSceneryUseActionPointCost off a reg_anim callback (actions.cc:1621) that
         // never fires on the server, so the cost has to be applied in-call here;
         // it self-gates on isInCombat, so this stays free out of combat. A
         // refusal (msg 700, streamed by the check) means the container does not
         // open — otherwise looting a corpse mid-fight would be the one free
         // action in the game.
-        if (_check_scenery_ap_cost(actor, target) == -1) {
+        if (checkSceneryUseActionPointCost(actor, target) == -1) {
             break;
         }
-        _obj_use_container(actor, target);
+        objectUseContainer(actor, target);
         // ►► TELL THE CLIENT TO OPEN IT. This was the one interaction outcome with no
         // line in the log AND no word on the wire: the viewer re-judged adjacency for
         // itself and opened the screen when IT thought the dude had arrived. When the
         // two judgements disagreed the player got nothing at all, and every retry
-        // re-fired this arm — and _obj_use_container is a TOGGLE, so an owner clicking
+        // re-fired this arm — and objectUseContainer is a TOGGLE, so an owner clicking
         // a grave twenty times opened and shut it twenty times while the screen never
         // appeared. The server is the one that knows the interaction fired; addressed
         // to the actor who asked.
@@ -634,7 +635,7 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
         // arg = the item pid. Re-resolve it on the actor's TOP-LEVEL inventory at
         // FIRE time — never a cached Object* (the inventory can change during the
         // approach; a consumed/dropped item must not fire). Run the real engine
-        // action: on serverLoopActive() it dispatches straight to _obj_use_item_on
+        // action: on serverLoopActive() it dispatches straight to objectUseItemOn
         // (the reg_anim callback that legacy uses is a server no-op), which runs the
         // item's / target's USE_OBJ_ON script (the Temple Key unlocks its door) or
         // the default use — any world change streams back via OBJECT_DELTA / events.
@@ -656,7 +657,7 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
             // stream to every viewer via the actor-HP + OBJECT_DELTA channels, and the
             // stand-up fid + un-flatten ride OBJECT_DELTA_FID / OBJECT_DELTA_FLAGS.
             if (serverDedicatedActive() && playerActorIs(target) && critterIsDead(target)
-                && itemIsHealing(item->pid)) {
+                && itemIsHealing(ProtoId(item))) {
                 // A revive costs the same on every route (kReviveApCost on your own
                 // turn); before this the item path was the one free act in a fight.
                 if (!interactionChargeReviveAp(actor)) {
@@ -665,7 +666,7 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
                 if (critterRevive(target)) {
                     // Consume exactly one authoritative unit. itemRemove peels one object
                     // off a stack but deliberately does not destroy that detached object;
-                    // normal drug/item use finishes the same lifecycle with _obj_destroy.
+                    // normal drug/item use finishes the same lifecycle with objectDestroy.
                     // Destroy it here too so there is no leaked duplicate identity that a
                     // later inventory reconcile can mistake for a second consumed powder.
                     if (itemRemove(actor, item, 1) == 0) {
@@ -719,21 +720,21 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
 // path plays before the outcome, actions.cc use/pickup/skill). Returns -1 for verbs/
 // targets with no gesture (talk, and STAIRS use). GROUND for a prone critter / a
 // ground-flagged scenery or container, MIDDLE otherwise.
-static int interactionGestureAnim(int verb, Object* target)
+static AnimationType interactionGestureAnim(int verb, Object* target)
 {
-    int type = FID_TYPE(target->fid);
+    int type = objectTypeFromFid(target->fid);
     Proto* proto = nullptr;
     switch (verb) {
     case kInteractUse:
-        if (type == OBJ_TYPE_SCENERY && protoGetProto(target->pid, &proto) == 0) {
+        if (type == OBJ_TYPE_SCENERY && protoGetProto(ProtoId(target), &proto) == 0) {
             if (proto->scenery.type == SCENERY_TYPE_STAIRS) {
-                return -1; // vanilla plays no gesture for stairs
+                return ANIM_INVALID; // vanilla plays no gesture for stairs
             }
             if ((proto->scenery.extendedFlags & 0x01) != 0) {
                 return ANIM_MAGIC_HANDS_GROUND;
             }
         }
-        if (type == OBJ_TYPE_CRITTER && _critter_is_prone(target)) {
+        if (type == OBJ_TYPE_CRITTER && critterIsProne(target)) {
             return ANIM_MAGIC_HANDS_GROUND;
         }
         return ANIM_MAGIC_HANDS_MIDDLE;
@@ -743,23 +744,23 @@ static int interactionGestureAnim(int verb, Object* target)
         // only an OPENED-in-place container consults its ground/middle openFlag. The
         // old code read openFlags on non-container protos (garbage union) → every
         // ground item wrongly played MIDDLE (same as a door).
-        if (protoGetProto(target->pid, &proto) != 0) {
+        if (protoGetProto(ProtoId(target), &proto) != 0) {
             return ANIM_MAGIC_HANDS_GROUND; // proto miss: default to the common case
         }
-        if (proto->item.type != ITEM_TYPE_CONTAINER || _proto_action_can_pickup(target->pid)) {
+        if (proto->item.type != ITEM_TYPE_CONTAINER || _proto_action_can_pickup(ProtoId(target))) {
             return ANIM_MAGIC_HANDS_GROUND;
         }
         return (proto->item.data.container.openFlags & 0x01) != 0
             ? ANIM_MAGIC_HANDS_GROUND
             : ANIM_MAGIC_HANDS_MIDDLE;
     case kInteractSkill:
-        return (type == OBJ_TYPE_CRITTER && _critter_is_prone(target))
+        return (type == OBJ_TYPE_CRITTER && critterIsProne(target))
             ? ANIM_MAGIC_HANDS_GROUND
             : ANIM_MAGIC_HANDS_MIDDLE;
     case kInteractRevive:
         return ANIM_MAGIC_HANDS_GROUND; // the patient is on the floor
     default:
-        return -1; // talk (no magic-hands); look/push/rot never reach here
+        return ANIM_INVALID; // talk (no magic-hands); look/push/rot never reach here
     }
 }
 
@@ -773,7 +774,7 @@ static void interactionEmitGesture(int verb, Object* actor, Object* target)
     if (verb == kInteractGet && isInCombat() && presRecordEnabled()) {
         return;
     }
-    int anim = interactionGestureAnim(verb, target);
+    AnimationType anim = interactionGestureAnim(verb, target);
     if (anim < 0) {
         return;
     }
@@ -822,7 +823,7 @@ static void serverControlEmitReloadPresentation(Object* weapon)
     }
     // Vanilla passes the primary right-hand mode regardless of which hand reloaded;
     // the effect name only depends on the weapon's sound id for READY.
-    const char* sfx = sfxBuildWeaponName(WEAPON_SOUND_EFFECT_READY, weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY, nullptr);
+    const char* sfx = sfxBuildWeaponName(WeaponSoundEffect::Ready, weapon, HIT_MODE_RIGHT_WEAPON_PRIMARY, nullptr);
     if (sfx != nullptr) {
         presenter()->sfxPlayAt(sfx, gDude);
     }
@@ -864,11 +865,11 @@ static void serverControlEmitReloadPresentation(Object* weapon)
 static void serverControlTakeArmorOff(Object* armor)
 {
     armor->flags &= ~OBJECT_WORN;
-    _adjust_ac(gDude, armor, nullptr);
+    adjustCritterStatsOnArmorChange(gDude, armor, nullptr);
     int bareFid = buildFid(OBJ_TYPE_CRITTER, protoPlayerActorBareFrmId(gDude), ANIM_STAND,
         (gDude->fid & 0xF000) >> 12, gDude->rotation + 1);
     if (artExists(bareFid) && gDude->fid != bareFid) {
-        objectSetFid(gDude, bareFid, nullptr);
+        objectSetFrmId(gDude, FrmId(bareFid), nullptr);
         objectSetFrame(gDude, 0, nullptr);
     }
 }
@@ -894,16 +895,16 @@ static void serverControlSwapHand(Object* actor, int slot, int hand)
 
     // The weapon now in that hand (item1 = left, item2 = right), or null = empty hand.
     Object* held = hand == HAND_RIGHT ? critterGetItem2(actor) : critterGetItem1(actor);
-    int newCode = (held != nullptr && itemGetType(held) == ITEM_TYPE_WEAPON)
-        ? weaponGetAnimationCode(held) : 0;
+    WeaponAnimation newCode = (held != nullptr && itemGetType(held) == ITEM_TYPE_WEAPON)
+        ? weaponGetAnimationCode(held) : WeaponAnimation::None;
     int oldCode = (actor->fid & 0xF000) >> 12; // the weapon-animation nibble in the current fid
 
     // Authoritative armed stand fid for the new hand, preserving the armor/base body
     // frame and skin nibble (the invunwield armor branch template) — only the
     // weapon-animation nibble changes.
-    int standFid = buildFid(OBJ_TYPE_CRITTER, actor->fid & 0xFFF, ANIM_STAND, newCode, actor->rotation + 1);
+    int standFid = buildFid(OBJ_TYPE_CRITTER, actor->fid & 0xFFF, ANIM_STAND, static_cast<int>(newCode), actor->rotation + 1);
     if (artExists(standFid) && actor->fid != standFid) {
-        objectSetFid(actor, standFid, nullptr);
+        objectSetFrmId(actor, FrmId(standFid), nullptr);
         objectSetFrame(actor, 0, nullptr);
     }
 
@@ -923,12 +924,12 @@ static void serverControlSwapHand(Object* actor, int slot, int hand)
         animationRegisterAnimate(actor, ANIM_PUT_AWAY, 0);
         recordedDraw = true;
     }
-    if (newCode != 0) {
+    if (newCode != WeaponAnimation::None) {
         animationRegisterTakeOutWeapon(actor, newCode, -1);
         recordedDraw = true;
     } else {
         int fid = buildFid(OBJ_TYPE_CRITTER, actor->fid & 0xFFF, ANIM_STAND, 0, actor->rotation + 1);
-        animationRegisterSetFid(actor, fid, -1);
+        animationRegisterSetFrmId(actor, FrmId(fid), -1);
     }
     if (!isoIsDisabled()) {
         reg_anim_end();
@@ -960,7 +961,7 @@ static void serverControlSwapHand(Object* actor, int slot, int hand)
 // re-resolution window: the intent is spent here or not at all.
 //
 // AP for the OUTCOME is charged by the vanilla bodies themselves, not here —
-// _check_scenery_ap_cost (3 AP) inside the use/pickup paths, and the 2 AP wrapper
+// checkSceneryUseActionPointCost (3 AP) inside the use/pickup paths, and the 2 AP wrapper
 // for use-item-on. Charging it again at this layer would double-bill.
 bool serverControlRunCombatInteract(Object* actor, int verb, int targetNetId, int arg)
 {
@@ -1036,10 +1037,10 @@ bool serverControlRunCombatInteract(Object* actor, int verb, int targetNetId, in
 // and the destination, and the request is retried a few beats later.
 constexpr int kYieldRetryBeats = 6;
 
-static Object* blockingIgnoringParty(Object* object, int tile, int elevation)
+static Object* blockingIgnoringParty(Object* object, int tile, MapElevation elevation)
 {
     Object* blocker = _obj_blocking_at(object, tile, elevation);
-    if (blocker != nullptr && !isInCombat() && PID_TYPE(blocker->pid) == OBJ_TYPE_CRITTER
+    if (blocker != nullptr && !isInCombat() && objectTypeFromPid(blocker->pid) == OBJ_TYPE_CRITTER
         && objectIsPartyMember(blocker) && !playerActorIs(blocker) && !critterIsDead(blocker)) {
         return nullptr;
     }
@@ -1069,7 +1070,7 @@ static bool partyYieldForPath(Object* actor, int tile)
         int best = -1;
         int bestScore = -1;
         for (int dist = 1; dist <= 3; dist++) {
-            for (int rot = 0; rot < ROTATION_COUNT; rot++) {
+            for (Rotation rot = ROTATION_FIRST; rot < ROTATION_COUNT; rot++) {
                 int candidate = tileGetTileInDirection(member->tile, rot, dist);
                 if (!hexGridTileIsValid(candidate) || _obj_blocking_at(nullptr, candidate, member->elevation) != nullptr) {
                     continue;
@@ -1314,7 +1315,7 @@ void serverControlAdvancePending()
         }
 
         // The outcome must run AS the acting player: interactionFire reaches
-        // _obj_use_door / actionPickUp / skill use, whose callee trees read gDude
+        // objectUseDoor / actionPickUp / skill use, whose callee trees read gDude
         // for source_obj, PC branches and message voice (Ch 7.2).
         ServerActorScope scope(actor);
 
@@ -2257,7 +2258,7 @@ void serverControlLine(int sessionId, const char* line)
         // purpose: a SPECTATOR watching the cutscene may also end it, and more to
         // the point, gating it on a claim would let an unclaimed viewer's ack vanish
         // and leave the barrier waiting on someone who already pressed escape.
-        gameMovieAck();
+        gameMovieAck(sessionId);
         return;
     }
 
@@ -3242,7 +3243,7 @@ void serverControlLine(int sessionId, const char* line)
             while (target != nullptr) {
                 if (target->netId > 0
                     && (target->flags & OBJECT_HIDDEN) == 0
-                    && PID_TYPE(target->pid) == OBJ_TYPE_ITEM
+                    && objectTypeFromPid(target->pid) == OBJ_TYPE_ITEM
                     && itemGetType(target) != ITEM_TYPE_CONTAINER) {
                     break;
                 }
@@ -3300,7 +3301,7 @@ void serverControlLine(int sessionId, const char* line)
             }
             // Explosives have their own arm-and-drop semantics (useitem_armexplosive);
             // keep this verb to plain use-on and reject them at the trust boundary.
-            if (explosiveIsExplosive(item->pid)) {
+            if (explosiveIsExplosive(ProtoId(item))) {
                 fprintf(stderr, "f2_server: control useitemon pid=%d rejected (explosive; use arm path)\n", itemPid);
                 serverControlRefuse(sessionId, "Arm the explosive and drop it instead.");
                 return;
@@ -3312,15 +3313,15 @@ void serverControlLine(int sessionId, const char* line)
         if (strcmp(verb, "use") == 0 || strcmp(verb, "usedoor") == 0) {
             // Scenery use (doors/levers/ladders/stairs). `usedoor` keeps the slice-1
             // door-only validation (probe/older-client compat); `use` accepts any
-            // scenery and lets _obj_use route it. Walk-then-act (approach <= 1).
-            if (PID_TYPE(target->pid) != OBJ_TYPE_SCENERY) {
+            // scenery and lets objectUse route it. Walk-then-act (approach <= 1).
+            if (objectTypeFromPid(target->pid) != OBJ_TYPE_SCENERY) {
                 fprintf(stderr, "f2_server: control %s target netId=%d not scenery\n", verb, netId);
                 serverControlRefuse(sessionId, "You can't use that.");
                 return;
             }
             if (strcmp(verb, "usedoor") == 0) {
                 Proto* proto = nullptr;
-                if (protoGetProto(target->pid, &proto) != 0
+                if (protoGetProto(ProtoId(target), &proto) != 0
                     || proto->scenery.type != SCENERY_TYPE_DOOR) {
                     fprintf(stderr, "f2_server: control usedoor target netId=%d not a door\n", netId);
                     serverControlRefuse(sessionId, "That isn't a door.");
@@ -3333,7 +3334,7 @@ void serverControlLine(int sessionId, const char* line)
 
         if (strcmp(verb, "get") == 0) {
             // Ground item only — containers open the (not-yet-streamed) loot modal.
-            if (PID_TYPE(target->pid) != OBJ_TYPE_ITEM || itemGetType(target) == ITEM_TYPE_CONTAINER) {
+            if (objectTypeFromPid(target->pid) != OBJ_TYPE_ITEM || itemGetType(target) == ITEM_TYPE_CONTAINER) {
                 fprintf(stderr, "f2_server: control get target netId=%d not a ground item\n", netId);
                 serverControlRefuse(sessionId, "You can't pick that up.");
                 return;
@@ -3344,8 +3345,8 @@ void serverControlLine(int sessionId, const char* line)
 
         if (strcmp(verb, "look") == 0) {
             // No approach — examine streams the description (EVENT_CONSOLE). Mirror
-            // vanilla's fallback: if _obj_examine has no description to give (-1), fall
-            // back to _obj_look_at (game_mouse.cc LOOK case). Allowed in combat too.
+            // vanilla's fallback: if objectExamine has no description to give (-1), fall
+            // back to objectLookAt (game_mouse.cc LOOK case). Allowed in combat too.
             //
             // ►► EXAMINE IS NON-DESTRUCTIVE. It must NOT supersede a pending approach
             // latch or stop an in-flight walk: in vanilla LOOK only streams a
@@ -3356,8 +3357,8 @@ void serverControlLine(int sessionId, const char* line)
             // reg_anim_clear'd the approach walk before the actor arrived. A latch is
             // dropped only by a real REPLACING action (a new interact / approach / move
             // / push / explicit cancel), never by looking at something.
-            if (_obj_examine(gDude, target) == -1) {
-                _obj_look_at(gDude, target);
+            if (objectExamine(gDude, target) == -1) {
+                objectLookAt(gDude, target);
             }
             fprintf(stderr, "f2_server: control look netId=%d\n", netId);
             return;
@@ -3365,7 +3366,7 @@ void serverControlLine(int sessionId, const char* line)
 
         if (strcmp(verb, "push") == 0) {
             // No approach — actionPush displaces the TARGET, not the actor (vanilla).
-            if (PID_TYPE(target->pid) != OBJ_TYPE_CRITTER) {
+            if (objectTypeFromPid(target->pid) != OBJ_TYPE_CRITTER) {
                 fprintf(stderr, "f2_server: control push target netId=%d not a critter\n", netId);
                 serverControlRefuse(sessionId, "There is nobody there to push.");
                 return;
@@ -3405,7 +3406,7 @@ void serverControlLine(int sessionId, const char* line)
         // queued for the reviver's turn like every other acting verb, where the fire
         // site charges kReviveApCost. Refused for anything that is not a dead player.
         if (strcmp(verb, "revive") == 0) {
-            if (PID_TYPE(target->pid) != OBJ_TYPE_CRITTER || !playerActorIs(target)) {
+            if (objectTypeFromPid(target->pid) != OBJ_TYPE_CRITTER || !playerActorIs(target)) {
                 fprintf(stderr, "f2_server: control revive target netId=%d not a player\n", netId);
                 serverControlRefuse(sessionId, "Only a player can be revived.");
                 return;
@@ -3422,9 +3423,9 @@ void serverControlLine(int sessionId, const char* line)
         // (kInteractLoot fires no server outcome); the viewer opens its loot modal on
         // arrival and drives take/put from there. A live critter is steal (separate).
         if (strcmp(verb, "loot") == 0) {
-            bool isContainer = PID_TYPE(target->pid) == OBJ_TYPE_ITEM
+            bool isContainer = objectTypeFromPid(target->pid) == OBJ_TYPE_ITEM
                 && itemGetType(target) == ITEM_TYPE_CONTAINER;
-            bool isCorpse = PID_TYPE(target->pid) == OBJ_TYPE_CRITTER && critterIsDead(target);
+            bool isCorpse = objectTypeFromPid(target->pid) == OBJ_TYPE_CRITTER && critterIsDead(target);
             if (!isContainer && !isCorpse) {
                 fprintf(stderr, "f2_server: control loot target netId=%d not a container/corpse\n", netId);
                 serverControlRefuse(sessionId, "There is nothing there to loot.");
@@ -3470,7 +3471,7 @@ void serverControlLine(int sessionId, const char* line)
         }
         // Walk-then-act (approach < 9). Verb ships; the viewer menu does not wire it
         // until dialog-options streaming (§5).
-        if (PID_TYPE(target->pid) != OBJ_TYPE_CRITTER) {
+        if (objectTypeFromPid(target->pid) != OBJ_TYPE_CRITTER) {
             fprintf(stderr, "f2_server: control talk target netId=%d not a critter\n", netId);
             serverControlRefuse(sessionId, "There is nobody there to talk to.");
             return;
@@ -3553,7 +3554,7 @@ void serverControlLine(int sessionId, const char* line)
             // lives in gInventoryMessageList, a static inside inventory_ui.cc,
             // which is f2_client and not linked into f2_server. Msg 700 is the
             // same refusal from gProtoMessageList — the list the server already
-            // speaks, and the one _check_scenery_ap_cost uses for the identical
+            // speaks, and the one checkSceneryUseActionPointCost uses for the identical
             // refusal on doors and pickups, so the player gets one consistent
             // wording for "not enough AP" across the whole interaction suite.
             MessageListItem messageListItem;
@@ -3637,7 +3638,7 @@ void serverControlLine(int sessionId, const char* line)
         // Greppable sheet-edit trace: scripts/check_sheet.sh matches this prefix.
         fprintf(stderr, "f2_server: control %s slot=%d skill=%d rc=%d value=%d sp=%d\n",
             verb, serverControlSlotForSession(sessionId), arg, rc,
-            skillIsValid(arg) ? skillGetValue(actor, arg) : -1,
+            skillIsValid(arg) ? skillGetValue(actor, static_cast<Skill>(arg)) : -1,
             pcGetStat(PC_STAT_UNSPENT_SKILL_POINTS, actor));
         return;
     }
@@ -3699,7 +3700,7 @@ void serverControlLine(int sessionId, const char* line)
         }
         // Vanilla's own gate, and the same one the pipboy checks before it even offers
         // the rest menu: some maps forbid resting outright.
-        if (!_critter_can_obj_dude_rest()) {
+        if (!critterCanDudeRest()) {
             serverControlRefuse(sessionId, "You cannot rest at this location!");
             return;
         }
@@ -3718,6 +3719,10 @@ void serverControlLine(int sessionId, const char* line)
             minutes = wanted % 60;
         } else {
             restOptionDecode(arg, &hours, &minutes, &kind);
+            if (arg >= PIPBOY_REST_DURATION_UNTIL_MORNING && arg <= PIPBOY_REST_DURATION_UNTIL_MIDNIGHT) {
+                // A mod can set the hour (sfall's set_rest_option).
+                restUntilHourDuration(&hours, &minutes, pipboyRestOptionWakeHour(arg));
+            }
         }
 
         for (int slot = 0; slot < playerActorCount(); slot++) {
@@ -3742,6 +3747,9 @@ void serverControlLine(int sessionId, const char* line)
         RestOutcome outcome;
         {
             ServerActorScope restScope(actor);
+            // The Pip-Boy is on this player's screen. A mod's scripts learn that night has
+            // fallen when it closes (sfall's HOOK_GAMEMODECHANGE).
+            ScopedGameMode pipboyMode(GameMode::kPipboy);
             outcome = restPerform(hours, minutes, kind, nullptr);
         }
 
@@ -3862,7 +3870,7 @@ void serverControlLine(int sessionId, const char* line)
                 serverControlRefuse(sessionId, "It isn't your turn.");
                 return;
             }
-            int hitMode = hand == HAND_LEFT ? HIT_MODE_LEFT_WEAPON_RELOAD : HIT_MODE_RIGHT_WEAPON_RELOAD;
+            HitMode hitMode = hand == HAND_LEFT ? HIT_MODE_LEFT_WEAPON_RELOAD : HIT_MODE_RIGHT_WEAPON_RELOAD;
             int apCost = itemGetActionPointCost(gDude, hitMode, false);
             if (apCost > gDude->data.critter.combat.ap) {
                 fprintf(stderr, "f2_server: control reload dropped (need %d AP, have %d)\n",
@@ -3946,14 +3954,14 @@ void serverControlLine(int sessionId, const char* line)
         }
 
         // invunwield <hand>: 0 = left, 1 = right, 2 = armor. No pid — the slot
-        // identifies the item. _inven_unwield covers the hands (clears the in-hand
+        // identifies the item. inventoryUnequip covers the hands (clears the in-hand
         // flag + puts the weapon away); armor has no engine unwield fn, so mirror
         // the inline unequip the inventory UI does (clear WORN + recompute AC).
         if (strcmp(verb, "invunwield") == 0) {
             int hand = n >= 2 ? arg : -1;
             if (hand == HAND_LEFT || hand == HAND_RIGHT) {
                 Object* held = hand == HAND_LEFT ? critterGetItem1(gDude) : critterGetItem2(gDude);
-                _inven_unwield(gDude, hand);
+                inventoryUnequip(gDude, static_cast<Hand>(hand));
                 // RE-STACK. The wield path peels one unit out of its stack into a slot
                 // of its own (it must — a stack marked in-hand is undroppable), so an
                 // unwield hands the unit back as a SEPARATE slot and the inventory shows
@@ -4075,7 +4083,7 @@ void serverControlLine(int sessionId, const char* line)
             // (viewer runs the timer modal locally + sends the seconds → a headless arm
             // that skips _inven_set_timer). See DIALOG_STREAMING_PLAN's sibling item-use
             // notes / p5-server-plan item-usage gap.
-            if (explosiveIsExplosive(item->pid)) {
+            if (explosiveIsExplosive(ProtoId(item))) {
                 fprintf(stderr, "f2_server: control useitem pid=%d rejected (explosive timer modal not wired)\n", pid);
                 serverControlRefuse(sessionId, "Set the timer from the inventory to arm that.");
                 return;
@@ -4102,7 +4110,7 @@ void serverControlLine(int sessionId, const char* line)
             // scenery destroyed by the blast streams out as EVENT_DESTROY. The armed
             // charge is normally dropped next to the target via `invdrop` before it blows
             // (so _queue_do_explosion_ uses the ground tile, not the dude's).
-            if (!explosiveIsExplosive(item->pid)) {
+            if (!explosiveIsExplosive(ProtoId(item))) {
                 fprintf(stderr, "f2_server: control useitem_armexplosive pid=%d not an explosive, ignored\n", pid);
                 serverControlRefuse(sessionId, "That isn't an explosive.");
                 return;
@@ -4208,7 +4216,7 @@ void serverControlLine(int sessionId, const char* line)
             // puts it back (the screen it comes from has the hand items detached, so there
             // the take-out simply fails), and itemRemove strips the in-hand flag on the
             // way: loading the gun in your hand would put it away. Keep the flags across.
-            unsigned int equipped = weapon->flags & OBJECT_EQUIPPED;
+            ObjectFlags equipped = weapon->flags & OBJECT_EQUIPPED;
             int rc = weaponLoadAmmo(gDude, weapon, item, packs, true, nullptr);
             weapon->flags |= equipped;
             fprintf(stderr, "f2_server: control invload ammo pid=%d weapon pid=%d packs=%d rc=%d rounds %d -> %d held=%d\n",
@@ -4221,14 +4229,14 @@ void serverControlLine(int sessionId, const char* line)
         }
 
         if (strcmp(verb, "invwield") == 0) {
-            // arg2 = target hand (0/1); ignored for armor (_inven_wield branches on
+            // arg2 = target hand (0/1); ignored for armor (inventoryEquip branches on
             // ITEM_TYPE_ARMOR internally). Default to the right hand.
             int hand = n >= 3 ? arg2 : HAND_RIGHT;
             if (hand != HAND_LEFT && hand != HAND_RIGHT) {
                 hand = HAND_RIGHT;
             }
             // Clear the item's in-hand flags FIRST. A slot→slot move re-wields an item
-            // that already carries its OLD hand flag, and _inven_wield only ADDS the new
+            // that already carries its OLD hand flag, and inventoryEquip only ADDS the new
             // one — so without this the item keeps BOTH IN_LEFT_HAND|IN_RIGHT_HAND, and the
             // viewer's equipmentDetach reconstructs it as a two-slot (two-handed) item,
             // rendering the sprite ghosted across both slots. Vanilla never hits this (its
@@ -4246,17 +4254,17 @@ void serverControlLine(int sessionId, const char* line)
             // an earlier version made one and leaked an object per wield.
             //
             // The stamp before itemAdd is the load-bearing part: _item_identical treats
-            // only an OBJECT_EQUIPPED item as unstackable, and _inven_wield sets that
+            // only an OBJECT_EQUIPPED item as unstackable, and inventoryEquip sets that
             // flag AFTER we add — so an unstamped peel merges straight back into the
             // stack it came from (itemAdd's merge branch keeps ONE object and bumps the
             // quantity), the split silently no-ops, and the whole stack ends up flagged
             // in-hand. itemDropStack then refuses to drop ANY of it (owner-reported:
             // equip one spear of two, and neither can be dropped until you unequip).
-            // Clear the stamp again immediately: _inven_wield owns the real equip flags,
+            // Clear the stamp again immediately: inventoryEquip owns the real equip flags,
             // and leaving WORN set would make its armor branch un-wear the peel itself
             // instead of the armor actually being replaced.
             if (stackQty > 1) {
-                const int splitFlag = itemGetType(item) == ITEM_TYPE_ARMOR
+                const ObjectFlags splitFlag = itemGetType(item) == ITEM_TYPE_ARMOR
                     ? OBJECT_WORN
                     : (hand == HAND_LEFT ? OBJECT_IN_LEFT_HAND : OBJECT_IN_RIGHT_HAND);
                 if (itemRemove(gDude, item, 1) == 0) {
@@ -4268,12 +4276,12 @@ void serverControlLine(int sessionId, const char* line)
                 }
             }
             item->flags &= ~OBJECT_IN_ANY_HAND;
-            // For the DUDE, _inven_wield applies the WORN flag + paperdoll fid but does
+            // For the DUDE, inventoryEquip applies the WORN flag + paperdoll fid but does
             // NOT recompute AC/DR/DT (that lives in the inventory UI, which the viewer
             // skips) — so equip the armor's protection here, mirroring the UI's
-            // _adjust_ac(critter, oldArmor, newArmor). Harmless for non-armor (guarded).
+            // adjustCritterStatsOnArmorChange(critter, oldArmor, newArmor). Harmless for non-armor (guarded).
             Object* oldArmor = critterGetArmor(gDude);
-            _inven_wield(gDude, item, hand);
+            inventoryEquip(gDude, item, static_cast<Hand>(hand));
             // NOTE: a two-handed weapon does NOT occupy both hand slots. Vanilla keeps
             // the two slots independent (a rifle in one hand and a pistol in the
             // other is normal play); "two-handed" is only a to-hit modifier. An
@@ -4281,11 +4289,11 @@ void serverControlLine(int sessionId, const char* line)
             // shotguns show up in both inventory slots and confused every later
             // wield/unwield of the other hand.
             if (itemGetType(item) == ITEM_TYPE_ARMOR) {
-                _adjust_ac(gDude, oldArmor, item);
+                adjustCritterStatsOnArmorChange(gDude, oldArmor, item);
                 // Server-authoritative APPEARANCE, the armor twin of the weapon block
-                // below — and the same root cause. _inven_wield applies the armored
+                // below — and the same root cause. inventoryEquip applies the armored
                 // SKIN (the fid's low 12 bits, its base frm id) through
-                // animationRegisterSetFid, an animation leaf that does not hold on the
+                // animationRegisterSetFrmId, an animation leaf that does not hold on the
                 // dedicated server: measured, gDude's base stayed the premade's 62
                 // across equip, attack and throw while the viewer showed the armored
                 // body it had applied locally.
@@ -4301,16 +4309,16 @@ void serverControlLine(int sessionId, const char* line)
                 // authority for appearance: whatever the server believes it is
                 // wearing, it looks like.
                 int baseFrmId = critterGetStat(gDude, STAT_GENDER) == GENDER_FEMALE
-                    ? armorGetFemaleFid(item)
-                    : armorGetMaleFid(item);
+                    ? static_cast<int>(armorGetFemaleFrameId(item))
+                    : static_cast<int>(armorGetMaleFrameId(item));
                 if (baseFrmId == -1) {
-                    baseFrmId = 1; // _inven_wield's own fallback
+                    baseFrmId = 1; // inventoryEquip's own fallback
                 }
                 // Keep the weapon code — equipping armor must not un-draw a held gun.
                 int armoredFid = buildFid(OBJ_TYPE_CRITTER, baseFrmId, ANIM_STAND,
                     (gDude->fid & 0xF000) >> 12, gDude->rotation + 1);
                 if (artExists(armoredFid) && gDude->fid != armoredFid) {
-                    objectSetFid(gDude, armoredFid, nullptr);
+                    objectSetFrmId(gDude, FrmId(armoredFid), nullptr);
                     objectSetFrame(gDude, 0, nullptr); // stale frame >= new art's count renders nothing
                 }
             }
@@ -4322,14 +4330,14 @@ void serverControlLine(int sessionId, const char* line)
             // no fid delta ships → the client renders you unarmed → your first shot is a
             // zero-frame nothing (owner-found: rocket launcher). Recompute the STAND fid with
             // the weapon's animation code; the base (0xFFF) already carries the worn-armor skin
-            // (_inven_wield's armor branch sets it). Weapons only — armor changed the base, not
+            // (inventoryEquip's armor branch sets it). Weapons only — armor changed the base, not
             // the code. Guard on artExists so a base/weapon combo without art is a no-op, not a
             // blank sprite. The in-combat draw path (inventory.cc:469) still owns combat wields.
             if (itemGetType(item) == ITEM_TYPE_WEAPON) {
-                int weaponCode = weaponGetAnimationCode(item);
+                int weaponCode = static_cast<int>(weaponGetAnimationCode(item));
                 int standFid = buildFid(OBJ_TYPE_CRITTER, gDude->fid & 0xFFF, ANIM_STAND, weaponCode, gDude->rotation + 1);
                 if (artExists(standFid) && gDude->fid != standFid) {
-                    objectSetFid(gDude, standFid, nullptr);
+                    objectSetFrmId(gDude, FrmId(standFid), nullptr);
                     objectSetFrame(gDude, 0, nullptr);
                 }
             }
@@ -4360,10 +4368,10 @@ void serverControlLine(int sessionId, const char* line)
             // GitHub issue 28, bugs/070).
             if (itemGetType(item) == ITEM_TYPE_ARMOR && (item->flags & OBJECT_WORN) != 0) {
                 serverControlTakeArmorOff(item);
-            } else if ((item->flags & OBJECT_IN_LEFT_HAND) != 0) {
-                _inven_unwield(gDude, HAND_LEFT);
-            } else if ((item->flags & OBJECT_IN_RIGHT_HAND) != 0) {
-                _inven_unwield(gDude, HAND_RIGHT);
+            } else if ((item->flags & OBJECT_IN_LEFT_HAND) != OBJECT_NONE) {
+                inventoryUnequip(gDude, HAND_LEFT);
+            } else if ((item->flags & OBJECT_IN_RIGHT_HAND) != OBJECT_NONE) {
+                inventoryUnequip(gDude, HAND_RIGHT);
             }
             itemDropStack(gDude, item, qty);
             fprintf(stderr, "f2_server: control invdrop pid=%d qty=%d\n", pid, qty);
@@ -4419,9 +4427,9 @@ void serverControlLine(int sessionId, const char* line)
             serverControlRefuse(sessionId, "That is no longer there.");
             return;
         }
-        bool isContainer = PID_TYPE(container->pid) == OBJ_TYPE_ITEM
+        bool isContainer = objectTypeFromPid(container->pid) == OBJ_TYPE_ITEM
             && itemGetType(container) == ITEM_TYPE_CONTAINER;
-        bool isCorpse = PID_TYPE(container->pid) == OBJ_TYPE_CRITTER && critterIsDead(container);
+        bool isCorpse = objectTypeFromPid(container->pid) == OBJ_TYPE_CRITTER && critterIsDead(container);
         if (!isContainer && !isCorpse) {
             fprintf(stderr, "f2_server: control %s target netId=%d not a loot container/corpse\n", verb, netId);
             serverControlRefuse(sessionId, "There is nothing there to loot.");

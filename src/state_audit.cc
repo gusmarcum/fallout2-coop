@@ -45,12 +45,17 @@ static unsigned int auditInventoryHash(Object* obj)
 
 static bool auditIsCritter(Object* obj)
 {
-    return PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER;
+    return objectTypeFromPid(obj->pid) == OBJ_TYPE_CRITTER;
 }
 
 bool stateAuditCapture(Object* obj, StateAuditRecord* out)
 {
     if (obj == nullptr || out == nullptr || obj->netId == 0) {
+        return false;
+    }
+    // The hidden stand-in the engine makes for a spatial script (scriptGetSelf) belongs to
+    // the script and is never drawn. No client is told of one made after its baseline.
+    if (obj->pid == -1 && (obj->flags & OBJECT_HIDDEN) != 0) {
         return false;
     }
     *out = StateAuditRecord {};
@@ -160,7 +165,7 @@ int stateAuditCompare(const std::vector<StateAuditRecord>& authoritative, FILE* 
         }
         matched[theirs.netId] = true;
         const StateAuditRecord& ours = *it->second;
-        const bool isCritter = PID_TYPE(theirs.pid) == OBJ_TYPE_CRITTER;
+        const bool isCritter = objectTypeFromPid(theirs.pid) == OBJ_TYPE_CRITTER;
 
 #define AUDIT_FIELD(name)                                                        \
     if (theirs.name != ours.name) {                                              \

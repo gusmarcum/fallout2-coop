@@ -5,16 +5,16 @@
 
 #include <random>
 
+#include "combat.h"
 #include "debug.h"
 #include "platform_compat.h"
 #include "input.h"
 #include "scripts.h"
-#include "sfall_config.h"
 
 namespace fallout {
 
 static int _roll_reset_();
-static int randomTranslateRoll(int delta, int criticalSuccessModifier);
+static Roll randomTranslateRoll(int delta, int criticalSuccessModifier);
 static int getRandom(int max);
 static int randomInt32();
 static void randomSeedPrerandomInternal(int seed);
@@ -22,21 +22,22 @@ static unsigned int randomGetSeed();
 static void randomValidatePrerandom();
 
 // 0x50D4BA
-static const double dbl_50D4BA = 36.42;
+// Chi-square critical value at alpha=0.05 with 24 degrees of freedom.
+static const double kChiSquared95Threshold = 36.42;
 
 // 0x50D4C2
-static const double dbl_50D4C2 = 4000;
+static const double kExpectedBucketHits = 4000;
 
-// 0x51C694
+// 0x51C694 iy
 static int _iy = 0;
 
-// 0x6648D0
+// 0x6648D0 iv
 static int _iv[32];
 
-// 0x664950
+// 0x664950 idum
 static int _idum;
 
-// 0x4A2FE0
+// 0x4A2FE0 roll_init
 void randomInit()
 {
     unsigned int randomSeed = randomGetSeed();
@@ -82,11 +83,11 @@ int randomLoad(File* stream)
 
 // Rolls d% against [difficulty].
 //
-// 0x4A3000
-int randomRoll(int difficulty, int criticalSuccessModifier, int* howMuchPtr)
+// 0x4A3000 roll_check
+Roll randomRoll(int difficulty, int criticalSuccessModifier, int* howMuchPtr)
 {
     int delta = difficulty - randomBetween(1, 100);
-    int result = randomTranslateRoll(delta, criticalSuccessModifier);
+    Roll result = randomTranslateRoll(delta, criticalSuccessModifier);
 
     if (howMuchPtr != nullptr) {
         *howMuchPtr = delta;
@@ -98,32 +99,28 @@ int randomRoll(int difficulty, int criticalSuccessModifier, int* howMuchPtr)
 // Translates raw d% result into [Roll] constants, possibly upgrading to
 // criticals (starting from day 2).
 //
-// 0x4A3030
-static int randomTranslateRoll(int delta, int criticalSuccessModifier)
+// 0x4A3030 roll_check_critical
+static Roll randomTranslateRoll(int delta, int criticalSuccessModifier)
 {
     unsigned int gameTime = gameTimeGetTime();
 
-    // SFALL: Remove criticals time limits.
-    bool criticalsTimeLimitsRemoved = false;
-    configGetBool(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_REMOVE_CRITICALS_TIME_LIMITS_KEY, &criticalsTimeLimitsRemoved);
-
-    int roll;
+    Roll roll;
     if (delta < 0) {
-        roll = ROLL_FAILURE;
+        roll = Roll::Failure;
 
-        if (criticalsTimeLimitsRemoved || (gameTime / GAME_TIME_TICKS_PER_DAY) >= 1) {
+        if (criticalsNoTimeLimits() || (gameTime / GAME_TIME_TICKS_PER_DAY) >= 1) {
             // 10% to become critical failure.
             if (randomBetween(1, 100) <= -delta / 10) {
-                roll = ROLL_CRITICAL_FAILURE;
+                roll = Roll::CriticalFailure;
             }
         }
     } else {
-        roll = ROLL_SUCCESS;
+        roll = Roll::Success;
 
-        if (criticalsTimeLimitsRemoved || (gameTime / GAME_TIME_TICKS_PER_DAY) >= 1) {
+        if (criticalsNoTimeLimits() || (gameTime / GAME_TIME_TICKS_PER_DAY) >= 1) {
             // 10% + modifier to become critical success.
             if (randomBetween(1, 100) <= delta / 10 + criticalSuccessModifier) {
-                roll = ROLL_CRITICAL_SUCCESS;
+                roll = Roll::CriticalSuccess;
             }
         }
     }
@@ -131,7 +128,7 @@ static int randomTranslateRoll(int delta, int criticalSuccessModifier)
     return roll;
 }
 
-// 0x4A30C0
+// 0x4A30C0 roll_random
 int randomBetween(int min, int max)
 {
     int result;
@@ -184,29 +181,29 @@ void randomRestore(const RandomState* in)
     }
 }
 
-// 0x4A30FC
+// 0x4A30FC ran1
 static int getRandom(int max)
 {
-    int v1 = 16807 * (_idum % 127773) - 2836 * (_idum / 127773);
+    int seed = 16807 * (_idum % 127773) - 2836 * (_idum / 127773);
 
-    if (v1 < 0) {
-        v1 += 0x7FFFFFFF;
+    if (seed < 0) {
+        seed += 0x7FFFFFFF;
     }
 
-    if (v1 < 0) {
-        v1 += 0x7FFFFFFF;
+    if (seed < 0) {
+        seed += 0x7FFFFFFF;
     }
 
-    int v2 = _iy & 0x1F;
-    int v3 = _iv[v2];
-    _iv[v2] = v1;
-    _iy = v3;
-    _idum = v1;
+    int idx = _iy & 0x1F;
+    int value = _iv[idx];
+    _iv[idx] = seed;
+    _iy = value;
+    _idum = seed;
 
-    return v3 % max;
+    return value % max;
 }
 
-// 0x4A31A0
+// 0x4A31A0 roll_set_seed
 void randomSeedPrerandom(int seed)
 {
     if (seed == -1) {
@@ -217,13 +214,13 @@ void randomSeedPrerandom(int seed)
     randomSeedPrerandomInternal(seed);
 }
 
-// 0x4A31C4
+// 0x4A31C4 random_seed
 static int randomInt32()
 {
     return std::rand();
 }
 
-// 0x4A31E0
+// 0x4A31E0 seed_generator
 static void randomSeedPrerandomInternal(int seed)
 {
     int num = seed;
@@ -231,11 +228,11 @@ static void randomSeedPrerandomInternal(int seed)
         num = 1;
     }
 
-    for (int index = 40; index > 0; index--) {
+    for (int index = 39; index >= 0; index--) {
         num = 16807 * (num % 127773) - 2836 * (num / 127773);
 
         if (num < 0) {
-            num &= INT_MAX;
+            num += INT_MAX;
         }
 
         if (index < 32) {
@@ -249,7 +246,7 @@ static void randomSeedPrerandomInternal(int seed)
 
 // Provides seed for random number generator.
 //
-// 0x4A3258
+// 0x4A3258 timer_read
 static unsigned int randomGetSeed()
 {
     // Under the synthetic clock (golden probes) the seed must be a pure
@@ -262,7 +259,7 @@ static unsigned int randomGetSeed()
     return compat_timeGetTime();
 }
 
-// 0x4A3264
+// 0x4A3264 check_chi_squared
 static void randomValidatePrerandom()
 {
     int results[25];
@@ -280,16 +277,16 @@ static void randomValidatePrerandom()
         results[value - 1]++;
     }
 
-    double v1 = 0.0;
+    double chiSquared = 0.0;
 
     for (int index = 0; index < 25; index++) {
-        double v2 = ((double)results[index] - dbl_50D4C2) * ((double)results[index] - dbl_50D4C2) / dbl_50D4C2;
-        v1 += v2;
+        double contrib = ((double)results[index] - kExpectedBucketHits) * ((double)results[index] - kExpectedBucketHits) / kExpectedBucketHits;
+        chiSquared += contrib;
     }
 
-    debugPrint("Chi squared is %f, P = %f at 0.05\n", v1, dbl_50D4C2);
+    debugPrint("Chi squared is %f, P = %f at 0.05\n", chiSquared, kExpectedBucketHits);
 
-    if (v1 < dbl_50D4BA) {
+    if (chiSquared < kChiSquared95Threshold) {
         debugPrint("Sequence is random, 95%% confidence.\n");
     } else {
         debugPrint("Warning! Sequence is not random, 95%% confidence.\n");

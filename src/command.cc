@@ -56,7 +56,7 @@ void probeApplyAggro(int aggroCount)
     std::vector<Object*> critters;
     Object* candidate = objectFindFirst();
     while (candidate != nullptr) {
-        if (PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+        if (objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
             && candidate != gDude
             && !critterIsDead(candidate)) {
             critters.push_back(candidate);
@@ -76,7 +76,7 @@ void probeApplyAggro(int aggroCount)
         if (hostiles >= aggroCount) {
             break;
         }
-        _critter_set_who_hit_me(critter, gDude);
+        critterSetWhoHitMe(critter, gDude);
         // Same flag _caiSetupTeamCombat uses: guarantees the critter
         // joins combat even if its script sets a fleeing maneuver.
         critter->data.critter.combat.maneuver |= CRITTER_MANEUVER_ENGAGING;
@@ -105,7 +105,7 @@ static Object* commandNearestCritter()
     Object* best = nullptr;
     int bestDistance = INT_MAX;
     for (Object* c = objectFindFirst(); c != nullptr; c = objectFindNext()) {
-        if (PID_TYPE(c->pid) == OBJ_TYPE_CRITTER && c != gDude
+        if (objectTypeFromPid(c->pid) == OBJ_TYPE_CRITTER && c != gDude
             && c->elevation == gDude->elevation) {
             int distance = objectGetDistanceBetween(gDude, c);
             if (distance < bestDistance) {
@@ -146,20 +146,20 @@ void commandDispatch(const Command& command)
         critterAdjustPoison(gDude, command.arg);
     } else if (strcmp(command.name, "drug") == 0) {
         Object* item = nullptr;
-        if (objectCreateWithPid(&item, command.arg) == 0 && item != nullptr) {
-            if (_item_d_take_drug(gDude, item) == 1) {
-                _obj_destroy(item);
+        if (objectCreateWithProtoId(&item, ProtoId(command.arg)) == 0 && item != nullptr) {
+            if (drugItemTakeDrug(gDude, item) == 1) {
+                objectDestroy(item);
             }
         }
     } else if (strcmp(command.name, "hurt") == 0) {
         critterAdjustHitPoints(gDude, -command.arg);
     } else if (strcmp(command.name, "useskill") == 0) {
-        skillUse(gDude, gDude, command.arg, 0);
+        skillUse(gDude, gDude, static_cast<Skill>(command.arg), 0);
     } else if (strcmp(command.name, "useskillon") == 0) {
         // Use skill `arg` on the nearest wounded living critter
         // (excluding the dude) on the dude's elevation via
         // actionUseSkill — exercising the serverLoopActive() decouple
-        // in actionUseSkill that applies the outcome (_obj_use_skill_on
+        // in actionUseSkill that applies the outcome (objectUseSkillOn
         // -> skillUse) directly instead of via a reg_anim callback.
         // Prefer a wounded target so first-aid/doctor have HP to heal.
         Object* best = nullptr;
@@ -167,7 +167,7 @@ void commandDispatch(const Command& command)
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
             if (candidate != gDude
-                && PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+                && objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
                 && candidate->elevation == gDude->elevation
                 && (candidate->flags & (OBJECT_HIDDEN | OBJECT_NO_BLOCK)) == 0
                 && (candidate->data.critter.combat.results & DAM_DEAD) == 0
@@ -184,9 +184,9 @@ void commandDispatch(const Command& command)
             debugPrint("headless-probe: useskillon skill=%d id=%d pid=0x%08X hp_before=%d/%d dist=%d\n",
                 command.arg, best->id, best->pid,
                 critterGetHitPoints(best), critterGetStat(best, STAT_MAXIMUM_HIT_POINTS), bestDistance);
-            actionUseSkill(gDude, best, command.arg);
+            actionUseSkill(gDude, best, static_cast<Skill>(command.arg));
             debugPrint("headless-probe: useskillon post hp=%d uses=%d\n",
-                critterGetHitPoints(best), skillGetUsesToday(command.arg));
+                critterGetHitPoints(best), skillGetUsesToday(static_cast<Skill>(command.arg)));
         } else {
             debugPrint("headless-probe: no wounded critter found for useskillon\n");
         }
@@ -196,7 +196,7 @@ void commandDispatch(const Command& command)
         // verb). arg2 == -1 (unspecified) means one.
         int count = command.arg2 > 0 ? command.arg2 : 1;
         Object* item = nullptr;
-        if (objectCreateWithPid(&item, command.arg) == 0 && item != nullptr) {
+        if (objectCreateWithProtoId(&item, ProtoId(command.arg)) == 0 && item != nullptr) {
             _obj_disconnect(item, nullptr);
             itemAdd(gDude, item, count);
         }
@@ -228,9 +228,9 @@ void commandDispatch(const Command& command)
         } else if (strcmp(command.name, "reload") == 0) {
             // Self-contained: give a fresh pack of the weapon's
             // default ammo type, then load it.
-            int ammoPid = weaponGetAmmoTypePid(item);
+            int ammoPid = weaponGetAmmoTypeProtoId(item).pid();
             Object* ammoPack = nullptr;
-            if (ammoPid != -1 && objectCreateWithPid(&ammoPack, ammoPid) == 0 && ammoPack != nullptr) {
+            if (ammoPid != -1 && objectCreateWithProtoId(&ammoPack, ProtoId(ammoPid)) == 0 && ammoPack != nullptr) {
                 _obj_disconnect(ammoPack, nullptr);
                 itemAdd(gDude, ammoPack, 1);
                 weaponLoadAmmo(gDude, item, ammoPack, 1, true, nullptr);
@@ -335,7 +335,7 @@ void commandDispatch(const Command& command)
         // via the tag4/mutate actions).
         int perksBackup[PERK_COUNT];
         for (int perk = 0; perk < PERK_COUNT; perk++) {
-            perksBackup[perk] = perkGetRank(gDude, perk);
+            perksBackup[perk] = perkGetRank(gDude, static_cast<Perk>(perk));
         }
         int pendingChoice;
         int rc = perkChoiceApply(gDude, command.arg, perksBackup, &pendingChoice);
@@ -345,9 +345,9 @@ void commandDispatch(const Command& command)
     } else if (strcmp(command.name, "tag4") == 0) {
         // H-48: commit skill arg as the Tag! perk's 4th tag
         // skill, against the current tagged set.
-        int taggedSkills[NUM_TAGGED_SKILLS];
+        Skill taggedSkills[NUM_TAGGED_SKILLS];
         skillsGetTagged(taggedSkills, NUM_TAGGED_SKILLS);
-        skillsTagPerkApply(taggedSkills, command.arg);
+        skillsTagPerkApply(taggedSkills, static_cast<Skill>(command.arg));
         debugPrint("headless-probe: tag4 %d\n", command.arg);
     } else if (strcmp(command.name, "mutate") == 0) {
         // H-47: drive the extracted Mutate! trait swap like the
@@ -355,13 +355,13 @@ void commandDispatch(const Command& command)
         // (2 minus leading empty slots), lose the slot-0 trait
         // (as the first-listed line-0 pick) when one is selected,
         // then gain trait arg and commit via traitsSetSelected.
-        int traits[TRAITS_MAX_SELECTED_COUNT];
+        Trait traits[TRAITS_MAX_SELECTED_COUNT];
         traitsGetSelected(&traits[0], &traits[1]);
 
         int remaining = TRAITS_MAX_SELECTED_COUNT - 1;
         int traitIndex = 0;
         while (remaining >= 0) {
-            if (traits[traitIndex] != -1) {
+            if (traits[traitIndex] != TRAIT_INVALID) {
                 break;
             }
             remaining--;
@@ -372,7 +372,7 @@ void commandDispatch(const Command& command)
         if (traitCount >= 1) {
             traitsMutateDrop(traits, traitCount, 0, traits[0]);
         }
-        traitsMutateGain(traits, traitCount, command.arg);
+        traitsMutateGain(traits, traitCount, static_cast<Trait>(command.arg));
         debugPrint("headless-probe: mutate %d -> traits %d %d\n",
             command.arg, traits[0], traits[1]);
     } else if (strcmp(command.name, "lootall") == 0 || strcmp(command.name, "stealall") == 0) {
@@ -387,11 +387,11 @@ void commandDispatch(const Command& command)
         while (candidate != nullptr) {
             bool suitable;
             if (isSteal) {
-                suitable = PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+                suitable = objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
                     && candidate != gDude
                     && candidate->elevation == gDude->elevation;
             } else {
-                suitable = PID_TYPE(candidate->pid) == OBJ_TYPE_ITEM
+                suitable = objectTypeFromPid(candidate->pid) == OBJ_TYPE_ITEM
                     && itemGetType(candidate) == ITEM_TYPE_CONTAINER
                     && candidate->elevation == gDude->elevation;
             }
@@ -476,7 +476,7 @@ void commandDispatch(const Command& command)
                 break;
             }
         }
-        int areaIdx;
+        City areaIdx;
         wmGetPartyWorldPos(&wmX, &wmY);
         wmGetPartyCurArea(&areaIdx);
         debugPrint("headless-probe: wmtravel steps=%d heals=%d pos=%d,%d area=%d encounter=%d gas=%d time=%u\n",
@@ -490,9 +490,9 @@ void commandDispatch(const Command& command)
         // decoder (until-hour wall-clock math + the until-healed
         // kinds, whose two-pass 24h/3h chunking now runs inside the
         // real pipboyRest). The probe owns the H-42
-        // _critter_can_obj_dude_rest gate the pipboy checks before
+        // critterCanDudeRest gate the pipboy checks before
         // offering the rest menu.
-        if (!_critter_can_obj_dude_rest()) {
+        if (!critterCanDudeRest()) {
             debugPrint("headless-probe: cannot rest here\n");
         } else {
             // Session start: the pipboy resets the heal-cadence
@@ -507,6 +507,10 @@ void commandDispatch(const Command& command)
                 minutes = command.arg % 60;
             } else {
                 restOptionDecode(command.arg, &hours, &minutes, &kind);
+                if (command.arg >= PIPBOY_REST_DURATION_UNTIL_MORNING && command.arg <= PIPBOY_REST_DURATION_UNTIL_MIDNIGHT) {
+                    // A mod can set the hour (sfall's set_rest_option).
+                    restUntilHourDuration(&hours, &minutes, pipboyRestOptionWakeHour(command.arg));
+                }
             }
 
             // The shared rest simulation, with no frame proc — same loop the pipboy
@@ -523,10 +527,10 @@ void commandDispatch(const Command& command)
         int bestDistance = INT_MAX;
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
-            if (PID_TYPE(candidate->pid) == OBJ_TYPE_SCENERY
+            if (objectTypeFromPid(candidate->pid) == OBJ_TYPE_SCENERY
                 && candidate->elevation == gDude->elevation) {
                 Proto* proto;
-                if (protoGetProto(candidate->pid, &proto) == 0
+                if (protoGetProto(ProtoId(candidate), &proto) == 0
                     && proto->scenery.type == SCENERY_TYPE_DOOR) {
                     int distance = objectGetDistanceBetween(gDude, candidate);
                     if (distance < bestDistance) {
@@ -539,14 +543,14 @@ void commandDispatch(const Command& command)
         }
         if (best != nullptr) {
             debugPrint("headless-probe: using door id=%d dist=%d\n", best->id, bestDistance);
-            _obj_use_door(gDude, best);
+            objectUseDoor(gDude, best);
         } else {
             debugPrint("headless-probe: no door found\n");
         }
     } else if (strcmp(command.name, "names") == 0) {
         // Diagnostic: every scenery object on the dude's elevation with its name.
         for (Object* o = objectFindFirst(); o != nullptr; o = objectFindNext()) {
-            if (PID_TYPE(o->pid) == OBJ_TYPE_SCENERY && o->elevation == gDude->elevation) {
+            if (objectTypeFromPid(o->pid) == OBJ_TYPE_SCENERY && o->elevation == gDude->elevation) {
                 debugPrint("headless-probe: scenery canuse=%d netId=%d pid=0x%X tile=%d sid=%d name=%s\n",
                     _obj_action_can_use(o) ? 1 : 0, o->netId, o->pid, o->tile, o->sid, objectGetName(o));
             }
@@ -556,7 +560,7 @@ void commandDispatch(const Command& command)
         // (e.g. 89 = John Cassidy). Repair/diagnostic twin of the admin verb.
         Object* found = nullptr;
         for (Object* o = objectFindFirst(); o != nullptr; o = objectFindNext()) {
-            if (PID_TYPE(o->pid) == OBJ_TYPE_CRITTER && (o->pid & 0xFFFFFF) == command.arg && !critterIsDead(o)) {
+            if (objectTypeFromPid(o->pid) == OBJ_TYPE_CRITTER && (o->pid & 0xFFFFFF) == command.arg && !critterIsDead(o)) {
                 found = o;
                 break;
             }
@@ -569,8 +573,9 @@ void commandDispatch(const Command& command)
         }
     } else if (strcmp(command.name, "useobj") == 0) {
         // Use ANY object by netId (scenery with a use_p_proc: terminals, consoles).
-        // Diagnostic twin of usedoor: goes straight to _obj_use like the server's
-        // kInteractUse callback does after the approach.
+        // Diagnostic twin of usedoor: goes straight to objectUse like the server's
+        // kInteractUse callback does after the approach. useobj:NET:SLOT has player SLOT
+        // use it (0, the default, is the host).
         Object* found = nullptr;
         for (Object* candidate = objectFindFirst(); candidate != nullptr; candidate = objectFindNext()) {
             if (candidate->netId == command.arg) {
@@ -580,7 +585,9 @@ void commandDispatch(const Command& command)
         }
         if (found != nullptr) {
             debugPrint("headless-probe: useobj netId=%d pid=0x%X sid=%d\n", found->netId, found->pid, found->sid);
-            int rc = _obj_use(gDude, found);
+            Object* user = playerActorAt(command.arg2);
+            ServerActorScope scope(user != nullptr ? user : gDude);
+            int rc = objectUse(gDude, found);
             debugPrint("headless-probe: useobj rc=%d\n", rc);
         } else {
             debugPrint("headless-probe: useobj netId=%d not found\n", command.arg);
@@ -595,7 +602,7 @@ void commandDispatch(const Command& command)
         int bestDistance = INT_MAX;
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
-            if (PID_TYPE(candidate->pid) == OBJ_TYPE_ITEM
+            if (objectTypeFromPid(candidate->pid) == OBJ_TYPE_ITEM
                 && candidate->elevation == gDude->elevation
                 && itemGetType(candidate) != ITEM_TYPE_CONTAINER
                 && (command.arg <= 0 || candidate->pid == command.arg)) {
@@ -623,10 +630,10 @@ void commandDispatch(const Command& command)
         int bestDistance = INT_MAX;
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
-            if (PID_TYPE(candidate->pid) == OBJ_TYPE_SCENERY
+            if (objectTypeFromPid(candidate->pid) == OBJ_TYPE_SCENERY
                 && candidate->elevation == gDude->elevation) {
                 Proto* proto;
-                if (protoGetProto(candidate->pid, &proto) == 0
+                if (protoGetProto(ProtoId(candidate), &proto) == 0
                     && (proto->scenery.type == SCENERY_TYPE_LADDER_UP
                         || proto->scenery.type == SCENERY_TYPE_LADDER_DOWN
                         || proto->scenery.type == SCENERY_TYPE_STAIRS)) {
@@ -661,7 +668,7 @@ void commandDispatch(const Command& command)
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
             if (candidate != gDude
-                && PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+                && objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
                 && candidate->elevation == gDude->elevation
                 && actionCheckPush(gDude, candidate)) {
                 int distance = objectGetDistanceBetween(gDude, candidate);
@@ -697,7 +704,7 @@ void commandDispatch(const Command& command)
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
             if (candidate != gDude
-                && PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+                && objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
                 && candidate->sid != -1
                 && candidate->scriptIndex == command.arg) {
                 int distance = objectGetDistanceBetween(gDude, candidate);
@@ -768,7 +775,7 @@ void commandDispatch(const Command& command)
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
             if (candidate != gDude
-                && PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+                && objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
                 && candidate->elevation == gDude->elevation
                 && (candidate->flags & (OBJECT_HIDDEN | OBJECT_NO_BLOCK)) == 0
                 && critterIsActive(candidate)) {
@@ -893,7 +900,7 @@ void commandDispatch(const Command& command)
         // record/replay weapon-draw path). Default (arg2=-1) keeps the animate=false probe.
         bool wieldAnimate = (command.arg2 == 1);
         if (weapon != nullptr) {
-            int rc = _invenWieldFunc(gDude, weapon, command.arg, wieldAnimate);
+            int rc = inventoryEquipFunc(gDude, weapon, static_cast<Hand>(command.arg), wieldAnimate);
             debugPrint("headless-probe: wield pid=0x%X hand=%d animate=%d rc=%d\n",
                 weapon->pid, command.arg, wieldAnimate, rc);
         } else {
@@ -910,7 +917,7 @@ void commandDispatch(const Command& command)
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
             if (candidate != gDude
-                && PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+                && objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
                 && candidate->elevation == gDude->elevation
                 && (candidate->flags & (OBJECT_HIDDEN | OBJECT_NO_BLOCK)) == 0
                 && (candidate->data.critter.combat.results & DAM_DEAD) == 0) {
@@ -925,7 +932,7 @@ void commandDispatch(const Command& command)
         if (best != nullptr) {
             debugPrint("headless-probe: cdamage id=%d pid=0x%08X amount=%d hp_before=%d\n",
                 best->id, best->pid, command.arg, critterGetHitPoints(best));
-            actionDamage(best->tile, best->elevation, command.arg, command.arg, 0, true, false);
+            actionDamage(best->tile, best->elevation, command.arg, command.arg, DAMAGE_TYPE_NORMAL, true, false);
             debugPrint("headless-probe: cdamage post hp=%d dead=%d\n",
                 critterGetHitPoints(best),
                 (best->data.critter.combat.results & DAM_DEAD) != 0);
@@ -944,7 +951,7 @@ void commandDispatch(const Command& command)
         Object* candidate = objectFindFirst();
         while (candidate != nullptr) {
             if (candidate != gDude
-                && PID_TYPE(candidate->pid) == OBJ_TYPE_CRITTER
+                && objectTypeFromPid(candidate->pid) == OBJ_TYPE_CRITTER
                 && candidate->elevation == gDude->elevation
                 && (candidate->flags & (OBJECT_HIDDEN | OBJECT_NO_BLOCK)) == 0
                 && (candidate->data.critter.combat.results & DAM_DEAD) == 0) {
@@ -1006,8 +1013,8 @@ void commandDispatch(const Command& command)
         // default entering location. arg2 unspecified (-1) => elevation 0.
         MapTransition transition;
         memset(&transition, 0, sizeof(transition));
-        transition.map = command.arg;
-        transition.elevation = command.arg2 > 0 ? command.arg2 : 0;
+        transition.map = static_cast<Map>(command.arg);
+        transition.elevation = static_cast<MapElevation>(command.arg2 > 0 ? command.arg2 : 0);
         transition.tile = -1;
         transition.rotation = ROTATION_SE;
         debugPrint("headless-probe: entermap %d elev=%d\n",
@@ -1021,8 +1028,8 @@ void commandDispatch(const Command& command)
         // GitHub issue 20 turned on and which `entermap` (always the host) cannot make.
         MapTransition transition;
         memset(&transition, 0, sizeof(transition));
-        transition.map = command.arg;
-        transition.elevation = 0;
+        transition.map = static_cast<Map>(command.arg);
+        transition.elevation = ELEVATION_FIRST;
         transition.tile = -1;
         transition.rotation = ROTATION_SE;
         Object* asker = playerActorAt(command.arg2);
@@ -1035,8 +1042,8 @@ void commandDispatch(const Command& command)
         // behind (GitHub issue 41, bugs/067).
         MapTransition transition;
         memset(&transition, 0, sizeof(transition));
-        transition.map = command.arg;
-        transition.elevation = 0;
+        transition.map = static_cast<Map>(command.arg);
+        transition.elevation = ELEVATION_FIRST;
         transition.tile = command.arg2;
         transition.rotation = ROTATION_SE;
         debugPrint("headless-probe: entermapat %d tile=%d\n", transition.map, transition.tile);
@@ -1050,9 +1057,25 @@ void commandDispatch(const Command& command)
         Object* actor = playerActorAt(command.arg);
         if (actor != nullptr && elevationIsValid(command.arg2)) {
             ServerActorScope scope(actor);
-            objectSetLocation(actor, actor->tile, command.arg2, nullptr);
+            objectSetLocation(actor, actor->tile, static_cast<MapElevation>(command.arg2), nullptr);
         }
         debugPrint("headless-probe: elevate slot=%d elev=%d\n", command.arg, command.arg2);
+    } else if (strcmp(command.name, "giveto") == 0) {
+        // giveto:SLOT:PID — one item into player SLOT's inventory (`give` is the host's).
+        Object* actor = playerActorAt(command.arg);
+        Object* item = nullptr;
+        if (actor != nullptr && objectCreateWithProtoId(&item, ProtoId(command.arg2)) == 0 && item != nullptr) {
+            _obj_disconnect(item, nullptr);
+            itemAdd(actor, item, 1);
+        }
+    } else if (strcmp(command.name, "place") == 0) {
+        // place:SLOT:TILE — put player SLOT on a tile of the floor they are on.
+        Object* actor = playerActorAt(command.arg);
+        if (actor != nullptr && hexGridTileIsValid(command.arg2)) {
+            ServerActorScope scope(actor);
+            objectSetLocation(actor, command.arg2, actor->elevation, nullptr);
+        }
+        debugPrint("headless-probe: place slot=%d tile=%d\n", command.arg, command.arg2);
     } else {
         debugPrint("headless-probe: unknown action '%s'\n", command.name);
     }

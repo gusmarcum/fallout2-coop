@@ -47,7 +47,7 @@ static int gBarterResult = -1;  // applied result, consumed once by the trade lo
 // resolution, where protoGetProto(-1) hands back a null the caller dereferences.
 // One such conflation already segfaulted live play. Minting them proto-backed
 // closes the entire fault class BY CONSTRUCTION rather than by remembering which
-// slot is safe. PROTO_ID_JESSE_CONTAINER is what the sim's own hiddenBox uses.
+// slot is safe. ItemProtoTypeId::JesseContainer is what the sim's own hiddenBox uses.
 //
 // The load-bearing property is unchanged and independent of pid: netId 0
 // (objectCreateWithFidPid only mints one under serverLoopActive), so the net map
@@ -55,7 +55,7 @@ static int gBarterResult = -1;  // applied result, consumed once by the trade lo
 static Object* barterCreateTable()
 {
     Object* table = nullptr;
-    if (objectCreateWithFidPid(&table, -1, PROTO_ID_JESSE_CONTAINER) == -1) {
+    if (objectCreateWithFrmIdProtoId(&table, FrmId::Empty(), ItemProtoTypeId::JesseContainer) == -1) {
         return nullptr;
     }
     table->flags |= OBJECT_HIDDEN;
@@ -92,7 +92,7 @@ static void barterFillTable(Object* table, const int* pids, const int* qtys, con
             continue;
         }
         Object* item = nullptr;
-        if (objectCreateWithFidPid(&item, -1, pids[i]) == -1) {
+        if (objectCreateWithFrmIdProtoId(&item, FrmId::Empty(), ProtoId(pids[i])) == -1) {
             continue;
         }
         // A copy is born as its proto says, which for a gun is fully loaded. Give it

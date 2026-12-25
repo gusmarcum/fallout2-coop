@@ -279,7 +279,7 @@ def join_with_the_game(seconds=10):
         if name.startswith("F2_"):
             env.pop(name)
     env.update({"F2_CLIENT_CONNECT": "127.0.0.1:%d" % port, "F2_PLAYER_NAME": "Brother",
-                "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy"})
+                "F2_ALLOW_SECOND_COPY": "1", "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy"})
     game = unthrottle(subprocess.Popen([client_exe], cwd=gamedir, env=env,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     time.sleep(seconds)
@@ -316,7 +316,7 @@ def join_and_quit_properly():
         if name.startswith("F2_"):
             env.pop(name)
     env.update({"F2_CLIENT_CONNECT": "127.0.0.1:%d" % port, "F2_PLAYER_NAME": "Brother",
-                "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "F2_INPUT_REPLAY": trace})
+                "F2_ALLOW_SECOND_COPY": "1", "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "F2_INPUT_REPLAY": trace})
     game = unthrottle(subprocess.Popen([client_exe], cwd=gamedir, env=env,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     time.sleep(5)

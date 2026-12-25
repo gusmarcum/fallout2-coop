@@ -100,7 +100,7 @@ void mapStateGuardCaptureAll()
     snprintf(pattern, sizeof(pattern), "%s\\*.%s", "MAPS", "SAV");
 
     char** fileNames;
-    int count = fileNameListInit(pattern, &fileNames, 0, 0);
+    int count = fileNameListInit(pattern, &fileNames);
     if (count == -1) {
         return;
     }

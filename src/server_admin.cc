@@ -17,19 +17,21 @@
 #include "game_dialog.h" // gameDialogServerNodeActive — never autosave mid-node
 #include "map.h" // mapTransitionPending / mapGetLoadGeneration / gElevation
 #include "map_defs.h" // HEX_GRID_SIZE / hexGridTileIsValid — random stress placement
-#include "object.h" // objectCreateWithPid / objectSetLocation / objectDestroy / _obj_blocking_at
+#include "object.h" // objectCreateWithProtoId / objectSetLocation / objectDestroy / _obj_blocking_at
 #include "object_delta.h" // objectDeltaForgetShadow — re-announce a hand-repaired object
 #include "art.h" // artLock/artGetFrameCount — the trunk frame-range repair
 #include "proto.h" // protoGetProto — validate a spawn pid before creating
-#include "proto_instance.h" // _objPMAttemptPlacement (see why fixcar does NOT use it)
+#include "proto_instance.h" // objectAttemptPlacementPartyMember (see why fixcar does NOT use it)
 #include "tile.h" // tileDistanceBetween — bias stress spawns toward the players
-#include "party_member.h" // partyMemberFindByPid — the `fixcar` trunk check
-#include "proto_types.h" // PROTO_ID_CAR_TRUNK — the `fixcar` trunk check
+#include "party_member.h" // partyMemberFindByProtoId — the `fixcar` trunk check
+#include "proto_types.h" // ItemProtoTypeId::CarTrunk — the `fixcar` trunk check
 #include "worldmap.h" // wmMapIsSaveable — some maps forbid saving outright;
                       // wmCar*/wmArea* — the `fixcar` verb
+#include "game_vars.h"
 #include "game_movie.h" // MOVIE_COUNT / gameMoviePlay — the `movie` test verb
 #include "msg_channel.h"
 #include "platform_compat.h"
+#include "endgame.h"
 #include "presenter.h"
 #include "queue.h"
 #include "savegame.h"
@@ -405,7 +407,7 @@ static constexpr int kStressDefaultPid = 0x010000EE;
 // Checks EVERY player actor, not just gDude: in co-op the party can be spread across the
 // map, and "reachable by anyone" is the useful bar. Dead and off-elevation actors are
 // skipped — pathing to a corpse or through a floor proves nothing.
-static bool stressTileReachesAnyPlayer(int tile, int elevation)
+static bool stressTileReachesAnyPlayer(int tile, MapElevation elevation)
 {
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* actor = playerActorAt(slot);
@@ -431,7 +433,7 @@ static bool stressTileReachesAnyPlayer(int tile, int elevation)
 //   2. "not blocking" is not "reachable": a free tile can sit behind a wall or in a closed
 //      room, where the AI can never path to anyone.
 // The reachability test subsumes BOTH: an off-map or sealed tile cannot path to a player.
-static int stressRandomFreeTile(int elevation, std::mt19937& rng, int& rejected)
+static int stressRandomFreeTile(MapElevation elevation, std::mt19937& rng, int& rejected)
 {
     // Cheap tests first, path LAST: A* is the only expensive step here, and the distance
     // gate keeps the searches short by construction.
@@ -468,7 +470,7 @@ static int stressRandomFreeTile(int elevation, std::mt19937& rng, int& rejected)
 
 // ─── STRESS LOADOUTS ────────────────────────────────────────────────────────
 //
-// ►► A SPAWNED CRITTER IS UNARMED. objectCreateWithPid builds it from its PROTO, and a
+// ►► A SPAWNED CRITTER IS UNARMED. objectCreateWithProtoId builds it from its PROTO, and a
 // critter proto carries no inventory — in a shipped map a raider's gun comes from the map
 // file's instance data or from a script, neither of which a synthetic spawn has. So every
 // `stress` hostile fought BARE-HANDED, which is why a stress run neither looked nor
@@ -536,7 +538,7 @@ static void stressArmOne(Object* critter, std::mt19937& rng)
     const StressLoadout& loadout = *chosen;
 
     Object* weapon = nullptr;
-    if (objectCreateWithPid(&weapon, loadout.weaponPid) == -1 || weapon == nullptr) {
+    if (objectCreateWithProtoId(&weapon, ProtoId(loadout.weaponPid)) == -1 || weapon == nullptr) {
         fprintf(stderr, "f2_server: stress could not create weapon pid 0x%X\n", loadout.weaponPid);
         return;
     }
@@ -550,7 +552,7 @@ static void stressArmOne(Object* critter, std::mt19937& rng)
 
     if (loadout.ammoPid >= 0 && loadout.ammoCount > 0) {
         Object* ammo = nullptr;
-        if (objectCreateWithPid(&ammo, loadout.ammoPid) == 0 && ammo != nullptr) {
+        if (objectCreateWithProtoId(&ammo, ProtoId(loadout.ammoPid)) == 0 && ammo != nullptr) {
             _obj_disconnect(ammo, nullptr);
             if (itemAdd(critter, ammo, loadout.ammoCount) == -1) {
                 objectDestroy(ammo, nullptr);
@@ -560,7 +562,7 @@ static void stressArmOne(Object* critter, std::mt19937& rng)
 
     // Right hand, no draw animation: these are being placed, not acting, and there is no
     // reg_anim context here to run a take-out through.
-    int rc = _invenWieldFunc(critter, weapon, HAND_RIGHT, false);
+    int rc = inventoryEquipFunc(critter, weapon, HAND_RIGHT, false);
     // Say what each hostile got. A stress run is a diagnostic, so "which of them had the
     // launcher" is exactly the question you ask afterwards — and it is the only way to tell
     // OUR loadouts apart from the weapons the map's own critters already carry.
@@ -575,14 +577,14 @@ static void stressArmOne(Object* critter, std::mt19937& rng)
     }
 }
 
-// objectCreateWithPid + objectSetLocation IS the whole recipe (mirrors the
+// objectCreateWithProtoId + objectSetLocation IS the whole recipe (mirrors the
 // script engine's op_create_object_sid): the proto hands the critter its HP,
 // AP, team, AI packet and default script, and under the serve loop the create
 // path assigns a netId and announces the SPAWN to every viewer by itself.
-static Object* stressSpawnOne(int pid, int tile, int elevation)
+static Object* stressSpawnOne(int pid, int tile, MapElevation elevation)
 {
     Object* obj = nullptr;
-    if (objectCreateWithPid(&obj, pid) == -1 || obj == nullptr) {
+    if (objectCreateWithProtoId(&obj, ProtoId(pid)) == -1 || obj == nullptr) {
         return nullptr;
     }
 
@@ -816,7 +818,7 @@ bool serverAdminLine(const char* line,
         // The barrier also times out on its own (game_movie_state.cc); this is the
         // operator's way to end it now. Harmless with no movie up: the ack flag is
         // cleared when the next barrier opens, so a stray one cannot pre-release it.
-        gameMovieAck();
+        gameMovieAck(0);
         reply("movdone: movie barrier released (if one was waiting)");
         return true;
     }
@@ -849,7 +851,7 @@ bool serverAdminLine(const char* line,
 
         snprintf(msg, sizeof(msg), "movie: playing %d — the tick is parked until a viewer acks", movie);
         reply(msg);
-        gameMoviePlay(movie, GAME_MOVIE_FADE_IN | GAME_MOVIE_FADE_OUT | GAME_MOVIE_PAUSE_MUSIC);
+        gameMoviePlay(static_cast<GameMovie>(movie), GameMovieFlags::FadeIn | GameMovieFlags::FadeOut | GameMovieFlags::PauseMusic);
         reply("movie: barrier released");
         return true;
     }
@@ -919,7 +921,7 @@ bool serverAdminLine(const char* line,
         char carAreaName[80];
         carAreaName[0] = '\0';
         if (carArea >= 0 && carArea < wmAreaCount()) {
-            wmGetAreaIdxName(carArea, carAreaName);
+            wmGetAreaIdxName(static_cast<City>(carArea), carAreaName);
         }
         bool gotCar = gameGetGlobalVar(GVAR_PLAYER_GOT_CAR) != 0;
         snprintf(msg, sizeof(msg), "fixcar: have-car=%s, parked-area=%d (%s), gas=%d, placed-tile=%d",
@@ -928,7 +930,7 @@ bool serverAdminLine(const char* line,
             gameGetGlobalVar(GVAR_CAR_PLACED_TILE));
         reply(msg);
 
-        int partyArea = -1;
+        City partyArea = CITY_INVALID;
         char partyAreaName[80];
         partyAreaName[0] = '\0';
         if (wmGetPartyCurArea(&partyArea) != -1 && partyArea >= 0 && partyArea < wmAreaCount()) {
@@ -944,9 +946,9 @@ bool serverAdminLine(const char* line,
             for (int areaIdx = 0; areaIdx < wmAreaCount(); areaIdx++) {
                 char name[80];
                 name[0] = '\0';
-                wmGetAreaIdxName(areaIdx, name);
+                wmGetAreaIdxName(static_cast<City>(areaIdx), name);
                 snprintf(msg, sizeof(msg), "  %3d %s %-28s%s", areaIdx,
-                    wmAreaIsKnown(areaIdx) ? "K" : " ", name,
+                    wmAreaIsKnown(static_cast<City>(areaIdx)) ? "K" : " ", name,
                     areaIdx == carArea ? " <==" : "");
                 reply(msg);
             }
@@ -961,16 +963,16 @@ bool serverAdminLine(const char* line,
         // (object.cc:2714), so the obvious call-and-free shape frees an uninitialised
         // pointer on any empty elevation. That is what coredumped the first cut.
         Object* car = nullptr;
-        for (int elev = 0; elev < ELEVATION_COUNT && car == nullptr; elev++) {
+        for (MapElevation elev = ELEVATION_FIRST; elev < ELEVATION_COUNT && car == nullptr; elev++) {
             for (Object* obj = objectFindFirstAtElevation(elev); obj != nullptr;
                  obj = objectFindNextAtElevation()) {
-                if (obj->pid == PROTO_ID_CAR) {
+                if (ProtoId(obj) == SceneryProtoTypeId::Car) {
                     car = obj;
                     break;
                 }
             }
         }
-        Object* trunk = partyMemberFindByPid(PROTO_ID_CAR_TRUNK);
+        Object* trunk = partyMemberFindByProtoId(ProtoId(ItemProtoTypeId::CarTrunk));
 
         if (car != nullptr) {
             snprintf(msg, sizeof(msg), "fixcar: car object at tile=%d elev=%d (%s) netId=%d fid=0x%x frame=%d",
@@ -1028,11 +1030,11 @@ bool serverAdminLine(const char* line,
                 reply(msg);
                 return true;
             }
-            wmCarSetCurrentArea(target);
+            wmCarSetCurrentArea(static_cast<City>(target));
             wmCarClearPlacedTile();
             char targetName[80];
             targetName[0] = '\0';
-            wmGetAreaIdxName(target, targetName);
+            wmGetAreaIdxName(static_cast<City>(target), targetName);
             snprintf(msg, sizeof(msg), "fixcar: parked at area %d (%s), placed-tile cleared. "
                                        "⚠ the town script re-places the car on next map entry",
                 target, targetName[0] != '\0' ? targetName : "unnamed");
@@ -1054,7 +1056,7 @@ bool serverAdminLine(const char* line,
         }
 
         int destTile = car != nullptr ? car->tile : (gDude != nullptr ? gDude->tile : -1);
-        int destElev = car != nullptr ? car->elevation : (gDude != nullptr ? gDude->elevation : 0);
+        MapElevation destElev = car != nullptr ? car->elevation : (gDude != nullptr ? gDude->elevation : ELEVATION_FIRST);
         if (destTile == -1) {
             reply("fixcar: no car on this map and no dude to place it next to — nowhere to put it");
             return true;
@@ -1065,13 +1067,13 @@ bool serverAdminLine(const char* line,
         }
 
         // ►► THE ACTUAL REPAIR for an already-damaged save. cartrunk.frm has ONE frame,
-        // and vanilla's _obj_use_container sets frame=1 on open without checking — an
+        // and vanilla's objectUseContainer sets frame=1 on open without checking — an
         // out-of-range frame renders NOTHING, so the trunk goes permanently invisible and
         // the save carries it forever. The engine fix stops it happening again; this puts
         // an already-broken trunk back on a frame its art actually has.
         int trunkFrameCount = 1;
         CacheEntry* trunkArtHandle;
-        Art* trunkArt = artLock(trunk->fid, &trunkArtHandle);
+        Art* trunkArt = artLock(FrmId(trunk), &trunkArtHandle);
         if (trunkArt != nullptr) {
             trunkFrameCount = artGetFrameCount(trunkArt);
             artUnlock(trunkArtHandle);
@@ -1084,7 +1086,7 @@ bool serverAdminLine(const char* line,
             trunk->frame = 0;
         }
 
-        // ►► DO NOT use _objPMAttemptPlacement here. When the requested tile fails
+        // ►► DO NOT use objectAttemptPlacementPartyMember here. When the requested tile fails
         // wmEvalTileNumForPlacement it throws the request away and spirals out from
         // gDude->tile (proto_instance.cc:2404) — so asking it for "the car's tile" put the
         // trunk next to the PLAYER, several rows from the car. Walk the car's own
@@ -1094,7 +1096,7 @@ bool serverAdminLine(const char* line,
         if (car != nullptr) {
             bool found = false;
             for (int ring = 1; ring <= 2 && !found; ring++) {
-                for (int dir = 0; dir < ROTATION_COUNT; dir++) {
+                for (Rotation dir = ROTATION_FIRST; dir < ROTATION_COUNT; dir++) {
                     int candidate = tileGetTileInDirection(car->tile, dir, ring);
                     if (candidate >= 0 && wmEvalTileNumForPlacement(candidate)) {
                         placed = candidate;
@@ -1155,7 +1157,7 @@ bool serverAdminLine(const char* line,
             reply(msg);
             return true;
         }
-        critterKill(actor, -1, true);
+        critterKill(actor, ANIM_INVALID, true);
         snprintf(msg, sizeof(msg), "kill: slot %d (%s) is dead", slot, critterGetName(actor));
         reply(msg);
         return true;
@@ -1244,7 +1246,7 @@ bool serverAdminLine(const char* line,
         }
         Object* found = nullptr;
         for (Object* o = objectFindFirst(); o != nullptr; o = objectFindNext()) {
-            if (PID_TYPE(o->pid) == OBJ_TYPE_CRITTER && (int)(o->pid & 0xFFFFFF) == pid && !critterIsDead(o)) {
+            if (objectTypeFromPid(o->pid) == OBJ_TYPE_CRITTER && (int)(o->pid & 0xFFFFFF) == pid && !critterIsDead(o)) {
                 found = o;
                 break;
             }
@@ -1281,10 +1283,10 @@ bool serverAdminLine(const char* line,
             return true;
         }
         if (n >= 2) {
-            gameSetGlobalVar(index, value);
+            gameSetGlobalVar(static_cast<GameGlobalVar>(index), value);
             fprintf(stderr, "f2_server: admin gvar %d set to %d\n", index, value);
         }
-        snprintf(msg, sizeof(msg), "gvar %d = %d", index, gameGetGlobalVar(index));
+        snprintf(msg, sizeof(msg), "gvar %d = %d", index, gameGetGlobalVar(static_cast<GameGlobalVar>(index)));
         reply(msg);
         return true;
     }
@@ -1509,7 +1511,7 @@ bool serverAdminLine(const char* line,
             reply("ending: no world loaded");
             return true;
         }
-        presenter()->endgame();
+        presenter()->endgame(ENDGAME_PART_SLIDES | ENDGAME_PART_CREDITS);
         reply("ending: playing the ending slides and credits on every connected client");
         fprintf(stderr, "f2_server: admin ending — endgame presentation sent to all viewers\n");
         return true;
@@ -1563,8 +1565,8 @@ bool serverAdminLine(const char* line,
             reply(msg);
             for (int s = 0; s < kSpecialCount; s++) {
                 snprintf(msg, sizeof(msg), "  %s  base %d, current %d",
-                    kStatNames[s], critterGetBaseStat(actor, STAT_STRENGTH + s),
-                    critterGetStat(actor, STAT_STRENGTH + s));
+                    kStatNames[s], critterGetBaseStat(actor, static_cast<Stat>(STAT_STRENGTH + s)),
+                    critterGetStat(actor, static_cast<Stat>(STAT_STRENGTH + s)));
                 reply(msg);
             }
             return true;
@@ -1595,14 +1597,14 @@ bool serverAdminLine(const char* line,
         if (valueText == nullptr || valueText[0] == '\0') {
             snprintf(msg, sizeof(msg), "stat: slot %d (%s) %s base %d, current %d",
                 slot, critterGetName(actor), kStatNames[stat - STAT_STRENGTH],
-                critterGetBaseStat(actor, stat), critterGetStat(actor, stat));
+                critterGetBaseStat(actor, static_cast<Stat>(stat)), critterGetStat(actor, static_cast<Stat>(stat)));
             reply(msg);
             return true;
         }
 
-        int before = critterGetBaseStat(actor, stat);
+        int before = critterGetBaseStat(actor, static_cast<Stat>(stat));
         int value = (int)strtol(valueText, nullptr, 0);
-        int rc = critterSetBaseStat(actor, stat, value);
+        int rc = critterSetBaseStat(actor, static_cast<Stat>(stat), value);
         if (rc != 0) {
             // -2/-3 are the stat's own min/max, which is the whole point of routing
             // through the engine's setter rather than poking the proto.
@@ -1615,10 +1617,10 @@ bool serverAdminLine(const char* line,
 
         snprintf(msg, sizeof(msg), "stat: slot %d (%s) %s %d -> base %d, current %d",
             slot, critterGetName(actor), kStatNames[stat - STAT_STRENGTH], before,
-            critterGetBaseStat(actor, stat), critterGetStat(actor, stat));
+            critterGetBaseStat(actor, static_cast<Stat>(stat)), critterGetStat(actor, static_cast<Stat>(stat)));
         reply(msg);
         fprintf(stderr, "f2_server: admin stat slot=%d %s %d -> %d\n",
-            slot, kStatNames[stat - STAT_STRENGTH], before, critterGetBaseStat(actor, stat));
+            slot, kStatNames[stat - STAT_STRENGTH], before, critterGetBaseStat(actor, static_cast<Stat>(stat)));
         return true;
     }
 
@@ -1701,7 +1703,7 @@ bool serverAdminLine(const char* line,
             int rc = up ? sheetEditSkillUp(actor, value) : sheetEditSkillDown(actor, value);
             snprintf(msg, sizeof(msg), "%s: slot %d (%s) skill %d -> %s (value %d, %d points left)",
                 verb, slot, critterGetName(actor), value, sheetEditReason(rc),
-                skillIsValid(value) ? skillGetValue(actor, value) : -1,
+                skillIsValid(value) ? skillGetValue(actor, static_cast<Skill>(value)) : -1,
                 pcGetStat(PC_STAT_UNSPENT_SKILL_POINTS, actor));
             reply(msg);
             fprintf(stderr, "f2_server: admin %s slot=%d skill=%d rc=%d\n", verb, slot, value, rc);
@@ -1762,7 +1764,7 @@ bool serverAdminLine(const char* line,
             reply("rest: not in combat");
             return true;
         }
-        if (!_critter_can_obj_dude_rest()) {
+        if (!critterCanDudeRest()) {
             reply("rest: you cannot rest at this location (vanilla's own gate)");
             return true;
         }
@@ -1808,10 +1810,10 @@ bool serverAdminLine(const char* line,
             if (actor == nullptr) {
                 continue;
             }
-            int tagged[NUM_TAGGED_SKILLS];
+            Skill tagged[NUM_TAGGED_SKILLS];
             skillsGetTagged(tagged, NUM_TAGGED_SKILLS, actor);
-            int trait1;
-            int trait2;
+            Trait trait1;
+            Trait trait2;
             traitsGetSelected(&trait1, &trait2, actor);
             snprintf(msg, sizeof(msg),
                 "sheet %d (%s): level %d, xp %d, unspent %d, owed perk %s (x%d), tags %d/%d/%d/%d, traits %d/%d",
@@ -1856,19 +1858,19 @@ bool serverAdminLine(const char* line,
         snprintf(msg, sizeof(msg),
             "party script-count %d, group-size %d (players %d, skill %d group-best %d)",
             _getPartyMemberCount(), partyGroupSize(), playerActorCount(), skill,
-            partyGetBestSkillValue(skill));
+            partyGetBestSkillValue(static_cast<Skill>(skill)));
         reply(msg);
         for (int slot = 0; slot < playerActorCount(); slot++) {
             Object* actor = playerActorAt(slot);
             if (actor == nullptr) {
                 continue;
             }
-            Object* best = partyMemberGetBestInSkill(skill, actor);
+            Object* best = partyMemberGetBestInSkill(static_cast<Skill>(skill), actor);
             snprintf(msg, sizeof(msg),
                 "party slot %d (%s): own %d, solo-best %d, performer %s, online %s",
                 slot, critterGetName(actor),
-                skillGetValue(actor, skill),
-                partyGetBestSkillValueFor(skill, actor),
+                skillGetValue(actor, static_cast<Skill>(skill)),
+                partyGetBestSkillValueFor(static_cast<Skill>(skill), actor),
                 best != nullptr ? critterGetName(best) : "-",
                 playerActorOnline(slot) ? "yes" : "no");
             reply(msg);
@@ -1930,7 +1932,7 @@ bool serverAdminLine(const char* line,
         }
 
         Proto* proto;
-        if (PID_TYPE(pid) != OBJ_TYPE_CRITTER || protoGetProto(pid, &proto) == -1) {
+        if (objectTypeFromPid(pid) != OBJ_TYPE_CRITTER || protoGetProto(ProtoId(pid), &proto) == -1) {
             reply("spawn: want a valid critter pid (0x01000000 + critters.lst index)");
             return true;
         }
@@ -1946,7 +1948,7 @@ bool serverAdminLine(const char* line,
         Object* host = playerActorAt(0);
         for (int i = 0; i < count; i++) {
             int tile;
-            int elevation = gElevation;
+            MapElevation elevation = gElevation;
             if (besideHost) {
                 // Each one placed blocks its hex, so the next lands on the next free one.
                 tile = host != nullptr ? playerActorFindFreeTileNear(host->tile, host->elevation) : -1;
@@ -2006,7 +2008,7 @@ bool serverAdminLine(const char* line,
             : std::random_device {}();
 
         Proto* proto;
-        if (PID_TYPE(pid) != OBJ_TYPE_CRITTER || protoGetProto(pid, &proto) == -1) {
+        if (objectTypeFromPid(pid) != OBJ_TYPE_CRITTER || protoGetProto(ProtoId(pid), &proto) == -1) {
             reply("stress: bad pid");
             return true;
         }
@@ -2068,7 +2070,7 @@ bool serverAdminLine(const char* line,
                 skipped++;
                 continue;
             }
-            if (PID_TYPE(record.obj->pid) == OBJ_TYPE_CRITTER) {
+            if (objectTypeFromPid(record.obj->pid) == OBJ_TYPE_CRITTER) {
                 _combat_delete_critter(record.obj);
             }
             reg_anim_clear(record.obj);
@@ -2168,7 +2170,7 @@ bool serverAdminLine(const char* line,
 
     if (strcmp(verb, "new") == 0) {
         if (rest == nullptr) {
-            reply("new: want a map name, e.g. 'new artemple.map'");
+            reply("new: want a map name, e.g. 'new artemple.map', or 'new new' for the game's own first map");
             return true;
         }
         if (worldLoaded) {
@@ -2328,7 +2330,7 @@ static void performLiveLoad(int slot, int requesterSlot, const char* announce = 
         // to serve. Stop cleanly so the operator restarts from a slot that loads,
         // rather than tick an empty world at the viewers.
         fprintf(stderr, "f2_server: RELOAD FAILED — shutting down; restart the server from a save that loads\n");
-        _game_user_wants_to_quit = 2;
+        _game_user_wants_to_quit = GAME_QUIT_REQUEST_MAIN_MENU;
         return;
     }
     serverControlRebindAfterWorldReload();

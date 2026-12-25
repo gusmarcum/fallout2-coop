@@ -10,12 +10,24 @@ the project moves. Regenerate them rather than trusting them if the difference m
 ## The engine
 
 [Fallout 2 Community Edition](https://github.com/alexbatalov/fallout2-ce) by **Alexander
-Batalov** and contributors: a reimplementation of the Fallout 2 engine, and the overwhelming
+Batalov** and contributors, taken since December 2026 from its continuation at
+[fallout2-ce/fallout2-ce](https://github.com/fallout2-ce/fallout2-ce): a reimplementation of the Fallout 2 engine, and the overwhelming
 majority of the code in this repository. Roughly 795 commits of the history are Batalov's,
 with further contributions from Jan Šimek, Vasilii Rogin, k3tamina, Wipe, sonilyan, Vlad,
 Edgar Miró, Martin Janiczek, c6, Alexander Arkhipov, Alexander V. Nikolaev, Austin Hurst,
 Condratiy Lenovin, Eir Nym, Graham Gower, Jiří Malák, Jo, JordanCpp, Nikola Đurinec, Ryan
 Deering, TomArnaez, Walter Agazzi, drjfaust, yabisiktir and λP.(P izzy).
+
+Version 2.0 moved to the continued engine as it stood at commit
+[`bac6299e`](https://github.com/fallout2-ce/fallout2-ce/commit/bac6299e). The 1,579 commits
+that brings in are not repeated in this repository's history, because their issue numbers
+would point at the wrong issues here; they are all in the project linked above. They are the
+work of Vasilii Rogin, Mike Klaas, jirik2077, cambragol, Vlad K, imbaner, alpacacommunist-cmd,
+phobos2077, Sherief Farouk, APAMk2, Dwelt Vauller, IronKing24, Roman Turchin,
+original-nagibator-2000, Jan Šimek, NovaRain, Ivan Sokolov, Evgeniy, Sumimi, Vlad, V4nnura,
+MADMAN7, yabisiktir, tectiv3, techerrorcode, ololoken, aizerin, Walter Agazzi, Petr
+Komogortsev, Lukas Nuth, Luffier, Jacob, Edward van Rijn, Alexander V. Nikolaev, Alexander
+Batalov and others.
 
 Fallout 2 itself is the work of Black Isle Studios and Interplay. No game assets are included
 in this repository or in any release of it.
@@ -48,7 +60,8 @@ wire. The trading subsystem is four files written from scratch,
 and their headers, 1,035 lines with no inherited code in them.
 
 A test harness that runs on Windows: the engine's 41 golden scenarios made headless,
-deterministic and blessed against a Windows result set, so every commit here is gated, plus
+deterministic and blessed against a Windows result set, which gated every commit up to
+v1.4.3, plus
 the per-feature sandbox proof scripts under [`tools/`](tools).
 
 ## Contributors

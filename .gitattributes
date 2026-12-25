@@ -23,6 +23,8 @@ LICENSE text eol=lf
 
 # Force CRLF
 *.bat text eol=crlf
+
+# Co-op
 *.cmd text eol=crlf
 dist/windows/*.txt text eol=crlf
 tools/solo_test/kit/*.txt text eol=crlf

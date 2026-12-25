@@ -10,15 +10,15 @@
 
 namespace fallout {
 
-typedef enum XFileType {
-    XFILE_TYPE_FILE,
-    XFILE_TYPE_DFILE,
-    XFILE_TYPE_GZFILE,
+enum class XFileType : int {
+    File,
+    DFile,
+    GZFile,
     // Read-only, RAM-backed stream (no disk). Used for the co-op join/rebaseline
     // blob so several viewers on one machine never share a scratch file. Portable
     // (plain buffer + cursor), unlike fmemopen which is POSIX-only.
-    XFILE_TYPE_MEMORY,
-} XFileType;
+    Memory,
+};
 
 // A universal database of files.
 typedef struct XBase {
@@ -66,21 +66,21 @@ XFile* xfileOpen(const char* filename, const char* mode);
 // Open a READ-ONLY stream over an in-memory copy of [data]. No disk, no path.
 XFile* xfileOpenMemory(const void* data, size_t size);
 
-// ►► Open a WRITABLE, growable RAM stream. The other half of XFILE_TYPE_MEMORY, and the
+// â–ºâ–º Open a WRITABLE, growable RAM stream. The other half of XFILE_TYPE_MEMORY, and the
 // reason it exists: several places serialized a structure by writing it to a scratch file
 // under /tmp and immediately reading it back, purely because there was no in-memory File to
-// write into (the co-op join blob, the per-actor sheet delta — each said so in a comment).
+// write into (the co-op join blob, the per-actor sheet delta â€” each said so in a comment).
 // That left litter behind on every run and made two processes on one box fight over a path.
 //
 // Write with the ordinary fileWrite/filePrintFormatted calls, then read the bytes straight
-// out with xfileMemoryData/xfileMemorySize — no read-back pass, no path, nothing to clean up.
+// out with xfileMemoryData/xfileMemorySize â€” no read-back pass, no path, nothing to clean up.
 XFile* xfileOpenMemoryWrite();
 
 // The bytes written so far (nullptr if this is not a memory stream). Valid until the next
 // write or xfileClose.
 const unsigned char* xfileMemoryData(XFile* stream);
 
-// The logical length of a memory stream — what has actually been written, not the
+// The logical length of a memory stream â€” what has actually been written, not the
 // allocation. 0 for any other stream type.
 long xfileMemorySize(XFile* stream);
 int xfilePrintFormatted(XFile* xfile, const char* format, ...);
@@ -98,7 +98,15 @@ int xfileEof(XFile* stream);
 long xfileGetSize(XFile* stream);
 bool xbaseReopenAll(char* paths);
 bool xbaseOpen(const char* path);
+
+// Returns true if path is currently mounted as a directory-based VFS xbase
+// (comparison ignores case and a trailing path separator).
+bool xbaseIsValidDirectory(const char* path);
 bool xlistInit(const char* pattern, XList* xlist);
+
+// Like xlistInit, but collects only directories. Only directory-based xbases
+// can produce these, since .dat files don't store directory entries.
+bool xlistInitDirectories(const char* pattern, XList* xlist);
 void xlistFree(XList* xlist);
 
 } // namespace fallout

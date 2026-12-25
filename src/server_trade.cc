@@ -112,7 +112,7 @@ int nextPromptId()
 Object* createTable()
 {
     Object* table = nullptr;
-    if (objectCreateWithFidPid(&table, -1, -1) == -1) {
+    if (objectCreateWithFrmIdProtoId(&table, FrmId::Empty(), ProtoId::Empty()) == -1) {
         return nullptr;
     }
     table->flags |= OBJECT_HIDDEN;

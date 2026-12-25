@@ -134,4 +134,5 @@ jobs:
           path: |
             build-win/f2_server.exe
             build-win/fallout2-ce.exe
+            files/ce.dat
           retention-days: 7

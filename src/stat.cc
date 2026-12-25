@@ -1,12 +1,20 @@
 #include "stat.h"
 
+#include <charconv>
 #include <stdio.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <string_view>
+#include <unordered_map>
 
 #include "art.h"
+#include "art_defs.h"
 #include "character_editor.h" // gCharacterEditorLastLevel — stamped so a screen never re-awards
 #include "combat.h"
+#include "content_config.h"
 #include "critter.h"
 #include "display_monitor.h"
 #include "game.h"
@@ -27,6 +35,7 @@
 #include "player_sheet.h" // playerSheetMarkDirty — stream runtime sheet changes
 #include "server_loop.h" // serverSessionForSlot / serverFeatureEnabled: who shares an award
 #include "server_players.h" // playerActorSlotOf — per-actor PC-stat rows
+#include "sfall_ext.h"
 #include "skill.h"
 #include "svga.h"
 #include "tile.h"
@@ -38,71 +47,129 @@ namespace fallout {
 typedef struct StatDescription {
     char* name;
     char* description;
-    int frmId;
+    SkillDexFrameId frmId;
     int minimumValue;
     int maximumValue;
     int defaultValue;
 } StatDescription;
 
-// 0x51D53C
+// 0x51D53C stat_data
 static StatDescription gStatDescriptions[STAT_COUNT] = {
-    { nullptr, nullptr, 0, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 },
-    { nullptr, nullptr, 1, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 },
-    { nullptr, nullptr, 2, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 },
-    { nullptr, nullptr, 3, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 },
-    { nullptr, nullptr, 4, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 },
-    { nullptr, nullptr, 5, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 },
-    { nullptr, nullptr, 6, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 },
-    { nullptr, nullptr, 10, 0, 999, 0 },
-    { nullptr, nullptr, 75, 1, 99, 0 },
-    { nullptr, nullptr, 18, 0, 999, 0 },
-    { nullptr, nullptr, 31, 0, INT_MAX, 0 },
-    { nullptr, nullptr, 32, 0, 500, 0 },
-    { nullptr, nullptr, 20, 0, 999, 0 },
-    { nullptr, nullptr, 24, 0, 60, 0 },
-    { nullptr, nullptr, 25, 0, 30, 0 },
-    { nullptr, nullptr, 26, 0, 100, 0 },
-    { nullptr, nullptr, 94, -60, 100, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 22, 0, 90, 0 },
-    { nullptr, nullptr, 0, 0, 90, 0 },
-    { nullptr, nullptr, 0, 0, 90, 0 },
-    { nullptr, nullptr, 0, 0, 90, 0 },
-    { nullptr, nullptr, 0, 0, 90, 0 },
-    { nullptr, nullptr, 0, 0, 100, 0 },
-    { nullptr, nullptr, 0, 0, 90, 0 },
-    { nullptr, nullptr, 83, 0, 95, 0 },
-    { nullptr, nullptr, 23, 0, 95, 0 },
-    { nullptr, nullptr, 0, 16, 101, 25 },
-    { nullptr, nullptr, 0, 0, 1, 0 },
-    { nullptr, nullptr, 10, 0, 2000, 0 },
-    { nullptr, nullptr, 11, 0, 2000, 0 },
-    { nullptr, nullptr, 12, 0, 2000, 0 },
+    { nullptr, nullptr, SkillDexFrameId::Strength, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 }, // STAT_STRENGTH
+    { nullptr, nullptr, SkillDexFrameId::Perception, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 }, // STAT_PERCEPTION
+    { nullptr, nullptr, SkillDexFrameId::Endurance, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 }, // STAT_ENDURANCE
+    { nullptr, nullptr, SkillDexFrameId::Charisma, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 }, // STAT_CHARISMA
+    { nullptr, nullptr, SkillDexFrameId::Intelligence, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 }, // STAT_INTELLIGENCE
+    { nullptr, nullptr, SkillDexFrameId::Agility, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 }, // STAT_AGILITY
+    { nullptr, nullptr, SkillDexFrameId::Luck, PRIMARY_STAT_MIN, PRIMARY_STAT_MAX, 5 }, // STAT_LUCK
+    { nullptr, nullptr, SkillDexFrameId::HitPoints, 0, 999, 0 }, // STAT_MAXIMUM_HIT_POINTS
+    { nullptr, nullptr, SkillDexFrameId::BonusMove, 1, 99, 0 }, // STAT_MAXIMUM_ACTION_POINTS
+    { nullptr, nullptr, SkillDexFrameId::ArmorClass, 0, 999, 0 }, // STAT_ARMOR_CLASS
+    { nullptr, nullptr, SkillDexFrameId::Unarmed, 0, INT_MAX, 0 }, // STAT_UNARMED_DAMAGE
+    { nullptr, nullptr, SkillDexFrameId::MeleeWeapons, 0, 500, 0 }, // STAT_MELEE_DAMAGE
+    { nullptr, nullptr, SkillDexFrameId::CarryWeight, 0, 999, 0 }, // STAT_CARRY_WEIGHT
+    { nullptr, nullptr, SkillDexFrameId::Sequence, 0, 60, 0 }, // STAT_SEQUENCE
+    { nullptr, nullptr, SkillDexFrameId::HealingRate, 0, 30, 0 }, // STAT_HEALING_RATE
+    { nullptr, nullptr, SkillDexFrameId::CriticalChance, 0, 100, 0 }, // STAT_CRITICAL_CHANCE
+    { nullptr, nullptr, SkillDexFrameId::Empathy, -60, 100, 0 }, // STAT_BETTER_CRITICALS
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_THRESHOLD
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_THRESHOLD_LASER
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_THRESHOLD_FIRE
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_THRESHOLD_PLASMA
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_THRESHOLD_ELECTRICAL
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_THRESHOLD_EMP
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_THRESHOLD_EXPLOSION
+    { nullptr, nullptr, SkillDexFrameId::DamageResistance, 0, 90, 0 }, // STAT_DAMAGE_RESISTANCE
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 90, 0 }, // STAT_DAMAGE_RESISTANCE_LASER
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 90, 0 }, // STAT_DAMAGE_RESISTANCE_FIRE
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 90, 0 }, // STAT_DAMAGE_RESISTANCE_PLASMA
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 90, 0 }, // STAT_DAMAGE_RESISTANCE_ELECTRICAL
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 100, 0 }, // STAT_DAMAGE_RESISTANCE_EMP
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 90, 0 }, // STAT_DAMAGE_RESISTANCE_EXPLOSION
+    { nullptr, nullptr, SkillDexFrameId::RadResistance, 0, 95, 0 }, // STAT_RADIATION_RESISTANCE
+    { nullptr, nullptr, SkillDexFrameId::PoisonResistance, 0, 95, 0 }, // STAT_POISON_RESISTANCE
+    { nullptr, nullptr, SkillDexFrameId::Strength, 16, 101, 25 }, // STAT_AGE
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, 1, 0 }, // STAT_GENDER
+    { nullptr, nullptr, SkillDexFrameId::HitPoints, 0, 2000, 0 }, // STAT_CURRENT_HIT_POINTS
+    { nullptr, nullptr, SkillDexFrameId::Poisoned, 0, 2000, 0 }, // STAT_CURRENT_POISON_LEVEL
+    { nullptr, nullptr, SkillDexFrameId::Radiated, 0, 2000, 0 }, // STAT_CURRENT_RADIATION_LEVEL
 };
 
-// 0x51D8CC
+// 0x51D8CC pc_stat_data
 static StatDescription gPcStatDescriptions[PC_STAT_COUNT] = {
-    { nullptr, nullptr, 0, 0, INT_MAX, 0 },
-    { nullptr, nullptr, 0, 1, PC_LEVEL_MAX, 1 },
-    { nullptr, nullptr, 0, 0, INT_MAX, 0 },
-    { nullptr, nullptr, 0, -20, 20, 0 },
-    { nullptr, nullptr, 0, 0, INT_MAX, 0 },
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, INT_MAX, 0 },
+    { nullptr, nullptr, SkillDexFrameId::Strength, 1, PC_LEVEL_MAX, 1 },
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, INT_MAX, 0 },
+    { nullptr, nullptr, SkillDexFrameId::Strength, -20, 20, 0 },
+    { nullptr, nullptr, SkillDexFrameId::Strength, 0, INT_MAX, 0 },
 };
 
-// 0x66817C
+// 0x66817C stat_message_file
 static MessageList gStatsMessageList;
 
 // 0x668184
 static char* gStatValueDescriptions[PRIMARY_STAT_RANGE];
 
-// 0x6681AC
+// 0x6681AC curr_pc_stat
 static int gPcStatValues[PC_STAT_COUNT];
+
+static int pcStatMaximums[SAVEABLE_STAT_COUNT];
+static int pcStatMinimums[SAVEABLE_STAT_COUNT];
+static int npcStatMaximums[SAVEABLE_STAT_COUNT];
+static int npcStatMinimums[SAVEABLE_STAT_COUNT];
+
+// Use one inherited copy for an ordinary NPC's base, bonus, and derived stats.
+static std::unordered_map<Object*, CritterProtoData> critterStatOverrides;
+
+struct PersistentStat {
+    int value;
+    int defaultValue;
+};
+
+using PersistentStatFields = std::map<Stat, PersistentStat>;
+
+struct PersistentCritterStats {
+    ProtoId protoId;
+    PersistentStatFields base;
+    PersistentStatFields bonus;
+};
+
+static std::map<int, PersistentCritterStats> persistentCritterStats;
+
+static int unspentApBonus = 4;
+static int unspentApPerkBonus = 4;
+static int xpTable[PC_LEVEL_MAX];
+static int xpTableThresholds = 0;
+
+static void pcExperienceTableInit();
+static int pcGetMaxLevel();
+static int pcGetLevelForExperience(int xp);
+
+static std::string_view pcExperienceTableTrimToken(std::string_view token)
+{
+    size_t first = token.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+
+    size_t last = token.find_last_not_of(" \t\r\n");
+    return token.substr(first, last - first + 1);
+}
+
+static bool pcExperienceTableParseToken(std::string_view token, int* value)
+{
+    token = pcExperienceTableTrimToken(token);
+    if (token.empty()) {
+        return false;
+    }
+
+    auto result = std::from_chars(token.data(), token.data() + token.size(), *value);
+    return result.ec == std::errc() && result.ptr == token.data() + token.size();
+}
+
+static void statResetBounds();
+static int statGetMaximum(Object* critter, Stat stat);
+static int statGetMinimum(Object* critter, Stat stat);
 
 // XP / level / karma / unspent skill points for EXTRA player actors, slots
 // 1..kMaxPlayerActors-1 (index = slot - 1). Slot 0 is gPcStatValues above and is
@@ -129,36 +196,44 @@ static int* pcStatRow(Object* subject)
     return slot > 0 ? gPlayerActorPcStats[slot - 1] : gPcStatValues;
 }
 
+static int saturateStatValue(std::int64_t value)
+{
+    return static_cast<int>(std::clamp<std::int64_t>(value, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+}
+
 // 0x4AED70
 int statsInit()
 {
     MessageListItem messageListItem;
 
+    statResetBounds();
+
     // NOTE: Uninline.
     pcStatsReset();
+    pcExperienceTableInit();
 
     if (!messageListInit(&gStatsMessageList)) {
         return -1;
     }
 
     char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "%s%s", asc_5186C8, "stat.msg");
+    snprintf(path, sizeof(path), "%s%s", gGameMsgPath, "stat.msg");
 
     if (!messageListLoad(&gStatsMessageList, path)) {
         return -1;
     }
 
-    for (int stat = 0; stat < STAT_COUNT; stat++) {
+    for (Stat stat = STAT_FIRST; stat < STAT_COUNT; stat++) {
         gStatDescriptions[stat].name = getmsg(&gStatsMessageList, &messageListItem, 100 + stat);
         gStatDescriptions[stat].description = getmsg(&gStatsMessageList, &messageListItem, 200 + stat);
     }
 
-    for (int pcStat = 0; pcStat < PC_STAT_COUNT; pcStat++) {
+    for (PcStat pcStat = PC_STAT_FIRST; pcStat < PC_STAT_COUNT; pcStat++) {
         gPcStatDescriptions[pcStat].name = getmsg(&gStatsMessageList, &messageListItem, 400 + pcStat);
         gPcStatDescriptions[pcStat].description = getmsg(&gStatsMessageList, &messageListItem, 500 + pcStat);
     }
 
-    for (int index = 0; index < PRIMARY_STAT_RANGE; index++) {
+    for (int index = PRIMARY_STAT_MIN - 1; index < PRIMARY_STAT_RANGE; index++) {
         gStatValueDescriptions[index] = getmsg(&gStatsMessageList, &messageListItem, 301 + index);
     }
 
@@ -172,6 +247,10 @@ int statsReset()
 {
     // NOTE: Uninline.
     pcStatsReset();
+    statResetBounds();
+    statResetUnspentApBonuses();
+    critterClearStatOverrides();
+    persistentCritterStats.clear();
 
     return 0;
 }
@@ -209,23 +288,118 @@ int statsSave(File* stream)
     return 0;
 }
 
-// 0x4AEF48
-int critterGetStat(Object* critter, int stat)
+void statResetUnspentApBonuses()
 {
-    int value;
+    unspentApBonus = 4;
+    unspentApPerkBonus = 4;
+}
+
+void statSetUnspentApBonus(int multiplier)
+{
+    unspentApBonus = multiplier;
+}
+
+int statGetUnspentApBonus()
+{
+    return unspentApBonus;
+}
+
+void statSetUnspentApPerkBonus(int multiplier)
+{
+    unspentApPerkBonus = multiplier;
+}
+
+int statGetUnspentApPerkBonus()
+{
+    return unspentApPerkBonus;
+}
+
+static void statResetBounds()
+{
+    for (int stat = 0; stat < SAVEABLE_STAT_COUNT; stat++) {
+        pcStatMaximums[stat] = gStatDescriptions[stat].maximumValue;
+        pcStatMinimums[stat] = gStatDescriptions[stat].minimumValue;
+        npcStatMaximums[stat] = gStatDescriptions[stat].maximumValue;
+        npcStatMinimums[stat] = gStatDescriptions[stat].minimumValue;
+    }
+}
+
+static int statGetMaximum(Object* critter, Stat stat)
+{
+    return playerActorIs(critter) ? pcStatMaximums[stat] : npcStatMaximums[stat];
+}
+
+static int statGetMinimum(Object* critter, Stat stat)
+{
+    return playerActorIs(critter) ? pcStatMinimums[stat] : npcStatMinimums[stat];
+}
+
+int statGetConfiguredMaximum(Stat stat, bool npc)
+{
     if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
-        value = critterGetBaseStatWithTraitModifier(critter, stat);
+        return npc ? npcStatMaximums[stat] : pcStatMaximums[stat];
+    }
+
+    return 0;
+}
+
+int statGetConfiguredMinimum(Stat stat, bool npc)
+{
+    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
+        return npc ? npcStatMinimums[stat] : pcStatMinimums[stat];
+    }
+
+    return 0;
+}
+
+void statSetPcMaximum(Stat stat, int maximum)
+{
+    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
+        pcStatMaximums[stat] = maximum;
+    }
+}
+
+void statSetPcMinimum(Stat stat, int minimum)
+{
+    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
+        pcStatMinimums[stat] = minimum;
+    }
+}
+
+void statSetNpcMaximum(Stat stat, int maximum)
+{
+    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
+        npcStatMaximums[stat] = maximum;
+    }
+}
+
+void statSetNpcMinimum(Stat stat, int minimum)
+{
+    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
+        npcStatMinimums[stat] = minimum;
+    }
+}
+
+// 0x4AEF48
+int critterGetStat(Object* critter, Stat stat)
+{
+    if (ProtoId(critter).objectType() != OBJ_TYPE_CRITTER) {
+        return 0;
+    }
+    std::int64_t value;
+    if (stat >= STAT_FIRST && stat < SAVEABLE_STAT_COUNT) {
+        value = critterGetAdjustedBaseStat(critter, stat);
         value += critterGetBonusStat(critter, stat);
 
         switch (stat) {
         case STAT_PERCEPTION:
-            if ((critter->data.critter.combat.results & DAM_BLIND) != 0) {
+            if ((critter->data.critter.combat.results & DAM_BLIND) != DAM_NONE) {
                 value -= 5;
             }
             break;
         case STAT_MAXIMUM_ACTION_POINTS:
             if (1) {
-                int remainingCarryWeight = critterGetStat(critter, STAT_CARRY_WEIGHT) - objectGetInventoryWeight(critter);
+                std::int64_t remainingCarryWeight = static_cast<std::int64_t>(critterGetStat(critter, STAT_CARRY_WEIGHT)) - objectGetInventoryWeight(critter);
                 if (remainingCarryWeight < 0) {
                     value -= -remainingCarryWeight / 40 + 1;
                 }
@@ -234,8 +408,8 @@ int critterGetStat(Object* critter, int stat)
         case STAT_ARMOR_CLASS:
             if (isInCombat()) {
                 if (_combat_whose_turn() != critter) {
-                    int actionPointsMultiplier = 1;
-                    int hthEvadeBonus = 0;
+                    const auto ap = static_cast<std::int64_t>(critter->data.critter.combat.ap);
+                    std::int64_t armorClassBonus = ap * unspentApBonus;
 
                     // Every player actor evades with its OWN unarmed skill and
                     // its OWN equipped weapons — the whole block reads `critter`,
@@ -248,7 +422,7 @@ int critterGetStat(Object* critter, int stat)
                             Object* item2 = critterGetItem2(critter);
                             if (item2 != nullptr) {
                                 if (itemGetType(item2) == ITEM_TYPE_WEAPON) {
-                                    if (weaponGetAnimationCode(item2) != WEAPON_ANIMATION_NONE) {
+                                    if (weaponGetAnimationCode(item2) != WeaponAnimation::None) {
                                         hasWeapon = true;
                                     }
                                 }
@@ -258,7 +432,7 @@ int critterGetStat(Object* critter, int stat)
                                 Object* item1 = critterGetItem1(critter);
                                 if (item1 != nullptr) {
                                     if (itemGetType(item1) == ITEM_TYPE_WEAPON) {
-                                        if (weaponGetAnimationCode(item1) != WEAPON_ANIMATION_NONE) {
+                                        if (weaponGetAnimationCode(item1) != WeaponAnimation::None) {
                                             hasWeapon = true;
                                         }
                                     }
@@ -266,18 +440,19 @@ int critterGetStat(Object* critter, int stat)
                             }
 
                             if (!hasWeapon) {
-                                actionPointsMultiplier = 2;
-                                hthEvadeBonus = skillGetValue(critter, SKILL_UNARMED) / 12;
+                                armorClassBonus += ap * perkGetRank(critter, PERK_HTH_EVADE) * unspentApPerkBonus;
+                                value += skillGetValue(critter, SKILL_UNARMED) / 12;
                             }
                         }
                     }
-                    value += hthEvadeBonus;
-                    value += critter->data.critter.combat.ap * actionPointsMultiplier;
+                    value += armorClassBonus / 4;
                 }
             }
             break;
         case STAT_AGE:
             value += gameTimeGetTime() / GAME_TIME_TICKS_PER_YEAR;
+            break;
+        default:
             break;
         }
 
@@ -320,12 +495,12 @@ int critterGetStat(Object* critter, int stat)
                     bool hasMirrorShades = false;
 
                     Object* item2 = critterGetItem2(critter);
-                    if (item2 != nullptr && item2->pid == PROTO_ID_MIRRORED_SHADES) {
+                    if (ProtoId(item2) == ItemProtoTypeId::MirroredShades) {
                         hasMirrorShades = true;
                     }
 
                     Object* item1 = critterGetItem1(critter);
-                    if (item1 != nullptr && item1->pid == PROTO_ID_MIRRORED_SHADES) {
+                    if (ProtoId(item1) == ItemProtoTypeId::MirroredShades) {
                         hasMirrorShades = true;
                     }
 
@@ -400,15 +575,29 @@ int critterGetStat(Object* critter, int stat)
                 }
                 break;
             case STAT_RADIATION_RESISTANCE:
+                if (perkGetRank(critter, PERK_VAULT_CITY_INOCULATIONS)) {
+                    value += perkGetVaultCityInoculationsRadBonus();
+                }
+                break;
             case STAT_POISON_RESISTANCE:
                 if (perkGetRank(critter, PERK_VAULT_CITY_INOCULATIONS)) {
-                    value += 10;
+                    value += perkGetVaultCityInoculationsPoisonBonus();
                 }
+                break;
+            default:
                 break;
             }
         }
 
-        value = std::clamp(value, gStatDescriptions[stat].minimumValue, gStatDescriptions[stat].maximumValue);
+        int minimum = statGetMinimum(critter, stat);
+        if (value < minimum) {
+            value = minimum;
+        } else {
+            int maximum = statGetMaximum(critter, stat);
+            if (value > maximum) {
+                value = maximum;
+            }
+        }
     } else {
         switch (stat) {
         case STAT_CURRENT_HIT_POINTS:
@@ -426,15 +615,12 @@ int critterGetStat(Object* critter, int stat)
         }
     }
 
-    return value;
+    return static_cast<int>(value);
 }
 
-// Returns base stat value (accounting for traits if critter is dude).
-//
-// 0x4AF3E0
-int critterGetBaseStatWithTraitModifier(Object* critter, int stat)
+std::int64_t critterGetAdjustedBaseStat(Object* critter, Stat stat)
 {
-    int value = critterGetBaseStat(critter, stat);
+    std::int64_t value = critterGetBaseStat(critter, stat);
 
     // EVERY player actor gets its own trait modifiers, not just the host —
     // playerActorIs IS `critter == gDude` with an empty registry.
@@ -445,190 +631,418 @@ int critterGetBaseStatWithTraitModifier(Object* critter, int stat)
     return value;
 }
 
-// 0x4AF408
-int critterGetBaseStat(Object* critter, int stat)
+// 0x4AF3E0
+int critterGetBaseStatWithTraitModifier(Object* critter, Stat stat)
 {
-    Proto* proto;
+    return saturateStatValue(critterGetAdjustedBaseStat(critter, stat));
+}
 
-    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
-        // MP hardening: a critter's pid must resolve to a proto. It ALWAYS does in
-        // single-player, so vanilla dereferences unconditionally — but a co-op
-        // viewer can transiently hold an actor whose pid does not resolve during a
-        // rebaseline, and the unchecked deref then reads out of bounds (ASAN:
-        // heap-buffer-overflow). Degrade to 0 instead of crashing; the next
-        // interface update reads the correct value once the world settles.
-        //
-        // The pid must also be a CRITTER pid. baseStats lives deep inside
-        // CritterProto (proto_size 0x1A0); every other proto type is allocated at
-        // its own, smaller size (proto.cc _proto_sizes — ItemProto 0x84, SceneryProto
-        // 0x38, ...). skillUse (skill.cc:663-664) reads the TARGET's HP stats before
-        // it branches on skill, so using Lockpick/Repair/Traps on a door, container
-        // or item reaches here with a non-critter target; indexing baseStats[stat]
-        // then runs off the end of that smaller allocation. Vanilla has the same
-        // unconditional read but got away with it — the OOB bytes landed in adjacent
-        // 32-bit heap and were never used for non-healing skills. Return 0: a
-        // non-critter has no SPECIAL/derived stats, and the healing math that would
-        // consume HP only runs for critter targets.
-        if (PID_TYPE(critter->pid) != OBJ_TYPE_CRITTER
-            || protoGetProto(critter->pid, &proto) == -1 || proto == nullptr) {
-            return 0;
-        }
-        return proto->critter.data.baseStats[stat];
-    } else {
-        switch (stat) {
-        case STAT_CURRENT_HIT_POINTS:
-            return critterGetHitPoints(critter);
-        case STAT_CURRENT_POISON_LEVEL:
-            return critterGetPoison(critter);
-        case STAT_CURRENT_RADIATION_LEVEL:
-            return critterGetRadiation(critter);
+void critterClearStatOverrides()
+{
+    critterStatOverrides.clear();
+}
+
+void critterRemoveStatOverride(Object* critter)
+{
+    critterStatOverrides.erase(critter);
+}
+
+static bool savePersistentStatFields(File* stream, bool bonus)
+{
+    size_t count = 0;
+    for (const auto& [objectId, stats] : persistentCritterStats) {
+        count += (bonus ? stats.bonus : stats.base).size();
+    }
+    if (count > INT_MAX || !sfallWriteInt32LE(stream, static_cast<int32_t>(count))) {
+        return false;
+    }
+    for (const auto& [objectId, stats] : persistentCritterStats) {
+        for (const auto& [stat, field] : bonus ? stats.bonus : stats.base) {
+            const int32_t record[] = { objectId, stats.protoId.pid(), stat, field.value, field.defaultValue };
+            for (int32_t value : record) {
+                if (!sfallWriteInt32LE(stream, value)) {
+                    return false;
+                }
+            }
         }
     }
+    return true;
+}
+
+bool critterSavePersistentStats(File* stream)
+{
+    return savePersistentStatFields(stream, false) && savePersistentStatFields(stream, true);
+}
+
+static bool loadPersistentStatFields(File* stream, bool bonus, std::map<int, PersistentCritterStats>& loaded)
+{
+    int32_t count;
+    if (!sfallReadInt32LE(stream, &count) || count < 0 || count > (fileGetSize(stream) - fileTell(stream)) / 20) {
+        return false;
+    }
+    for (int32_t index = 0; index < count; index++) {
+        int32_t record[5];
+        for (int32_t& value : record) {
+            if (!sfallReadInt32LE(stream, &value)) {
+                return false;
+            }
+        }
+        const auto [objectId, pid, stat, value, defaultValue] = record;
+        const ProtoId protoId(pid);
+        if (!scriptsIsUniqueObjectId(objectId) || protoId.objectType() != OBJ_TYPE_CRITTER
+            || stat < STAT_FIRST || stat >= SAVEABLE_STAT_COUNT) {
+            return false;
+        }
+        auto [it, inserted] = loaded.try_emplace(objectId);
+        if (inserted) {
+            it->second.protoId = protoId;
+        } else if (it->second.protoId != protoId) {
+            return false;
+        }
+        auto& fields = bonus ? it->second.bonus : it->second.base;
+        fields.insert_or_assign(static_cast<Stat>(stat), PersistentStat { value, defaultValue });
+    }
+    return true;
+}
+
+bool critterLoadPersistentStats(File* stream)
+{
+    // Older saves may have just the rest-override section.
+    if (fileTell(stream) == fileGetSize(stream)) {
+        return true;
+    }
+    std::map<int, PersistentCritterStats> loaded;
+    if (!loadPersistentStatFields(stream, false, loaded) || !loadPersistentStatFields(stream, true, loaded)) {
+        return false;
+    }
+    if (!loaded.empty() && loaded.rbegin()->first > scriptsGetUniqueObjectIdCounter()) {
+        scriptsRestoreUniqueObjectIdCounter(loaded.rbegin()->first);
+    }
+    persistentCritterStats.swap(loaded);
+    return true;
+}
+
+void critterUpdateInheritedStat(const ProtoId& protoId, Stat stat, int value, bool bonus)
+{
+    for (auto& [critter, data] : critterStatOverrides) {
+        if (ProtoId(critter) == protoId) {
+            (bonus ? data.bonusStats : data.baseStats)[stat] = value;
+        }
+    }
+    for (auto& [objectId, stats] : persistentCritterStats) {
+        if (stats.protoId == protoId) {
+            auto& fields = bonus ? stats.bonus : stats.base;
+            auto it = fields.find(stat);
+            if (it != fields.end()) {
+                it->second.defaultValue = value;
+            }
+        }
+    }
+}
+
+static CritterProtoData* critterFindSharedStats(Object* critter)
+{
+    Proto* proto;
+    if (ProtoId(critter).objectType() != OBJ_TYPE_CRITTER || protoGetProto(critter, &proto) == -1) {
+        return nullptr;
+    }
+
+    return &proto->critter.data;
+}
+
+static void critterApplyPersistentStats(Object* critter, CritterProtoData& data, const PersistentCritterStats& saved)
+{
+    for (const auto& [stat, field] : saved.bonus) {
+        data.bonusStats[stat] = field.value;
+    }
+    const auto firstNonSpecial = saved.base.upper_bound(STAT_LUCK);
+    for (auto field = saved.base.begin(); field != firstNonSpecial; ++field) {
+        data.baseStats[field->first] = field->second.value;
+    }
+    if (saved.base.begin() != firstNonSpecial || (!saved.bonus.empty() && saved.bonus.begin()->first <= STAT_LUCK)) {
+        critterUpdateDerivedStats(critter);
+    }
+    // Explicit saved base fields take precedence over the derived defaults.
+    for (auto field = firstNonSpecial; field != saved.base.end(); ++field) {
+        data.baseStats[field->first] = field->second.value;
+    }
+}
+
+void critterTransferStatsToPartyPrototype(Object* critter, int previousId)
+{
+    critterRemoveStatOverride(critter);
+    auto saved = persistentCritterStats.find(previousId);
+    if (saved == persistentCritterStats.end() || saved->second.protoId != ProtoId(critter)) {
+        return;
+    }
+    if (CritterProtoData* data = critterFindSharedStats(critter)) {
+        critterApplyPersistentStats(critter, *data, saved->second);
+        persistentCritterStats.erase(saved);
+    }
+}
+
+static CritterProtoData* critterFindStats(Object* critter)
+{
+    auto it = critterStatOverrides.find(critter);
+    if (it != critterStatOverrides.end()) {
+        return &it->second;
+    }
+
+    CritterProtoData* data = critterFindSharedStats(critter);
+    if (data != nullptr && !persistentCritterStats.empty() && !partyMemberUsesSharedStats(critter)) {
+        auto saved = persistentCritterStats.find(critter->id);
+        if (saved != persistentCritterStats.end() && saved->second.protoId == ProtoId(critter)) {
+            data = &critterStatOverrides.try_emplace(critter, *data).first->second;
+            critterApplyPersistentStats(critter, *data, saved->second);
+        }
+    }
+    return data;
+}
+
+enum class StatWrite {
+    Temporary,
+    Set,
+    Adjust,
+};
+
+static int critterWriteStat(Object* critter, Stat stat, std::int64_t value, bool bonus, StatWrite write)
+{
+    if (stat < STAT_FIRST || stat >= SAVEABLE_STAT_COUNT) {
+        return STAT_ERR_INVALID_STAT;
+    }
+
+    CritterProtoData* data = critterFindStats(critter);
+    if (data == nullptr) {
+        return -1;
+    }
+
+    const auto adjustedValue = [&](int current) {
+        return write == StatWrite::Adjust ? current + value : value;
+    };
+    const auto statField = [&](auto& stats) -> auto& {
+        return (bonus ? stats.bonusStats : stats.baseStats)[stat];
+    };
+    const std::int64_t effectiveValue = adjustedValue(statField(*data));
+    const bool sharedStats = partyMemberUsesSharedStats(critter);
+
+    if (write != StatWrite::Temporary) {
+        const auto* shared = sharedStats ? data : critterFindSharedStats(critter);
+        if (shared == nullptr) {
+            return -1;
+        }
+        const int defaultValue = statField(*shared);
+        const ProtoId protoId(critter);
+        int baseline = defaultValue;
+        const auto existing = persistentCritterStats.find(critter->id);
+        if (!sharedStats && existing != persistentCritterStats.end() && existing->second.protoId == protoId) {
+            const auto& fields = bonus ? existing->second.bonus : existing->second.base;
+            const auto it = fields.find(stat);
+            if (it != fields.end()) {
+                baseline = it->second.value;
+            }
+        }
+
+        // Apply the delta to the saved baseline independently of the live value.
+        const std::int64_t savedValue = adjustedValue(baseline);
+        if (write == StatWrite::Adjust && !bonus) {
+            if (savedValue < statGetMinimum(critter, stat)) {
+                return -2;
+            }
+            if (savedValue > statGetMaximum(critter, stat)) {
+                return -3;
+            }
+        }
+        if (!sharedStats && saturateStatValue(savedValue) != baseline) {
+            const int oldId = critter->id;
+            const int objectId = scriptsSetUniqueObjectId(critter);
+            if (objectId != oldId) {
+                skillsUpdateCritterId(oldId, objectId);
+            }
+            auto& saved = persistentCritterStats[objectId];
+            if (saved.protoId != protoId) {
+                saved = { protoId, {}, {} };
+            }
+            auto& fields = bonus ? saved.bonus : saved.base;
+            if (saturateStatValue(savedValue) == defaultValue) {
+                fields.erase(stat);
+            } else {
+                fields.insert_or_assign(stat, PersistentStat { saturateStatValue(savedValue), defaultValue });
+            }
+            if (saved.base.empty() && saved.bonus.empty()) {
+                persistentCritterStats.erase(objectId);
+            }
+        }
+    }
+    if (!sharedStats) {
+        data = &critterStatOverrides.try_emplace(critter, *data).first->second;
+    }
+
+    statField(*data) = saturateStatValue(effectiveValue);
+    if (stat <= STAT_LUCK) {
+        critterUpdateDerivedStats(critter);
+    }
+
+    // Sheet lives in the per-slot proto row, not on the Object — stream the
+    // row so viewers see the change live (no-op off a network presenter).
+    playerSheetMarkDirty(critter);
 
     return 0;
 }
 
-// 0x4AF474
-int critterGetBonusStat(Object* critter, int stat)
+int critterSetRawStat(Object* critter, Stat stat, int value, bool bonus)
 {
-    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
-        Proto* proto;
-        // MP hardening + non-critter guard, same as critterGetBaseStat — see the
-        // note there. bonusStats is the same CritterProto-only array, so a
-        // non-critter target (Lockpick/Repair on a door) would read off the end of
-        // its smaller proto allocation.
-        if (PID_TYPE(critter->pid) != OBJ_TYPE_CRITTER
-            || protoGetProto(critter->pid, &proto) == -1 || proto == nullptr) {
-            return 0;
-        }
-        return proto->critter.data.bonusStats[stat];
+    return critterWriteStat(critter, stat, value, bonus, StatWrite::Temporary);
+}
+
+// 0x4AF408
+int critterGetBaseStat(Object* critter, Stat stat)
+{
+    if (stat >= STAT_FIRST && stat < SAVEABLE_STAT_COUNT) {
+        const CritterProtoData* data = critterFindStats(critter);
+        return data != nullptr ? data->baseStats[stat] : 0;
+    }
+
+    switch (stat) {
+    case STAT_CURRENT_HIT_POINTS:
+        return critterGetHitPoints(critter);
+    case STAT_CURRENT_POISON_LEVEL:
+        return critterGetPoison(critter);
+    case STAT_CURRENT_RADIATION_LEVEL:
+        return critterGetRadiation(critter);
+    default:
+        return 0;
+    }
+}
+
+// 0x4AF474
+int critterGetBonusStat(Object* critter, Stat stat)
+{
+    if (stat >= STAT_FIRST && stat < SAVEABLE_STAT_COUNT) {
+        const CritterProtoData* data = critterFindStats(critter);
+        return data != nullptr ? data->bonusStats[stat] : 0;
     }
 
     return 0;
 }
 
 // 0x4AF4BC
-int critterSetBaseStat(Object* critter, int stat, int value)
+static int critterWriteBaseStat(Object* critter, Stat stat, int value, StatWrite write)
 {
-    Proto* proto;
-
     if (!statIsValid(stat)) {
         return -5;
     }
 
-    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
-        if (stat > STAT_LUCK && stat <= STAT_POISON_RESISTANCE) {
+    if (stat >= STAT_FIRST && stat < SAVEABLE_STAT_COUNT) {
+        if (stat > STAT_LUCK && stat <= STAT_POISON_RESISTANCE
+            && stat != STAT_UNARMED_DAMAGE
+            && (stat < STAT_DAMAGE_THRESHOLD || stat > STAT_DAMAGE_RESISTANCE_EXPLOSION)) {
             // Cannot change base value of derived stats.
             return -1;
         }
 
-        if (playerActorIs(critter)) {
-            value -= traitGetStatModifier(stat, critter);
+        if (write == StatWrite::Adjust) {
+            return critterWriteStat(critter, stat, value, false, write);
         }
 
-        if (value < gStatDescriptions[stat].minimumValue) {
+        const std::int64_t baseValue = playerActorIs(critter) ? value - traitGetStatModifier(stat, critter) : value;
+
+        if (baseValue < statGetMinimum(critter, stat)) {
             return -2;
         }
 
-        if (value > gStatDescriptions[stat].maximumValue) {
+        if (baseValue > statGetMaximum(critter, stat)) {
             return -3;
         }
 
-        protoGetProto(critter->pid, &proto);
-        proto->critter.data.baseStats[stat] = value;
-
-        if (stat >= STAT_STRENGTH && stat <= STAT_LUCK) {
-            critterUpdateDerivedStats(critter);
-        }
-
-        // Sheet lives in the per-slot proto row, not on the Object — stream the
-        // row so viewers see the change live (no-op off a network presenter).
-        playerSheetMarkDirty(critter);
-
-        return 0;
+        return critterWriteStat(critter, stat, baseValue, false, write);
     }
 
     switch (stat) {
     case STAT_CURRENT_HIT_POINTS:
-        return critterAdjustHitPoints(critter, value - critterGetHitPoints(critter));
+        return critterAdjustHitPoints(critter, static_cast<std::int64_t>(value) - critterGetHitPoints(critter));
     case STAT_CURRENT_POISON_LEVEL:
         return critterAdjustPoison(critter, value - critterGetPoison(critter));
     case STAT_CURRENT_RADIATION_LEVEL:
         return critterAdjustRadiation(critter, value - critterGetRadiation(critter));
+    default:
+        // Should be unreachable
+        return 0;
     }
+}
 
-    // Should be unreachable
-    return 0;
+int critterSetBaseStat(Object* critter, Stat stat, int value)
+{
+    return critterWriteBaseStat(critter, stat, value, StatWrite::Set);
+}
+
+int critterAdjustBaseStat(Object* critter, Stat stat, int delta)
+{
+    if (playerActorIs(critter) || stat >= SAVEABLE_STAT_COUNT) {
+        return critterSetBaseStat(critter, stat, saturateStatValue(critterGetAdjustedBaseStat(critter, stat) + delta));
+    }
+    return critterWriteBaseStat(critter, stat, delta, StatWrite::Adjust);
 }
 
 // 0x4AF5D4
-int critterIncBaseStat(Object* critter, int stat)
+int critterIncBaseStat(Object* critter, Stat stat)
 {
-    int value = critterGetBaseStat(critter, stat);
-
-    // EVERY player actor gets its own trait modifiers, not just the host —
-    // playerActorIs IS `critter == gDude` with an empty registry.
-    if (playerActorIs(critter)) {
-        value += traitGetStatModifier(stat, critter);
+    const auto value = critterGetAdjustedBaseStat(critter, stat) + 1;
+    if (value != saturateStatValue(value)) {
+        return value < 0 ? -2 : -3;
     }
 
-    return critterSetBaseStat(critter, stat, value + 1);
+    return critterSetBaseStat(critter, stat, static_cast<int>(value));
 }
 
 // 0x4AF608
-int critterDecBaseStat(Object* critter, int stat)
+int critterDecBaseStat(Object* critter, Stat stat)
 {
-    int value = critterGetBaseStat(critter, stat);
-
-    // EVERY player actor gets its own trait modifiers, not just the host —
-    // playerActorIs IS `critter == gDude` with an empty registry.
-    if (playerActorIs(critter)) {
-        value += traitGetStatModifier(stat, critter);
+    const auto value = critterGetAdjustedBaseStat(critter, stat) - 1;
+    if (value != saturateStatValue(value)) {
+        return value < 0 ? -2 : -3;
     }
 
-    return critterSetBaseStat(critter, stat, value - 1);
+    return critterSetBaseStat(critter, stat, static_cast<int>(value));
 }
 
 // 0x4AF63C
-int critterSetBonusStat(Object* critter, int stat, int value)
+static int critterWriteBonusStat(Object* critter, Stat stat, std::int64_t value, StatWrite write)
 {
     if (!statIsValid(stat)) {
         return -5;
     }
 
-    if (stat >= 0 && stat < SAVEABLE_STAT_COUNT) {
-        Proto* proto;
-        protoGetProto(critter->pid, &proto);
-        proto->critter.data.bonusStats[stat] = value;
-
-        if (stat >= STAT_STRENGTH && stat <= STAT_LUCK) {
-            critterUpdateDerivedStats(critter);
-        }
-
-        // Sheet lives in the per-slot proto row, not on the Object — stream the
-        // row so viewers see the change live (no-op off a network presenter).
-        playerSheetMarkDirty(critter);
-
-        return 0;
-    } else {
-        switch (stat) {
-        case STAT_CURRENT_HIT_POINTS:
-            return critterAdjustHitPoints(critter, value);
-        case STAT_CURRENT_POISON_LEVEL:
-            return critterAdjustPoison(critter, value);
-        case STAT_CURRENT_RADIATION_LEVEL:
-            return critterAdjustRadiation(critter, value);
-        }
+    if (stat >= STAT_FIRST && stat < SAVEABLE_STAT_COUNT) {
+        return critterWriteStat(critter, stat, value, true, write);
     }
 
-    // Should be unreachable
-    return -1;
+    switch (stat) {
+    case STAT_CURRENT_HIT_POINTS:
+        return critterAdjustHitPoints(critter, value);
+    case STAT_CURRENT_POISON_LEVEL:
+        return critterAdjustPoison(critter, saturateStatValue(value));
+    case STAT_CURRENT_RADIATION_LEVEL:
+        return critterAdjustRadiation(critter, saturateStatValue(value));
+    default:
+        // Should be unreachable
+        return -1;
+    }
+}
+
+int critterSetBonusStat(Object* critter, Stat stat, int value)
+{
+    return critterWriteBonusStat(critter, stat, value, StatWrite::Set);
+}
+
+int critterAdjustBonusStat(Object* critter, Stat stat, std::int64_t delta)
+{
+    return critterWriteBonusStat(critter, stat, delta, StatWrite::Adjust);
 }
 
 // 0x4AF6CC
 void protoCritterDataResetStats(CritterProtoData* data)
 {
-    for (int stat = 0; stat < SAVEABLE_STAT_COUNT; stat++) {
+    for (Stat stat = STAT_FIRST; stat < SAVEABLE_STAT_COUNT; stat++) {
         data->baseStats[stat] = gStatDescriptions[stat].defaultValue;
         data->bonusStats[stat] = 0;
     }
@@ -637,38 +1051,41 @@ void protoCritterDataResetStats(CritterProtoData* data)
 // 0x4AF6FC
 void critterUpdateDerivedStats(Object* critter)
 {
-    int strength = critterGetStat(critter, STAT_STRENGTH);
-    int perception = critterGetStat(critter, STAT_PERCEPTION);
-    int endurance = critterGetStat(critter, STAT_ENDURANCE);
-    int intelligence = critterGetStat(critter, STAT_INTELLIGENCE);
+    const auto strength = static_cast<std::int64_t>(critterGetStat(critter, STAT_STRENGTH));
+    const auto perception = static_cast<std::int64_t>(critterGetStat(critter, STAT_PERCEPTION));
+    const auto endurance = static_cast<std::int64_t>(critterGetStat(critter, STAT_ENDURANCE));
     int agility = critterGetStat(critter, STAT_AGILITY);
     int luck = critterGetStat(critter, STAT_LUCK);
 
-    Proto* proto;
-    protoGetProto(critter->pid, &proto);
-    CritterProtoData* data = &(proto->critter.data);
+    const auto maxHp = critterGetAdjustedBaseStat(critter, STAT_STRENGTH) + critterGetAdjustedBaseStat(critter, STAT_ENDURANCE) * 2 + 15;
+    CritterProtoData* data = critterFindStats(critter);
+    if (data == nullptr) {
+        return;
+    }
 
-    data->baseStats[STAT_MAXIMUM_HIT_POINTS] = critterGetBaseStatWithTraitModifier(critter, STAT_STRENGTH) + critterGetBaseStatWithTraitModifier(critter, STAT_ENDURANCE) * 2 + 15;
-    data->baseStats[STAT_MAXIMUM_ACTION_POINTS] = agility / 2 + 5;
-    data->baseStats[STAT_ARMOR_CLASS] = agility;
-    data->baseStats[STAT_MELEE_DAMAGE] = std::max(strength - 5, 1);
-    data->baseStats[STAT_CARRY_WEIGHT] = 25 * strength + 25;
-    data->baseStats[STAT_SEQUENCE] = 2 * perception;
-    data->baseStats[STAT_HEALING_RATE] = std::max(endurance / 3, 1);
-    data->baseStats[STAT_CRITICAL_CHANCE] = luck;
-    data->baseStats[STAT_BETTER_CRITICALS] = 0;
-    data->baseStats[STAT_RADIATION_RESISTANCE] = 2 * endurance;
-    data->baseStats[STAT_POISON_RESISTANCE] = 5 * endurance;
+    int* baseStats = data->baseStats;
+    // Keep the raw SPECIAL values and saturate derived fields to their storage range.
+    baseStats[STAT_MAXIMUM_HIT_POINTS] = saturateStatValue(maxHp);
+    baseStats[STAT_MAXIMUM_ACTION_POINTS] = agility / 2 + 5;
+    baseStats[STAT_ARMOR_CLASS] = agility;
+    baseStats[STAT_MELEE_DAMAGE] = static_cast<int>(std::max<std::int64_t>(strength - 5, 1));
+    baseStats[STAT_CARRY_WEIGHT] = saturateStatValue(25 * strength + 25);
+    baseStats[STAT_SEQUENCE] = saturateStatValue(2 * perception);
+    baseStats[STAT_HEALING_RATE] = static_cast<int>(std::max<std::int64_t>(endurance / 3, 1));
+    baseStats[STAT_CRITICAL_CHANCE] = luck;
+    baseStats[STAT_BETTER_CRITICALS] = 0;
+    baseStats[STAT_RADIATION_RESISTANCE] = saturateStatValue(2 * endurance);
+    baseStats[STAT_POISON_RESISTANCE] = saturateStatValue(5 * endurance);
 }
 
 // 0x4AF854
-char* statGetName(int stat)
+char* statGetName(Stat stat)
 {
     return statIsValid(stat) ? gStatDescriptions[stat].name : nullptr;
 }
 
 // 0x4AF898
-char* statGetDescription(int stat)
+char* statGetDescription(Stat stat)
 {
     return statIsValid(stat) ? gStatDescriptions[stat].description : nullptr;
 }
@@ -686,13 +1103,13 @@ char* statGetValueDescription(int value)
 }
 
 // 0x4AF8FC
-int pcGetStat(int pcStat, Object* subject)
+int pcGetStat(PcStat pcStat, Object* subject)
 {
     return pcStatIsValid(pcStat) ? pcStatRow(subject)[pcStat] : 0;
 }
 
 // 0x4AF910
-int pcSetStat(int pcStat, int value, Object* subject)
+int pcSetStat(PcStat pcStat, int value, Object* subject)
 {
     int result;
 
@@ -704,7 +1121,8 @@ int pcSetStat(int pcStat, int value, Object* subject)
         return -2;
     }
 
-    if (value > gPcStatDescriptions[pcStat].maximumValue) {
+    int maximumValue = pcStat == PC_STAT_LEVEL ? pcGetMaxLevel() : gPcStatDescriptions[pcStat].maximumValue;
+    if (value > maximumValue) {
         return -3;
     }
 
@@ -739,31 +1157,53 @@ int pcSetStat(int pcStat, int value, Object* subject)
 // character screen, which is the same thing only for slot 0: an extra levelling
 // up would have been awarded points computed from the HOST's INT and Skilled/
 // Gifted, into the HOST's row.
+static int skillPointsPerLevelModifiers[kMaxPlayerActors];
+static int levelsPerPerk[kMaxPlayerActors];
+
+static int levelRateSlot(Object* player)
+{
+    return std::clamp(playerActorSlotOf(player), 0, kMaxPlayerActors - 1);
+}
+
+void pcSetSkillPointsPerLevelModifier(Object* player, int value)
+{
+    skillPointsPerLevelModifiers[levelRateSlot(player)] = std::clamp(value, -100, 100);
+}
+
+void pcSetLevelsPerPerk(Object* player, int value)
+{
+    levelsPerPerk[levelRateSlot(player)] = value;
+}
+
+void pcLevelRatesReset()
+{
+    std::fill(std::begin(skillPointsPerLevelModifiers), std::end(skillPointsPerLevelModifiers), 0);
+    std::fill(std::begin(levelsPerPerk), std::end(levelsPerPerk), 0);
+}
+
 bool pcLevelUpApply(int fromLevel, int toLevel, Object* subject)
 {
     Object* earner = subject != nullptr ? subject : gDude;
     bool freePerk = false;
 
     for (int nextLevel = fromLevel + 1; nextLevel <= toLevel; nextLevel++) {
-        int sp = pcGetStat(PC_STAT_UNSPENT_SKILL_POINTS, earner);
-        sp += 5;
-        sp += critterGetBaseStatWithTraitModifier(earner, STAT_INTELLIGENCE) * 2;
+        std::int64_t sp = pcGetStat(PC_STAT_UNSPENT_SKILL_POINTS, earner);
+        sp += 5 + skillPointsPerLevelModifiers[levelRateSlot(earner)];
+        sp += critterGetAdjustedBaseStat(earner, STAT_INTELLIGENCE) * 2;
         sp += perkGetRank(earner, PERK_EDUCATED) * 2;
-        sp += traitIsSelected(TRAIT_SKILLED, earner) * 5;
-        if (traitIsSelected(TRAIT_GIFTED, earner)) {
+        sp += traitIsSelectedAndActive(TRAIT_SKILLED, earner) * 5;
+        if (traitIsSelectedAndActive(TRAIT_GIFTED, earner)) {
             sp -= 5;
             if (sp < 0) {
                 sp = 0;
             }
         }
-        if (sp > 99) {
-            sp = 99;
-        }
+        sp = std::clamp<std::int64_t>(sp, 0, 99);
 
-        pcSetStat(PC_STAT_UNSPENT_SKILL_POINTS, sp, earner);
+        pcSetStat(PC_STAT_UNSPENT_SKILL_POINTS, static_cast<int>(sp), earner);
 
         int selectedPerksCount = 0;
-        for (int perk = 0; perk < PERK_COUNT; perk++) {
+        for (Perk perk = PERK_FIRST; perk < PERK_COUNT; perk++) {
             if (perkGetRank(earner, perk) != 0) {
                 selectedPerksCount += 1;
                 if (selectedPerksCount >= 37) {
@@ -774,11 +1214,16 @@ bool pcLevelUpApply(int fromLevel, int toLevel, Object* subject)
 
         if (selectedPerksCount < 37) {
             int progression = 3;
-            if (traitIsSelected(TRAIT_SKILLED, earner)) {
+            if (traitIsSelectedAndActive(TRAIT_SKILLED, earner)) {
                 progression += 1;
             }
 
-            if (nextLevel % progression == 0) {
+            const int changed = levelsPerPerk[levelRateSlot(earner)];
+            if (changed > 0) {
+                progression = changed;
+            }
+
+            if (changed >= 0 && nextLevel % progression == 0) {
                 freePerk = true;
             }
         }
@@ -792,7 +1237,7 @@ bool pcLevelUpApply(int fromLevel, int toLevel, Object* subject)
 // 0x4AF980
 void pcStatsReset()
 {
-    for (int pcStat = 0; pcStat < PC_STAT_COUNT; pcStat++) {
+    for (PcStat pcStat = PC_STAT_FIRST; pcStat < PC_STAT_COUNT; pcStat++) {
         gPcStatValues[pcStat] = gPcStatDescriptions[pcStat].defaultValue;
     }
 
@@ -892,6 +1337,63 @@ int pcPlayerActorRowRead(File* stream, int slot)
     return fileReadInt32List(stream, row, PC_STAT_COUNT);
 }
 
+static void pcExperienceTableInit()
+{
+    xpTable[0] = 0;
+    xpTableThresholds = 0;
+
+    char* value;
+    if (!configGetString(&gContentConfig, CONTENT_CONFIG_STATS_SECTION, "xp_table", &value) || value[0] == '\0') {
+        return;
+    }
+
+    std::string_view remaining(value);
+
+    while (!remaining.empty() && xpTableThresholds < PC_LEVEL_MAX - 1) {
+        size_t comma = remaining.find(',');
+        std::string_view token = comma == std::string_view::npos
+            ? remaining
+            : remaining.substr(0, comma);
+
+        int xp;
+        if (pcExperienceTableParseToken(token, &xp)) {
+            xpTableThresholds++;
+            xpTable[xpTableThresholds] = xp;
+        }
+
+        if (comma == std::string_view::npos) {
+            break;
+        }
+
+        remaining.remove_prefix(comma + 1);
+    }
+}
+
+static int pcGetMaxLevel()
+{
+    if (xpTableThresholds == 0) {
+        return PC_LEVEL_MAX;
+    }
+
+    return xpTableThresholds + 1;
+}
+
+static int pcGetLevelForExperience(int xp)
+{
+    int level = 1;
+    int maxLevel = pcGetMaxLevel();
+    while (level < maxLevel) {
+        int nextLevelXp = pcGetExperienceForLevel(level + 1);
+        if (nextLevelXp == -1 || xp < nextLevelXp) {
+            break;
+        }
+
+        level++;
+    }
+
+    return level;
+}
+
 // Returns experience to reach next level.
 //
 // 0x4AF9A0
@@ -905,34 +1407,38 @@ int pcGetExperienceForNextLevel(Object* subject)
 // 0x4AF9A8
 int pcGetExperienceForLevel(int level)
 {
-    if (level >= PC_LEVEL_MAX) {
+    if (level < 1 || level > pcGetMaxLevel()) {
         return -1;
     }
 
-    int v1 = level / 2;
+    if (xpTableThresholds != 0) {
+        return xpTable[level - 1];
+    }
+
+    int halfLevel = level / 2;
     if ((level & 1) != 0) {
-        return 1000 * v1 * level;
+        return 1000 * halfLevel * level;
     } else {
-        return 1000 * v1 * (level - 1);
+        return 1000 * halfLevel * (level - 1);
     }
 }
 
 // 0x4AF9F4
-char* pcStatGetName(int pcStat)
+char* pcStatGetName(PcStat pcStat)
 {
-    return pcStat >= 0 && pcStat < PC_STAT_COUNT ? gPcStatDescriptions[pcStat].name : nullptr;
+    return pcStatIsValid(pcStat) ? gPcStatDescriptions[pcStat].name : nullptr;
 }
 
 // 0x4AFA14
-char* pcStatGetDescription(int pcStat)
+char* pcStatGetDescription(PcStat pcStat)
 {
-    return pcStat >= 0 && pcStat < PC_STAT_COUNT ? gPcStatDescriptions[pcStat].description : nullptr;
+    return pcStatIsValid(pcStat) ? gPcStatDescriptions[pcStat].description : nullptr;
 }
 
 // 0x4AFA34
-int statGetFrmId(int stat)
+SkillDexFrmId statGetFrmId(Stat stat)
 {
-    return statIsValid(stat) ? gStatDescriptions[stat].frmId : 0;
+    return statIsValid(stat) ? gStatDescriptions[stat].frmId : SkillDexFrameId::Invalid;
 }
 
 // Roll D10 against specified stat.
@@ -949,7 +1455,7 @@ int statGetFrmId(int stat)
 // `NULL` if you're not interested in this value.
 //
 // 0x4AFA78
-int statRoll(Object* critter, int stat, int modifier, int* howMuch)
+Roll statRoll(Object* critter, Stat stat, int modifier, int* howMuch)
 {
     int value = critterGetStat(critter, stat) + modifier;
     int chance = randomBetween(PRIMARY_STAT_MIN, PRIMARY_STAT_MAX);
@@ -959,10 +1465,16 @@ int statRoll(Object* critter, int stat, int modifier, int* howMuch)
     }
 
     if (chance <= value) {
-        return ROLL_SUCCESS;
+        return Roll::Success;
     }
 
-    return ROLL_FAILURE;
+    return Roll::Failure;
+}
+
+static std::int64_t pcGetHitPointsPerLevel(Object* critter)
+{
+    return critterGetAdjustedBaseStat(critter, STAT_ENDURANCE) / 2 + 2
+        + static_cast<std::int64_t>(perkGetRank(critter, PERK_LIFEGIVER)) * perkGetLifegiverBonus();
 }
 
 // 0x4AFAA8
@@ -1063,7 +1575,7 @@ int pcPartyXpAward(int xp, Object* earner, const char* what, PartyXpShare* share
 }
 
 // 0x4AFAB8
-int pcAddExperienceWithOptions(int xp, bool a2, int* xpGained, Object* subject)
+int pcAddExperienceWithOptions(int xp, bool doParty, int* xpGained, Object* subject)
 {
     // Resolve ONCE, up front. Everything below that used to read gDude reads this
     // instead, and the row it indexes must be the same actor's — an earner whose
@@ -1094,7 +1606,7 @@ int pcAddExperienceWithOptions(int xp, bool a2, int* xpGained, Object* subject)
     // "current acting player", not host. Slot 0 is the stable host identity.
     bool isHost = playerActorSlotOf(earner) == 0;
 
-    while (row[PC_STAT_LEVEL] < PC_LEVEL_MAX) {
+    while (row[PC_STAT_LEVEL] < pcGetMaxLevel()) {
         if (newXp < pcGetExperienceForNextLevel(earner)) {
             break;
         }
@@ -1156,14 +1668,8 @@ int pcAddExperienceWithOptions(int xp, bool a2, int* xpGained, Object* subject)
                 presenter()->sfxPlay("levelup");
             }
 
-            // NOTE: Uninline.
-            int endurance = critterGetBaseStatWithTraitModifier(earner, STAT_ENDURANCE);
-
-            int hpPerLevel = endurance / 2 + 2;
-            hpPerLevel += perkGetRank(earner, PERK_LIFEGIVER) * 4;
-
             int bonusHp = critterGetBonusStat(earner, STAT_MAXIMUM_HIT_POINTS);
-            critterSetBonusStat(earner, STAT_MAXIMUM_HIT_POINTS, bonusHp + hpPerLevel);
+            critterSetBonusStat(earner, STAT_MAXIMUM_HIT_POINTS, saturateStatValue(bonusHp + pcGetHitPointsPerLevel(earner)));
 
             // A downed player levels with the party (pcPartyXpRecipients) and keeps
             // the higher maximum, but a corpse is not healed: hit points on a body
@@ -1172,15 +1678,15 @@ int pcAddExperienceWithOptions(int xp, bool a2, int* xpGained, Object* subject)
             // them up.
             int maxHpAfter = critterGetStat(earner, STAT_MAXIMUM_HIT_POINTS);
             if (!critterIsDead(earner)) {
-                critterAdjustHitPoints(earner, maxHpAfter - maxHpBefore);
+                critterAdjustHitPoints(earner, static_cast<std::int64_t>(maxHpAfter) - maxHpBefore);
             }
 
             if (isHost) {
                 presenter()->hudHitPoints(false);
 
                 // SFALL: Update unarmed attack after leveling up.
-                int leftItemAction;
-                int rightItemAction;
+                InterfaceItemAction leftItemAction;
+                InterfaceItemAction rightItemAction;
                 interfaceGetItemActions(&leftItemAction, &rightItemAction);
                 presenter()->hudItems(false, leftItemAction, rightItemAction);
             }
@@ -1188,7 +1694,7 @@ int pcAddExperienceWithOptions(int xp, bool a2, int* xpGained, Object* subject)
             // Companions follow the HOST's level only. They are one shared party
             // (MP_PROPOSAL Ch 14), so letting each player's level-up advance them
             // would compound their growth by the player count.
-            if (a2 && isHost) {
+            if (doParty && isHost && partyMemberEngineLevelUpEnabled()) {
                 _partyMemberIncLevels();
             }
         }
@@ -1217,12 +1723,7 @@ int pcSetExperience(int xp, Object* subject)
     int oldLevel = row[PC_STAT_LEVEL];
     row[PC_STAT_EXPERIENCE] = xp;
 
-    int level = 1;
-    do {
-        level += 1;
-    } while (xp >= pcGetExperienceForLevel(level) && level < PC_LEVEL_MAX);
-
-    int newLevel = level - 1;
+    int newLevel = pcGetLevelForExperience(xp);
 
     pcSetStat(PC_STAT_LEVEL, newLevel, earner);
 
@@ -1233,18 +1734,12 @@ int pcSetExperience(int xp, Object* subject)
     bool isHost = playerActorSlotOf(earner) == 0;
     dudeDisableState(DUDE_STATE_LEVEL_UP_AVAILABLE, earner);
 
-    // NOTE: Uninline.
-    int endurance = critterGetBaseStatWithTraitModifier(earner, STAT_ENDURANCE);
-
-    int hpPerLevel = endurance / 2 + 2;
-    hpPerLevel += perkGetRank(earner, PERK_LIFEGIVER) * 4;
-
-    int deltaHp = (oldLevel - newLevel) * hpPerLevel;
-    critterAdjustHitPoints(earner, -deltaHp);
+    const std::int64_t deltaHp = (newLevel - oldLevel) * pcGetHitPointsPerLevel(earner);
+    critterAdjustHitPoints(earner, deltaHp);
 
     int bonusHp = critterGetBonusStat(earner, STAT_MAXIMUM_HIT_POINTS);
 
-    critterSetBonusStat(earner, STAT_MAXIMUM_HIT_POINTS, bonusHp - deltaHp);
+    critterSetBonusStat(earner, STAT_MAXIMUM_HIT_POINTS, saturateStatValue(bonusHp + deltaHp));
 
     if (isHost) {
         presenter()->hudHitPoints(false);

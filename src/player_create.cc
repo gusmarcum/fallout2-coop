@@ -8,6 +8,7 @@
 #include "object.h"
 #include "perk.h"
 #include "proto.h"
+#include "sfall_perks.h"
 #include "server_players.h"
 #include "skill.h"
 #include "stat.h"
@@ -148,7 +149,7 @@ int playerCreateApply(int slot, const PlayerCreateSpec* spec)
     }
 
     Proto* proto = nullptr;
-    if (protoGetProto(actor->pid, &proto) == -1 || proto == nullptr) {
+    if (protoGetProto(ProtoId(actor), &proto) == -1 || proto == nullptr) {
         return -1;
     }
 
@@ -160,6 +161,7 @@ int playerCreateApply(int slot, const PlayerCreateSpec* spec)
     protoCritterDataResetStats(&(proto->critter.data));
     protoCritterDataResetSkills(&(proto->critter.data));
     perkPlayerActorClearRanksSlot(slot);
+    sfallPerksPlayerRowClear(slot);
 
     pcSetStat(PC_STAT_LEVEL, 1, actor);
     pcSetStat(PC_STAT_EXPERIENCE, 0, actor);
@@ -176,10 +178,10 @@ int playerCreateApply(int slot, const PlayerCreateSpec* spec)
     // requested 1 became 0, was rejected outright, and left the reset default 5.
     // Establishing this character's own traits first makes the subtraction the
     // vanilla one the character editor performs.
-    traitsSetSelected(spec->traits[0], spec->traits[1], actor);
+    traitsSetSelected(static_cast<Trait>(spec->traits[0]), static_cast<Trait>(spec->traits[1]), actor);
 
     for (int i = 0; i < kSpecialCount; i++) {
-        int stat = STAT_STRENGTH + i;
+        Stat stat = static_cast<Stat>(STAT_STRENGTH + i);
         int rc = critterSetBaseStat(actor, stat, spec->special[i]);
         if (rc != 0) {
             // ⚠ Never let this pass quietly: the stat keeps whatever the reset left
@@ -203,9 +205,9 @@ int playerCreateApply(int slot, const PlayerCreateSpec* spec)
 
     // Tags take the subject explicitly, so they land on this actor's row rather
     // than the host's globals.
-    int tagged[NUM_TAGGED_SKILLS];
+    Skill tagged[NUM_TAGGED_SKILLS];
     for (int i = 0; i < NUM_TAGGED_SKILLS; i++) {
-        tagged[i] = spec->tagged[i];
+        tagged[i] = static_cast<Skill>(spec->tagged[i]);
     }
     skillsSetTagged(tagged, NUM_TAGGED_SKILLS, actor);
 
@@ -235,7 +237,7 @@ int playerCreateApply(int slot, const PlayerCreateSpec* spec)
         // downstream is how a silently-ignored write gets blessed.
         fprintf(stderr, "[create] slot=%d SPECIAL:", slot);
         for (int i = 0; i < kSpecialCount; i++) {
-            fprintf(stderr, " %d", critterGetStat(actor, STAT_STRENGTH + i));
+            fprintf(stderr, " %d", critterGetStat(actor, static_cast<Stat>(STAT_STRENGTH + i)));
         }
         fprintf(stderr, " maxhp=%d hp=%d gender=%d age=%d fid=0x%X\n",
             critterGetStat(actor, STAT_MAXIMUM_HIT_POINTS), critterGetHitPoints(actor),

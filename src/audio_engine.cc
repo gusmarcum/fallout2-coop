@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <memory>
 #include <mutex>
 
 #include <SDL.h>
@@ -12,33 +13,40 @@
 
 namespace fallout {
 
-// ►► 8 WAS THE SILENCE. This is the mixer's whole slot pool — music, the ambient
-// bed, speech and EVERY sound effect come out of it — and gameSoundInit already
-// asks soundInit for 24, so the engine was the narrower half of its own contract.
-// Vanilla combat never noticed: it is strictly one animation at a time, so four
-// concurrent effects (SOUND_EFFECTS_MAX_COUNT) was more headroom than it could
-// use. Our paced presentation is not sequential — a turn boundary with a dozen
-// hostiles fires their cues together — and the pool ran dry mid-burst, at which
-// point soundEffectLoad returns nullptr and the NEXT effect is simply not played.
-// That is the "the gunshot had no sound" report: nothing failed loudly, an actor
-// just went quiet. 24 matches what soundInit is told; the array holds descriptors
-// only (each buffer's samples are malloc'd on create and freed on release), so the
-// cost of the raise is a few hundred bytes and a longer walk in the mix callback.
-#define AUDIO_ENGINE_SOUND_BUFFERS 24
+static constexpr int kAudioEngineTargetSampleRate = 44100;
 
 struct AudioEngineSoundBuffer {
-    bool active;
-    unsigned int size;
-    int bitsPerSample;
-    int channels;
-    int rate;
-    void* data;
-    int volume;
-    bool playing;
-    bool looping;
-    unsigned int pos;
-    SDL_AudioStream* stream;
+    bool active = false;
+    unsigned int size = 0;
+    int bitsPerSample = 0;
+    int channels = 0;
+    int rate = 0;
+    void* data = nullptr;
+    int volume = 0;
+    bool playing = false;
+    bool looping = false;
+    unsigned int pos = 0;
+    SDL_AudioStream* stream = nullptr;
     std::recursive_mutex mutex;
+
+    AudioEngineSoundBuffer() = default;
+
+    ~AudioEngineSoundBuffer()
+    {
+        if (active) {
+            if (data) {
+                free(data);
+                data = nullptr;
+            }
+            if (stream) {
+                SDL_FreeAudioStream(stream);
+                stream = nullptr;
+            }
+        }
+    }
+
+    AudioEngineSoundBuffer(const AudioEngineSoundBuffer&) = delete;
+    AudioEngineSoundBuffer& operator=(const AudioEngineSoundBuffer&) = delete;
 };
 
 extern bool gProgramIsActive;
@@ -48,7 +56,8 @@ static void audioEngineMixin(void* userData, Uint8* stream, int length);
 
 static SDL_AudioSpec gAudioEngineSpec;
 static SDL_AudioDeviceID gAudioEngineDeviceId = -1;
-static AudioEngineSoundBuffer gAudioEngineSoundBuffers[AUDIO_ENGINE_SOUND_BUFFERS];
+static std::unique_ptr<AudioEngineSoundBuffer[]> gAudioEngineSoundBuffers;
+static int audioEngineSoundBufferCount = 0;
 
 static bool audioEngineIsInitialized()
 {
@@ -57,7 +66,7 @@ static bool audioEngineIsInitialized()
 
 static bool soundBufferIsValid(int soundBufferIndex)
 {
-    return soundBufferIndex >= 0 && soundBufferIndex < AUDIO_ENGINE_SOUND_BUFFERS;
+    return soundBufferIndex >= 0 && soundBufferIndex < audioEngineSoundBufferCount;
 }
 
 static void audioEngineMixin(void* userData, Uint8* stream, int length)
@@ -79,7 +88,7 @@ static void audioEngineMixin(void* userData, Uint8* stream, int length)
         return;
     }
 
-    for (int index = 0; index < AUDIO_ENGINE_SOUND_BUFFERS; index++) {
+    for (int index = 0; index < audioEngineSoundBufferCount; index++) {
         AudioEngineSoundBuffer* soundBuffer = &(gAudioEngineSoundBuffers[index]);
         std::lock_guard<std::recursive_mutex> lock(soundBuffer->mutex);
 
@@ -128,10 +137,20 @@ const char* audioEngineInitError()
     return gAudioEngineInitError[0] != '\0' ? gAudioEngineInitError : nullptr;
 }
 
-bool audioEngineInit()
+bool audioEngineInit(int soundBufferCount)
 {
+    if (soundBufferCount <= 0) {
+        return false;
+    }
+
+    // Buffers must exist before the device starts calling the mixer.
+    gAudioEngineSoundBuffers = std::make_unique<AudioEngineSoundBuffer[]>(soundBufferCount);
+    audioEngineSoundBufferCount = soundBufferCount;
+
     SDL_AudioSpec desiredSpec;
-    desiredSpec.freq = 22050;
+    // Request 44.1 kHz output so 44.1 kHz ACM music can play without being
+    // downsampled by the mixer on the common path.
+    desiredSpec.freq = kAudioEngineTargetSampleRate;
     desiredSpec.format = AUDIO_S16;
     desiredSpec.channels = 2;
     desiredSpec.samples = 1024;
@@ -143,8 +162,14 @@ bool audioEngineInit()
     // anywhere. That is the "client has no audio at all" report. Test the
     // real failure value, then try the other SDL audio drivers before giving
     // up, and keep the reason so the viewer can show it on screen.
+    // ANY_CHANGE is upstream's other fix here: it also lets SDL substitute a
+    // different CHANNEL count, which the mixer downstream does not expect.
+    int allowedChanges = SDL_AUDIO_ALLOW_FREQUENCY_CHANGE
+        | SDL_AUDIO_ALLOW_FORMAT_CHANGE
+        | SDL_AUDIO_ALLOW_SAMPLES_CHANGE;
+
     gAudioEngineInitError[0] = '\0';
-    gAudioEngineDeviceId = SDL_OpenAudioDevice(nullptr, 0, &desiredSpec, &gAudioEngineSpec, SDL_AUDIO_ALLOW_ANY_CHANGE);
+    gAudioEngineDeviceId = SDL_OpenAudioDevice(nullptr, 0, &desiredSpec, &gAudioEngineSpec, allowedChanges);
     if (gAudioEngineDeviceId == 0) {
         const char* firstDriver = SDL_GetCurrentAudioDriver();
         snprintf(gAudioEngineInitError, sizeof(gAudioEngineInitError), "%s: %s",
@@ -161,7 +186,7 @@ bool audioEngineInit()
             if (SDL_AudioInit(driver) != 0) {
                 continue;
             }
-            gAudioEngineDeviceId = SDL_OpenAudioDevice(nullptr, 0, &desiredSpec, &gAudioEngineSpec, SDL_AUDIO_ALLOW_ANY_CHANGE);
+            gAudioEngineDeviceId = SDL_OpenAudioDevice(nullptr, 0, &desiredSpec, &gAudioEngineSpec, allowedChanges);
             if (gAudioEngineDeviceId != 0) {
                 debugPrint("audioEngineInit: recovered with the %s driver\n", driver);
                 fprintf(stderr, "audioEngineInit: recovered with the %s driver\n", driver);
@@ -170,6 +195,14 @@ bool audioEngineInit()
             }
         }
         if (gAudioEngineDeviceId == 0) {
+            // And upstream's third fix, which our side missed while fixing the
+            // same bug: put the sentinel back. audioEngineIsInitialized() asks
+            // `!= -1`, so a refused device left at 0 answers YES to everything
+            // that asks afterwards, which is the shape of the original bug one
+            // caller further out.
+            gAudioEngineDeviceId = -1;
+            gAudioEngineSoundBuffers.reset();
+            audioEngineSoundBufferCount = 0;
             return false;
         }
     }
@@ -184,6 +217,9 @@ void audioEngineExit()
     if (audioEngineIsInitialized()) {
         SDL_CloseAudioDevice(gAudioEngineDeviceId);
         gAudioEngineDeviceId = -1;
+
+        gAudioEngineSoundBuffers.reset();
+        audioEngineSoundBufferCount = 0;
     }
 }
 
@@ -207,12 +243,26 @@ int audioEngineCreateSoundBuffer(unsigned int size, int bitsPerSample, int chann
         return -1;
     }
 
-    for (int index = 0; index < AUDIO_ENGINE_SOUND_BUFFERS; index++) {
+    for (int index = 0; index < audioEngineSoundBufferCount; index++) {
         AudioEngineSoundBuffer* soundBuffer = &(gAudioEngineSoundBuffers[index]);
         std::lock_guard<std::recursive_mutex> lock(soundBuffer->mutex);
 
         if (!soundBuffer->active) {
-            soundBuffer->active = true;
+            if (size == 0) {
+                return -1;
+            }
+
+            void* data = malloc(size);
+            if (data == nullptr) {
+                return -1;
+            }
+
+            SDL_AudioStream* stream = SDL_NewAudioStream(bitsPerSample == 16 ? AUDIO_S16 : AUDIO_S8, channels, rate, gAudioEngineSpec.format, gAudioEngineSpec.channels, gAudioEngineSpec.freq);
+            if (stream == nullptr) {
+                free(data);
+                return -1;
+            }
+
             soundBuffer->size = size;
             soundBuffer->bitsPerSample = bitsPerSample;
             soundBuffer->channels = channels;
@@ -221,8 +271,9 @@ int audioEngineCreateSoundBuffer(unsigned int size, int bitsPerSample, int chann
             soundBuffer->playing = false;
             soundBuffer->looping = false;
             soundBuffer->pos = 0;
-            soundBuffer->data = malloc(size);
-            soundBuffer->stream = SDL_NewAudioStream(bitsPerSample == 16 ? AUDIO_S16 : AUDIO_S8, channels, rate, gAudioEngineSpec.format, gAudioEngineSpec.channels, gAudioEngineSpec.freq);
+            soundBuffer->data = data;
+            soundBuffer->stream = stream;
+            soundBuffer->active = true;
             return index;
         }
     }
@@ -447,7 +498,7 @@ bool audioEngineSoundBufferLock(int soundBufferIndex, unsigned int writePos, uns
         return false;
     }
 
-    if (audioBytes1 == nullptr) {
+    if (audioPtr1 == nullptr || audioBytes1 == nullptr || soundBuffer->data == nullptr || soundBuffer->size == 0) {
         return false;
     }
 
@@ -461,7 +512,11 @@ bool audioEngineSoundBufferLock(int soundBufferIndex, unsigned int writePos, uns
         writeBytes = soundBuffer->size;
     }
 
-    if (writePos + writeBytes <= soundBuffer->size) {
+    if (writePos >= soundBuffer->size || writeBytes > soundBuffer->size) {
+        return false;
+    }
+
+    if (writeBytes <= soundBuffer->size - writePos) {
         *(unsigned char**)audioPtr1 = (unsigned char*)soundBuffer->data + writePos;
         *audioBytes1 = writeBytes;
 

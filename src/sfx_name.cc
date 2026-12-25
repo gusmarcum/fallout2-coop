@@ -14,13 +14,6 @@
 
 namespace fallout {
 
-// Moved here with sfxBuildSceneryName, its only user (was a file-local enum in
-// game_sound.cc).
-typedef enum SoundEffectActionType {
-    SOUND_EFFECT_ACTION_TYPE_ACTIVE,
-    SOUND_EFFECT_ACTION_TYPE_PASSIVE,
-} SoundEffectActionType;
-
 // The sfx NAME BUILDERS, split out of the client's game_sound.cc playback TU
 // ([[p5-cut-list]] tail, category C "relocate": the same H4 art lesson —
 // when the closure of a scoped facade is already core-resident, move the whole
@@ -39,21 +32,21 @@ typedef enum SoundEffectActionType {
 // clients to play (a future NetworkPresenter sfx event).
 
 // 0x518E60
-static char _snd_lookup_weapon_type[WEAPON_SOUND_EFFECT_COUNT] = {
-    'R', // Ready
-    'A', // Attack
-    'O', // Out of ammo
-    'F', // Firing
-    'H', // Hit
+static constexpr char _snd_lookup_weapon_type[] = {
+    'R', // WeaponSoundEffect::Ready
+    'A', // WeaponSoundEffect::Attack
+    'O', // WeaponSoundEffect::Out of ammo
+    'F', // WeaponSoundEffect::Firing
+    'H', // WeaponSoundEffect::Hit
 };
 
 // 0x518E65
-static char _snd_lookup_scenery_action[SCENERY_SOUND_EFFECT_COUNT] = {
-    'O', // Open
-    'C', // Close
-    'L', // Lock
-    'N', // Unlock
-    'U', // Use
+static constexpr char _snd_lookup_scenery_action[] = {
+    'O', // ScenerySoundEffect::Open
+    'C', // ScenerySoundEffect::Close
+    'L', // ScenerySoundEffect::Lock
+    'N', // ScenerySoundEffect::Unlock
+    'U', // ScenerySoundEffect::Use
 };
 
 // 0x596FB5
@@ -61,38 +54,42 @@ static char _sfx_file_name[13];
 
 // sfx_build_char_name
 // 0x451604
-char* sfxBuildCharName(Object* a1, int anim, int extra)
+char* sfxBuildCharName(Object* a1, AnimationType anim, CharacterSoundEffect soundEffect)
 {
-    char v7[13];
-    char v8;
-    char v9;
+    char artName[ART_NAME_SIZE];
+    char weaponCode;
+    char animationCode;
 
-    if (artCopyFileName(FID_TYPE(a1->fid), a1->fid & 0xFFF, v7) == -1) {
+    const FrmId frmId = FrmId(a1);
+    if (artCopyFileName(frmId, artName) == -1) {
         return nullptr;
     }
 
+    // weapon animation and character sound effect is being mishmashed together within code
+    WeaponAnimation weaponAnimation = weaponAnimationIsValid(static_cast<int>(soundEffect)) ? static_cast<WeaponAnimation>(soundEffect) : WeaponAnimation::None;
+
     if (anim == ANIM_TAKE_OUT) {
-        if (_art_get_code(anim, extra, &v8, &v9) == -1) {
+        if (_art_get_code(anim, weaponAnimation, &weaponCode, &animationCode) == -1) {
             return nullptr;
         }
     } else {
-        if (_art_get_code(anim, (a1->fid & 0xF000) >> 12, &v8, &v9) == -1) {
+        if (_art_get_code(anim, frmId.weaponAnimation(), &weaponCode, &animationCode) == -1) {
             return nullptr;
         }
     }
 
     // TODO: Check.
     if (anim == ANIM_FALL_FRONT || anim == ANIM_FALL_BACK) {
-        if (extra == CHARACTER_SOUND_EFFECT_PASS_OUT) {
-            v8 = 'Y';
-        } else if (extra == CHARACTER_SOUND_EFFECT_DIE) {
-            v8 = 'Z';
+        if (soundEffect == CharacterSoundEffect::PassOut) {
+            weaponCode = 'Y';
+        } else if (soundEffect == CharacterSoundEffect::Die) {
+            weaponCode = 'Z';
         }
-    } else if ((anim == ANIM_THROW_PUNCH || anim == ANIM_KICK_LEG) && extra == CHARACTER_SOUND_EFFECT_CONTACT) {
-        v8 = 'Z';
+    } else if ((anim == ANIM_THROW_PUNCH || anim == ANIM_KICK_LEG) && soundEffect == CharacterSoundEffect::Contact) {
+        weaponCode = 'Z';
     }
 
-    snprintf(_sfx_file_name, sizeof(_sfx_file_name), "%s%c%c", v7, v8, v9);
+    snprintf(_sfx_file_name, sizeof(_sfx_file_name), "%s%c%c", artName, weaponCode, animationCode);
     compat_strupr(_sfx_file_name);
     return _sfx_file_name;
 }
@@ -117,53 +114,46 @@ char* gameSoundBuildInterfaceName(const char* a1)
 
 // sfx_build_weapon_name
 // 0x451760
-char* sfxBuildWeaponName(int effectType, Object* weapon, int hitMode, Object* target)
+char* sfxBuildWeaponName(WeaponSoundEffect effectType, Object* weapon, HitMode hitMode, Object* target)
 {
-    int soundVariant;
-    char weaponSoundCode;
-    char effectTypeCode;
+    int soundVariant = 1;
     char materialCode;
-    Proto* proto;
+    char weaponSoundCode = weaponGetSoundId(weapon);
+    int lookupIndex = static_cast<int>(effectType);
+    char effectTypeCode = weaponSoundEffectIsValid(lookupIndex) ? _snd_lookup_weapon_type[lookupIndex] : _snd_lookup_weapon_type[0];
 
-    weaponSoundCode = weaponGetSoundId(weapon);
-    effectTypeCode = _snd_lookup_weapon_type[effectType];
-
-    if (effectType != WEAPON_SOUND_EFFECT_READY
-        && effectType != WEAPON_SOUND_EFFECT_OUT_OF_AMMO) {
+    if (effectType != WeaponSoundEffect::Ready
+        && effectType != WeaponSoundEffect::OutOfAmmo) {
         if (hitMode != HIT_MODE_LEFT_WEAPON_PRIMARY
             && hitMode != HIT_MODE_RIGHT_WEAPON_PRIMARY
             && hitMode != HIT_MODE_PUNCH) {
             soundVariant = 2;
-        } else {
-            soundVariant = 1;
         }
-    } else {
-        soundVariant = 1;
     }
 
-    int damageType = weaponGetDamageType(nullptr, weapon);
+    DamageType damageType = weaponGetDamageType(nullptr, weapon);
 
     // SFALL
     if (effectTypeCode != 'H' || target == nullptr || damageType == explosionGetDamageType() || damageType == DAMAGE_TYPE_PLASMA || damageType == DAMAGE_TYPE_EMP) {
         materialCode = 'X';
     } else {
-        const int type = FID_TYPE(target->fid);
-        int material;
-        switch (type) {
+        MaterialType material;
+        Proto* proto;
+        switch (FrmId(target).objectType()) {
         case OBJ_TYPE_ITEM:
-            protoGetProto(target->pid, &proto);
+            protoGetProto(target, &proto);
             material = proto->item.material;
             break;
         case OBJ_TYPE_SCENERY:
-            protoGetProto(target->pid, &proto);
-            material = proto->scenery.field_2C;
+            protoGetProto(target, &proto);
+            material = proto->scenery.material;
             break;
         case OBJ_TYPE_WALL:
-            protoGetProto(target->pid, &proto);
+            protoGetProto(target, &proto);
             material = proto->wall.material;
             break;
         default:
-            material = -1;
+            material = MATERIAL_TYPE_INVALID;
             break;
         }
 
@@ -194,10 +184,11 @@ char* sfxBuildWeaponName(int effectType, Object* weapon, int hitMode, Object* ta
 
 // sfx_build_scenery_name
 // 0x451898
-char* sfxBuildSceneryName(int actionType, int action, const char* name)
+char* sfxBuildSceneryName(SoundEffectActionType actionType, ScenerySoundEffect action, const char* name)
 {
-    char actionTypeCode = actionType == SOUND_EFFECT_ACTION_TYPE_PASSIVE ? 'P' : 'A';
-    char actionCode = _snd_lookup_scenery_action[action];
+    char actionTypeCode = actionType == SoundEffectActionType::Passive ? 'P' : 'A';
+    int lookupIndex = static_cast<int>(action);
+    char actionCode = scenerySoundEffectIsValid(lookupIndex) ? _snd_lookup_scenery_action[lookupIndex] : _snd_lookup_scenery_action[0];
 
     snprintf(_sfx_file_name, sizeof(_sfx_file_name), "S%c%c%4s%1d", actionTypeCode, actionCode, name, 1);
     compat_strupr(_sfx_file_name);
@@ -207,21 +198,24 @@ char* sfxBuildSceneryName(int actionType, int action, const char* name)
 
 // sfx_build_open_name
 // 0x4518D
-char* sfxBuildOpenName(Object* object, int action)
+char* sfxBuildOpenName(Object* object, ScenerySoundEffect action)
 {
-    if (FID_TYPE(object->fid) == OBJ_TYPE_SCENERY) {
+    int lookupIndex = static_cast<int>(action);
+    char actionCode = scenerySoundEffectIsValid(lookupIndex) ? _snd_lookup_scenery_action[lookupIndex] : _snd_lookup_scenery_action[0];
+
+    if (FrmId(object).objectType() == OBJ_TYPE_SCENERY) {
         char scenerySoundId;
         Proto* proto;
-        if (protoGetProto(object->pid, &proto) != -1) {
-            scenerySoundId = proto->scenery.field_34;
+        if (protoGetProto(object, &proto) != -1) {
+            scenerySoundId = proto->scenery.soundId;
         } else {
             scenerySoundId = 'A';
         }
-        snprintf(_sfx_file_name, sizeof(_sfx_file_name), "S%cDOORS%c", _snd_lookup_scenery_action[action], scenerySoundId);
+        snprintf(_sfx_file_name, sizeof(_sfx_file_name), "S%cDOORS%c", actionCode, scenerySoundId);
     } else {
         Proto* proto;
-        protoGetProto(object->pid, &proto);
-        snprintf(_sfx_file_name, sizeof(_sfx_file_name), "I%cCNTNR%c", _snd_lookup_scenery_action[action], proto->item.field_80);
+        protoGetProto(object, &proto);
+        snprintf(_sfx_file_name, sizeof(_sfx_file_name), "I%cCNTNR%c", actionCode, proto->item.soundId);
     }
     compat_strupr(_sfx_file_name);
     return _sfx_file_name;

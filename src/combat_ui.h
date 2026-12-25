@@ -1,6 +1,7 @@
 #ifndef FALLOUT_COMBAT_UI_H_
 #define FALLOUT_COMBAT_UI_H_
 
+#include "combat_defs.h"
 #include "message.h"
 #include "obj_types.h"
 
@@ -46,19 +47,19 @@ extern Object** _combat_list;
 // authoritative; they delegate the interactive tail to the combat*Client helpers
 // below (combat_ui.cc, f2_client).
 int _combat_input();
-int calledShotSelectHitLocation(Object* critter, int* hitLocation, int hitMode);
+int calledShotSelectHitLocation(Object* critter, HitLocation* hitLocation, HitMode hitMode, int attackerTile);
 
 // Client-interactive tails invoked by the core combat drivers in combat_drain.cc
 // when !serverLoopActive(). Bodies live in combat_ui.cc (f2_client); f2_server
 // stubs them (never reached — the server always drives the headless branch).
 void combatTurnRunClient();
 int combatInputClient();
-int calledShotSelectHitLocationClient(Object* critter, int* hitLocation, int hitMode);
+int calledShotSelectHitLocationClient(Object* critter, HitLocation* hitLocation, HitMode hitMode, int attackerTile);
 
 // Attack-description hit-location name lookup. Lives in combat_drain.cc (f2_core,
 // SDL-free) alongside _combat_display; still called by the called-shot chrome in
 // combat_ui.cc.
-char* hitLocationGetName(Object* critter, int hitLocation);
+char* hitLocationGetName(Object* critter, HitLocation hitLocation);
 
 // Core sim functions invoked by the moved UI. Definitions stay in combat.cc.
 void combatAttemptEnd();

@@ -46,7 +46,7 @@ namespace fallout {
 //    / hit-react                                             CALL{DEATH}                             was never built — net-new coverage)
 //   Death / corpse    (rides attack + explosion + damage)   CALL{SHOW_DEATH} -> fid/flat/NO_BLOCK   the corpse-finalize welded to the     [POC]
 //                                                            + itemDropAll(guarded, §4.3)           skipped _show_death anim callback
-//   Door slide        _obj_use_door / objectOpenClose        SET_FID/ANIMATE frames from            clientDoorAnimPlay + EVENT_DOOR_      [ ]
+//   Door slide        objectUseDoor / objectOpenClose        SET_FID/ANIMATE frames from            clientDoorAnimPlay + EVENT_DOOR_      [ ]
 //                     proto_instance.cc:1763/2090            _check_door_state                       STATE(id28) + doorState emit
 //   Weapon take-out   (in-combat wield / _action_attack)    TAKE_OUT{weaponAnimCode}                bespoke EVENT_WEAPON_TAKE_OUT(id27)   [ ]
 //    / put-away / swap
@@ -188,11 +188,11 @@ const unsigned char kPresOpLastLive = PRES_OP_MOVE_TO_OBJ;
 // class needs a wire tag — the client re-runs the callback BODY under that tag. The
 // other classes need NO tag and are handled server-side (they record nothing):
 //
-//   DROP  — state the server fast-path already applied (_obj_drop, _report_explosion,
+//   DROP  — state the server fast-path already applied (objectDrop, _report_explosion,
 //           _report_dmg, _combat_explode_scenery, _set_door_state_*, _ai_print_msg…).
 //   EXEC  — a state-bearing outcome the server must RUN at record time, currently
-//           carried by the per-action interaction fast-paths (_obj_use, _obj_pickup,
-//           _obj_use_item_on, _obj_use_skill_on, _talk_to, scriptsRequestLooting…);
+//           carried by the per-action interaction fast-paths (objectUse, objectPickup,
+//           objectUseItemOn, objectUseSkillOn, _talk_to, scriptsRequestLooting…);
 //           spec "stage 3" generalizes these off the bespoke fast-paths.
 //   LOGIC — pure gates, no presentation, no state (_is_next_to, _can_talk_to…).
 //   LOCAL — client-only HUD callbacks the server never registers (_intface_*).

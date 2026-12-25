@@ -31,27 +31,27 @@ static int gLootHighlightPrevKey = KEY_STATE_UP;
 //     kind of container: openable lockers/safes/desks/bookshelves are
 //     SCENERY_TYPE_GENERIC, not items, so the ITEM branch never sees them.
 //     Decorative clutter has no can-use flag and stays dark.
-static int lootHighlightType(Object* obj)
+static OutlineType lootHighlightType(Object* obj)
 {
     if (obj == nullptr) {
-        return 0;
+        return OUTLINE_TYPE_NONE;
     }
 
     if ((obj->flags & (OBJECT_HIDDEN | OBJECT_NO_HIGHLIGHT)) != 0) {
-        return 0;
+        return OUTLINE_TYPE_NONE;
     }
 
-    switch (FID_TYPE(obj->fid)) {
+    switch (objectTypeFromFid(obj->fid)) {
     case OBJ_TYPE_ITEM:
         return itemGetType(obj) == ITEM_TYPE_CONTAINER
             ? OUTLINE_TYPE_LOOT_CONTAINER
             : OUTLINE_TYPE_LOOT_ITEM;
     case OBJ_TYPE_CRITTER:
-        return critterIsDead(obj) ? OUTLINE_TYPE_LOOT_CORPSE : 0;
+        return critterIsDead(obj) ? OUTLINE_TYPE_LOOT_CORPSE : OUTLINE_TYPE_NONE;
     case OBJ_TYPE_SCENERY: {
         Proto* proto = nullptr;
-        if (protoGetProto(obj->pid, &proto) == -1) {
-            return 0;
+        if (protoGetProto(ProtoId(obj->pid), &proto) == -1) {
+            return OUTLINE_TYPE_NONE;
         }
         switch (proto->scenery.type) {
         case SCENERY_TYPE_DOOR:
@@ -64,11 +64,11 @@ static int lootHighlightType(Object* obj)
             // Generic scenery: openable containers (lockers/safes/desks) and
             // other usable props. Key on the same predicate the cursor uses to
             // offer a USE action so clutter without the can-use flag stays dark.
-            return _obj_action_can_use(obj) ? OUTLINE_TYPE_LOOT_CONTAINER : 0;
+            return _obj_action_can_use(obj) ? OUTLINE_TYPE_LOOT_CONTAINER : OUTLINE_TYPE_NONE;
         }
     }
     default:
-        return 0;
+        return OUTLINE_TYPE_NONE;
     }
 }
 
@@ -84,9 +84,9 @@ static bool lootHighlightSync(bool wantOn)
 
     Object* obj = objectFindFirstAtElevation(gElevation);
     while (obj != nullptr) {
-        int cur = obj->outline & OUTLINE_TYPE_MASK;
+        OutlineType cur = obj->outline & OUTLINE_TYPE_MAX;
         bool mine = (cur & OUTLINE_LOOT_MASK) != 0;
-        int want = wantOn ? lootHighlightType(obj) : 0;
+        OutlineType want = wantOn ? lootHighlightType(obj) : OUTLINE_TYPE_NONE;
 
         if (want != 0) {
             if (cur == 0) {

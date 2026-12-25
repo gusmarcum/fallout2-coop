@@ -10,6 +10,7 @@ namespace fallout {
 // carry it by const pointer without presenter.h depending on combat internals;
 // only the presenters that consume attackResult include combat_defs.h.
 struct Attack;
+struct ScriptSettingRow; // script_settings.h
 
 // One row of EVENT_PLAYER_ROSTER (MP_PROPOSAL.md Ch 5.4): which session, if any,
 // controls the player actor in a given registry slot this baseline generation.
@@ -480,7 +481,7 @@ public:
     // The `attack` carries the blast's causal envelope — the defender (critter on the
     // blast tile, may be null) + the extras[] set (ring victims) with their per-victim
     // damage/flags — so the viewer also replays each caught critter's gib/knockdown
-    // (_show_damage / _show_damage_extras), not just the cloud. The victim STATE (death
+    // (showDamage / showDamageToExtras), not just the cloud. The victim STATE (death
     // flags, corpse fid, knockback tile) still rides objectDelta; this only adds the
     // ANIMATION. PRESENTATION only. No-op here → byte-identical on every non-network path.
     virtual void explosionFx(int tile, int elevation, const Attack* attack) {}
@@ -500,7 +501,7 @@ public:
     virtual void presSeq(const unsigned char* data, int size, int opCount, int actorNetId = 0) {}
 
     // A door (or openable scenery) opened/closed on a server-driven path
-    // (proto_instance.cc _obj_use_door / objectOpenClose serverLoopActive branch).
+    // (proto_instance.cc objectUseDoor / objectOpenClose serverLoopActive branch).
     // PRESENTATION only: the open/closed STATE (OBJECT_OPEN_DOOR flag + blocking/LOS)
     // rides objectDelta, but the door's art FRAME does NOT, so without this cue the
     // door snaps between closed/open art and critters appear to warp through it. The
@@ -686,7 +687,9 @@ public:
     // to a slide), then the credits. Nothing on the server renders it, and unlike
     // the party wipe NO reload follows — the world is left standing so the players
     // can keep going, which is also what vanilla's "keep playing?" prompt offers.
-    virtual void endgame() {}
+    //
+    // [parts] is EndgamePart (endgame.h): the slides, the credits, or both.
+    virtual void endgame(int parts) {}
 
     // Who owns which player actor, re-announced after every baseline (netIds are
     // re-minted on every rebaseline, so a roster row is only valid for the
@@ -822,7 +825,7 @@ public:
     // kInteractLoot and the VIEWER independently re-judged "am I adjacent yet?" to
     // decide when to show the screen. Two judges, one question — and when they
     // disagreed (server adjacent, client not) the result was a silent deadlock the
-    // player could only answer by clicking again, which re-fired _obj_use_container
+    // player could only answer by clicking again, which re-fired objectUseContainer
     // and TOGGLED the container open/shut once per click. Addressed to the actor
     // that asked; nobody else's screen opens.
     virtual void lootGrant(int actorNetId, int containerNetId) {}
@@ -855,6 +858,9 @@ public:
     // has no unicast) and read only by that session, which holds no seat and has no
     // netId yet. Lets the client open the character creation screen only for a new name.
     virtual void accountState(int sessionId, bool known) {}
+
+    // Rules and labels a mod's scripts set (script_settings.h), for the players' own screens.
+    virtual void scriptSettings(const ScriptSettingRow* rows, int rowCount) {}
 
     // Combat HUD end-turn buttons (legacy interfaceBarEndButtons*).
     virtual void hudEndButtonsShow(bool animated) {}

@@ -21,6 +21,7 @@
 #include "client_dialog.h" // dialog viewer render (A3 — DIALOG_STREAMING_PLAN Stage 3)
 #include "client_steal.h" // viewer half of a server-owned steal session
 #include "client_trade.h" // the player-to-player trade stream
+#include "script_settings.h"
 #include "worldmap_ui.h" // wmGenData + gWorldmapStreaming/gPendingWorldmapEnter/gWorldmapStateDirty
 #include "color.h" // _colorTable — float-text styling (COMBAT_CLIENT_DESIGN.md §3.e)
 #include "combat.h" // gCombatState mirror + COMBAT_STATE_* (§3.0)
@@ -35,7 +36,7 @@
 #include "audio_engine.h"
 #include "input.h" // enqueueInputEvent / tickersAdd — viewer modal service ticker
 #include "interface.h" // combat HUD bar hooks (§3.a)
-#include "inventory.h" // _inven_reset_dude — re-anchor the inventory on a local-actor rebind
+#include "inventory.h" // inventoryResetDude — re-anchor the inventory on a local-actor rebind
 #include "inventory_ui.h" // gInventory{Left,Right}HandItem/Armor — parked-equip detach check (Slice 3b)
 #include "item.h" // critterGetWeaponForHitMode — ATTACK_RESULT reconstruct (§3.c)
 #include "dbox.h" // showDialogBox / DIALOG_BOX_* — streamed random-encounter prompt
@@ -160,7 +161,19 @@ static bool gViewerRefusalPending = false;
 
 namespace {
 
-// Wire event tags — MUST match presenter_network.cc's EventType enum.
+// Wire ints that name engine enums. An out-of-range value becomes the invalid
+// value, which the object and map setters refuse.
+MapElevation wireElevation(int value)
+{
+    return elevationIsValid(value) ? static_cast<MapElevation>(value) : ELEVATION_INVALID;
+}
+
+Rotation wireRotation(int value)
+{
+    return rotationIsValid(value) ? static_cast<Rotation>(value) : ROTATION_INVALID;
+}
+
+// Wire event tags — MUST match presenter_network.cc's WireEventType enum.
 enum : unsigned char {
     EVENT_SPAWN = 1,
     EVENT_MOVE = 2,
@@ -226,6 +239,7 @@ enum : unsigned char {
     EVENT_TRADE_END = 67, // trade over, with the line to show
     EVENT_PARTY_WIPE = 68, // everyone is dead: death screen, then the server's reload
     EVENT_ENDGAME = 69, // the game is won: ending slides + credits, no reload follows
+    EVENT_SCRIPT_SETTINGS = 71, // rules and labels set by a mod's scripts (script_settings.h)
     EVENT_ACCOUNT_STATE = 70, // reply to our pre-join account query: (sessionId, known)
 };
 
@@ -736,13 +750,13 @@ public:
     }
     bool wipePending() const { return _wipePending; }
 
-    bool takeEndgame()
+    int takeEndgame()
     {
-        bool was = _endgamePending;
-        _endgamePending = false;
-        return was;
+        int parts = _endgameParts;
+        _endgameParts = 0;
+        return parts;
     }
-    bool endgamePending() const { return _endgamePending; }
+    bool endgamePending() const { return _endgameParts != 0; }
     int accountState() const { return _accountState; }
     bool takeWorldmapHoldForLoad()
     {
@@ -1296,6 +1310,7 @@ public:
         case EVENT_PARTY_WIPE: onPartyWipe(r); break;
         case EVENT_ENDGAME: onEndgame(r); break;
         case EVENT_ACCOUNT_STATE: onAccountState(r); break;
+        case EVENT_SCRIPT_SETTINGS: onScriptSettings(r); break;
         // SNAPSHOT_BEGIN/END are pure brackets; presentation cues are cosmetic and
         // ignored headless. All are skipped whole via the event length.
         default: break;
@@ -1380,7 +1395,7 @@ private:
     {
         if (item == nullptr || pid < 0 || item->pid == pid) return;
         Proto* proto;
-        if (protoGetProto(pid, &proto) == -1) return;
+        if (protoGetProto(ProtoId(pid), &proto) == -1) return;
         item->pid = pid;
         item->fid = proto->fid;
     }
@@ -1669,7 +1684,7 @@ private:
         _tile_scroll_to(gDude->tile, 0x02);
         int x = 0;
         int y = 0;
-        tileToScreenXY(gDude->tile, &x, &y, gElevation);
+        tileToScreenXY(gDude->tile, &x, &y);
         bool inView = x >= 0 && x < screenGetWidth() && y >= 0 && y < screenGetVisibleHeight();
         if (!inView) {
             tileSetCenter(gDude->tile, TILE_SET_CENTER_REFRESH_WINDOW);
@@ -1765,7 +1780,7 @@ private:
         gInventoryLeftHandItem = nullptr;
         gInventoryRightHandItem = nullptr;
         gInventoryArmor = nullptr;
-        _inven_reset_dude();
+        inventoryResetDude();
 
         // The HUD bar reads gDude LIVE, so its source was always right — but only
         // whoever CALLS it redraws it, and the only caller is the dude-inventory
@@ -1775,7 +1790,7 @@ private:
         // makes it correct, not a later coincidence. All three self-guard on
         // gInterfaceBarWindow == -1, so this is a safe no-op before the bar exists
         // (rebinds can land during a blob apply, ahead of interface init).
-        int leftAction, rightAction;
+        InterfaceItemAction leftAction, rightAction;
         interfaceGetItemActions(&leftAction, &rightAction);
         interfaceUpdateItems(false, leftAction, rightAction);
         interfaceRenderHitPoints(false);
@@ -2195,20 +2210,20 @@ private:
         int netId = r.i32();
         int pid = r.i32();
         int tile = r.i32();
-        int elev = r.i32();
+        MapElevation elev = wireElevation(r.i32());
         int fid = r.i32();
         unsigned int flags = (unsigned int)r.i32(); // birth flags (encoder appends)
         if (netId == 0) return; // NO_SAVE transient — not addressable (§C, C2)
         Object* obj = nullptr;
-        if (objectCreateWithFidPid(&obj, fid, pid) == -1 || obj == nullptr) return;
-        // Reject a spawn whose pid does not resolve to a proto. objectCreateWithFidPid
+        if (objectCreateWithFrmIdProtoId(&obj, FrmId(fid), ProtoId(pid)) == -1 || obj == nullptr) return;
+        // Reject a spawn whose pid does not resolve to a proto. objectCreateWithFrmIdProtoId
         // returns success and stores the bad pid anyway, which would arm every
         // unchecked protoGetProto(obj->pid)-> deref downstream (the item.cc getters).
         // protoGetProto auto-loads a valid-but-unloaded proto, so this only rejects a
         // genuinely corrupt/unknown wire pid — and it is a cheap lookup hit here since
-        // objectCreateWithFidPid just resolved the same pid.
+        // objectCreateWithFrmIdProtoId just resolved the same pid.
         Proto* spawnProto = nullptr;
-        if (protoGetProto(pid, &spawnProto) == -1 || spawnProto == nullptr) {
+        if (protoGetProto(ProtoId(pid), &spawnProto) == -1 || spawnProto == nullptr) {
             objectDestroy(obj, nullptr);
             debugPrint("client_net: SPAWN rejected — pid 0x%X does not resolve\n", pid);
             return;
@@ -2227,8 +2242,8 @@ private:
         int netId = r.i32();
         int fromTile = r.i32();
         int toTile = r.i32();
-        int fromElev = r.i32();
-        int toElev = r.i32();
+        MapElevation fromElev = wireElevation(r.i32());
+        MapElevation toElev = wireElevation(r.i32());
         int durMs = r.i32(); // >0 = stepped hop, animate over ~durMs (§2)
         // run: appended after durMs. AUTHORITATIVE — the viewer must not infer the
         // walk/run cycle from durMs (that made the animation depend on server load).
@@ -2406,7 +2421,7 @@ private:
         int netId = r.i32();
         int pid = r.i32();
         int tile = r.i32();
-        int elev = r.i32();
+        MapElevation elev = wireElevation(r.i32());
         Object* obj = lookup(netId);
         if (obj == nullptr) {
             // ►► SELF-HEAL: an ITEM just appeared at a world tile and this viewer has no
@@ -2423,9 +2438,9 @@ private:
             // ITEMS ONLY, deliberately: this event is the item<->world lifecycle signal
             // (object.cc _obj_connect). A missing critter/scenery binding is a different
             // (and worse) bug — inventing a body would hide it, so trace and drop.
-            if (netId > 0 && PID_TYPE(pid) == OBJ_TYPE_ITEM) {
+            if (netId > 0 && objectTypeFromPid(pid) == OBJ_TYPE_ITEM) {
                 Object* healed = nullptr;
-                if (objectCreateWithPid(&healed, pid) == 0 && healed != nullptr) {
+                if (objectCreateWithProtoId(&healed, ProtoId(pid)) == 0 && healed != nullptr) {
                     objectSetLocation(healed, tile, elev, nullptr);
                     healed->netId = netId;
                     _net[netId] = healed;
@@ -2572,11 +2587,11 @@ private:
                 // this very handler removed it from the world. Only the pixels lied.
                 //
                 // The server does exactly this pairing at its own pickup site
-                // (proto_instance.cc _obj_pickup: _obj_disconnect(&rect) then
+                // (proto_instance.cc objectPickup: _obj_disconnect(&rect) then
                 // worldInvalidateRect). An async wire event has no frame-level
                 // repaint riding along, so it must ask for one itself.
                 Rect rect;
-                int elevation = obj->elevation;
+                MapElevation elevation = obj->elevation;
                 _obj_disconnect(obj, &rect);
                 tileWindowRefreshRect(&rect, elevation);
             }
@@ -2588,12 +2603,13 @@ private:
         int netId = r.i32();
         unsigned int mask = r.u16();
         // Field order MUST match presenter_network.cc objectDelta (bit order).
-        int fid = 0, rot = 0, hp = 0, rad = 0, poison = 0, ap = 0, results = 0;
+        int fid = 0, hp = 0, rad = 0, poison = 0, ap = 0, results = 0;
+        Rotation rot = ROTATION_NE;
         unsigned int flags = 0;
         bool hasFid = false, hasRot = false, hasFlags = false, hasHp = false;
         bool hasRad = false, hasPoison = false, hasAp = false, hasResults = false;
         if (mask & OBJECT_DELTA_FID) { fid = r.i32(); hasFid = true; }
-        if (mask & OBJECT_DELTA_ROTATION) { rot = r.i32(); hasRot = true; }
+        if (mask & OBJECT_DELTA_ROTATION) { rot = wireRotation(r.i32()); hasRot = rot != ROTATION_INVALID; }
         if (mask & OBJECT_DELTA_FLAGS) { flags = (unsigned int)r.i32(); hasFlags = true; }
         if (mask & OBJECT_DELTA_HP) { hp = r.i32(); hasHp = true; }
         if (mask & OBJECT_DELTA_RADIATION) { rad = r.i32(); hasRad = true; }
@@ -2675,7 +2691,7 @@ private:
         // replay finishes. Numeric fields are never held — hp/ap/etc. never wait on
         // pixels.
         bool held = clientViewerActive()
-            && clientCombatAnimDeferDelta(obj, hasFid, fid, hasFlags, flags, hasRot, rot);
+            && clientCombatAnimDeferDelta(obj, hasFid, fid, hasFlags, static_cast<ObjectFlags>(flags), hasRot, rot);
         if (hasFid && getenv("F2_TRACE_EVENTS") != nullptr && obj == gDude) {
             const char* path = held ? "HELD(replay)" : ((clientViewerActive() && clientAnimActiveFor(obj)) ? "DEFERRED(glide)" : "APPLIED(now)");
             fprintf(stderr, "[dude-fid] net=%d newFid=0x%x oldFid=0x%x path=%s\n", netId, fid, obj->fid, path);
@@ -2728,7 +2744,7 @@ private:
         // holds them, and objectSetFrame validates frame < art frameCount (fails safe vs
         // the frame-index-render gotcha). A critter's frame stays owned by its own local
         // animation (the fid/pose path above), so it is deliberately not forced here.
-        if (hasFrame && PID_TYPE(obj->pid) != OBJ_TYPE_CRITTER && obj->frame != frame) {
+        if (hasFrame && objectTypeFromPid(obj->pid) != OBJ_TYPE_CRITTER && obj->frame != frame) {
             // A DOOR's frame carries its slide: the vault-style doors move by art
             // offsets (61 px for vdoorf), and a bare objectSetFrame leaves the sprite
             // where the OLD frame's offsets put it. The elevator ride closes the elevator
@@ -2737,8 +2753,8 @@ private:
             // the sprite as the animation would have. Other scenery keeps vanilla's bare
             // frame set — op_anim(1010) sets frames without offsets in vanilla too.
             Proto* proto = nullptr;
-            bool isDoor = PID_TYPE(obj->pid) == OBJ_TYPE_SCENERY
-                && protoGetProto(obj->pid, &proto) != -1
+            bool isDoor = objectTypeFromPid(obj->pid) == OBJ_TYPE_SCENERY
+                && protoGetProto(obj, &proto) != -1
                 && proto->scenery.type == SCENERY_TYPE_DOOR;
             Rect rect;
             int rc = isDoor ? objectSetFrameWithArtOffsets(obj, frame, &rect)
@@ -2782,8 +2798,8 @@ private:
         // delta: the later window opens empty, while Take All still succeeds because
         // the server inventory was correct. Removal remains lifetime-safe below by
         // unlinking now and deferring the actual free while combat replay is busy.
-        bool plainContainer = obj != gDude && PID_TYPE(obj->pid) != OBJ_TYPE_CRITTER;
-        bool deadCritter = obj != gDude && PID_TYPE(obj->pid) == OBJ_TYPE_CRITTER
+        bool plainContainer = obj != gDude && objectTypeFromPid(obj->pid) != OBJ_TYPE_CRITTER;
+        bool deadCritter = obj != gDude && objectTypeFromPid(obj->pid) == OBJ_TYPE_CRITTER
             && (critterIsDead(obj)
                 || (hasResults && (results & DAM_DEAD) != 0)
                 || (hasHp && hp <= 0));
@@ -2818,7 +2834,7 @@ private:
             // held weapons were plain items in the list: the screens hide a critter's
             // equipped gear by those flags (equipmentDetach), and the mirror had none.
             // Containers and corpses carry no equipped gear, so nothing changes there.
-            const unsigned int kEquip = OBJECT_IN_ANY_HAND | OBJECT_WORN;
+            const ObjectFlags kEquip = OBJECT_IN_ANY_HAND | OBJECT_WORN;
             for (int i = 0; i < origLen; i++) {
                 if (inv->items[i].item != nullptr) {
                     inv->items[i].item->flags &= ~kEquip;
@@ -2827,7 +2843,7 @@ private:
             for (const WireItem& wi : invItems) {
                 if (wi.pid < 0) continue;
                 int qty = wi.quantity > 0 ? wi.quantity : 1;
-                unsigned int equip = wi.flags & kEquip;
+                ObjectFlags equip = static_cast<ObjectFlags>(wi.flags) & kEquip;
                 int m = -1;
                 for (int i = 0; i < origLen; i++) {
                     if (!claimed[i] && inv->items[i].item != nullptr
@@ -2843,7 +2859,7 @@ private:
                     applyWireItemAmmo(inv->items[m].item, wi.ammoQuantity, wi.ammoTypePid);
                 } else {
                     Object* item = nullptr;
-                    if (objectCreateWithPid(&item, wi.pid) == 0 && item != nullptr) {
+                    if (objectCreateWithProtoId(&item, ProtoId(wi.pid)) == 0 && item != nullptr) {
                         _obj_disconnect(item, nullptr); // inventory-only, not in the world
                         item->flags |= equip;
                         applyWireItemAmmo(item, wi.ammoQuantity, wi.ammoTypePid);
@@ -2903,6 +2919,18 @@ private:
             // weapon the mirror is missing entirely, exact ammo, and items the server
             // removed — none affect the attack animation.)
             Inventory* inv = &obj->data.inventory;
+            if (getenv("F2_TRACE_EVENTS") != nullptr) {
+                for (int i = 0; i < inv->length; i++) {
+                    const Object* had = inv->items[i].item;
+                    fprintf(stderr, "[inv-had] net=%d item=%d pid=%d x%d flags=0x%X\n", obj->netId,
+                        had != nullptr ? had->netId : 0, had != nullptr ? had->pid : -1,
+                        inv->items[i].quantity, had != nullptr ? static_cast<unsigned int>(had->flags) : 0);
+                }
+                for (const WireItem& wi : invItems) {
+                    fprintf(stderr, "[inv-got] net=%d item=%d pid=%d x%d flags=0x%X\n", obj->netId,
+                        wi.netId, wi.pid, wi.quantity, static_cast<unsigned int>(wi.flags));
+                }
+            }
             for (int i = 0; i < inv->length; i++) {
                 if (inv->items[i].item != nullptr) {
                     inv->items[i].item->flags &= ~(OBJECT_IN_ANY_HAND | OBJECT_WORN);
@@ -2910,21 +2938,37 @@ private:
             }
             for (const WireItem& wi : invItems) {
                 if (wi.pid < 0) continue;
-                unsigned int equip = wi.flags & (OBJECT_IN_ANY_HAND | OBJECT_WORN);
+                ObjectFlags equip = static_cast<ObjectFlags>(wi.flags) & (OBJECT_IN_ANY_HAND | OBJECT_WORN);
                 // Apply ammo to the matching item even when it is not equipped — a
                 // remote critter's carried spare weapon can change ammo too. (This
                 // branch never frees: no recreate, just scalar writes on items the
                 // mirror already holds, plus the one addition below.)
-                bool held = false;
-                for (int i = 0; i < inv->length; i++) {
-                    if (inv->items[i].item != nullptr && inv->items[i].item->pid == wi.pid) {
-                        if (equip != 0) inv->items[i].item->flags |= equip;
-                        applyWireItemAmmo(inv->items[i].item, wi.ammoQuantity, wi.ammoTypePid);
-                        held = true;
-                        break;
+                //
+                // By the item's own number first. By kind alone, somebody with three pistols
+                // in the pack and a fourth in hand had the three marked as the ones in hand.
+                // Kind is for an item the mirror has under another number, and never takes
+                // one that another entry of this list is about.
+                int found = -1;
+                for (int i = 0; i < inv->length && found == -1; i++) {
+                    const Object* have = inv->items[i].item;
+                    if (have != nullptr && have->pid == wi.pid && wi.netId > 0 && have->netId == wi.netId) {
+                        found = i;
+                        inv->items[i].quantity = wi.quantity > 0 ? wi.quantity : 1;
                     }
                 }
-                if (held) continue;
+                for (int i = 0; i < inv->length && found == -1; i++) {
+                    const Object* have = inv->items[i].item;
+                    if (have != nullptr && have->pid == wi.pid
+                        && std::none_of(invItems.begin(), invItems.end(),
+                            [have](const WireItem& other) { return other.netId > 0 && other.netId == have->netId; })) {
+                        found = i;
+                    }
+                }
+                if (found != -1) {
+                    inv->items[found].item->flags |= equip;
+                    applyWireItemAmmo(inv->items[found].item, wi.ammoQuantity, wi.ammoTypePid);
+                    continue;
+                }
                 // ►► A STACK THE MIRROR NEVER HAD: a weapon the critter took off the ground
                 // in the fight (GitHub issue 13, follow-up). It was left out as "acceptable
                 // v1", and it was not: the viewer drew the critter bare-handed while it
@@ -2935,10 +2979,11 @@ private:
                 // rebuilding does not apply; the dead-corpse path above makes items the
                 // same way.
                 Object* item = nullptr;
-                if (objectCreateWithPid(&item, wi.pid) == 0 && item != nullptr) {
+                if (objectCreateWithProtoId(&item, ProtoId(wi.pid)) == 0 && item != nullptr) {
                     _obj_disconnect(item, nullptr); // inventory-only, not in the world
                     item->flags |= equip;
                     applyWireItemAmmo(item, wi.ammoQuantity, wi.ammoTypePid);
+                    adoptItemNetId(item, wi.netId); // or nobody could name it (to steal it, say)
                     mirrorInventoryAppend(obj, item, wi.quantity > 0 ? wi.quantity : 1);
                 }
             }
@@ -2993,7 +3038,7 @@ private:
             // are claimed back below and nothing is duplicated.
             bool stealVictim = clientViewerActive() && gViewerStealTargetNetId != 0
                 && obj->netId == gViewerStealTargetNetId;
-            std::vector<unsigned int> wasEquipped(origLen, 0);
+            std::vector<ObjectFlags> wasEquipped(origLen, OBJECT_NONE);
             for (int i = 0; i < origLen; i++) {
                 if (inv->items[i].item != nullptr) {
                     wasEquipped[i] = inv->items[i].item->flags & (OBJECT_IN_ANY_HAND | OBJECT_WORN);
@@ -3013,7 +3058,7 @@ private:
             std::vector<char> claimed(origLen, 0);
             for (const WireItem& wi : invItems) {
                 if (wi.pid < 0) continue;
-                unsigned int equip = wi.flags & (OBJECT_IN_ANY_HAND | OBJECT_WORN);
+                ObjectFlags equip = static_cast<ObjectFlags>(wi.flags) & (OBJECT_IN_ANY_HAND | OBJECT_WORN);
                 int qty = wi.quantity > 0 ? wi.quantity : 1;
                 int m = matchInventorySlot(inv, origLen, claimed, wi.netId, wi.pid);
                 if (m >= 0) {
@@ -3030,7 +3075,7 @@ private:
                     adoptItemNetId(inv->items[m].item, wi.netId);
                 } else {
                     Object* item = nullptr;
-                    if (objectCreateWithPid(&item, wi.pid) == 0 && item != nullptr) {
+                    if (objectCreateWithProtoId(&item, ProtoId(wi.pid)) == 0 && item != nullptr) {
                         _obj_disconnect(item, nullptr); // inventory-only, not in the world
                         item->flags |= equip;
                         applyWireItemAmmo(item, wi.ammoQuantity, wi.ammoTypePid);
@@ -3102,7 +3147,7 @@ private:
             // preserving the current attack-mode cycle position. Do NOT touch gDude->fid —
             // the character sprite is server-authoritative (a local equip anim is Slice 3,
             // server-driven).
-            int leftAction, rightAction;
+            InterfaceItemAction leftAction, rightAction;
             interfaceGetItemActions(&leftAction, &rightAction);
             interfaceUpdateItems(false, leftAction, rightAction);
             if (getenv("F2_TRACE_EVENTS") != nullptr) {
@@ -3181,7 +3226,7 @@ private:
             // every subsequent results delta for an already-dead body.
             bool wasDead = (obj->data.critter.combat.results & DAM_DEAD) != 0;
             bool nowDead = (results & DAM_DEAD) != 0;
-            obj->data.critter.combat.results = results;
+            obj->data.critter.combat.results = static_cast<Dam>(results);
             if (nowDead && !wasDead && clientViewerActive()) {
                 presEndGlideFor(obj);
             }
@@ -3379,8 +3424,8 @@ private:
         _pendingDudeTick = 0;
         _dudeApDeferring = false;
         combatViewerSetTurnObject(nullptr); // the world it pointed into is gone
-        gCombatState &= ~(COMBAT_STATE_0x01 | COMBAT_STATE_0x02);
-        gCombatState |= COMBAT_STATE_0x02;
+        gCombatState &= ~(COMBAT_STATE_IN_COMBAT | COMBAT_STATE_PLAYER_TURN);
+        gCombatState |= COMBAT_STATE_PLAYER_TURN;
         interfaceBarEndButtonsHide(false);
         interfaceRenderActionPoints(0, 0);
         interfaceBarRefresh();
@@ -3447,16 +3492,16 @@ private:
                 if (obj == nullptr) {
                     continue;
                 }
-                objectSetLocation(obj, pos.tile, pos.elevation, nullptr);
-                objectSetRotation(obj, pos.rotation, nullptr);
+                objectSetLocation(obj, pos.tile, wireElevation(pos.elevation), nullptr);
+                objectSetRotation(obj, wireRotation(pos.rotation), nullptr);
                 if (obj == gDude && pos.elevation != gElevation) {
-                    mapSetElevation(pos.elevation);
+                    mapSetElevation(wireElevation(pos.elevation));
                     tileSetCenter(pos.tile, TILE_SET_CENTER_REFRESH_WINDOW);
                 }
             }
             // 0x01 = in combat; 0x02 (free to act) stays clear until our TURN_START.
-            gCombatState |= COMBAT_STATE_0x01;
-            gCombatState &= ~COMBAT_STATE_0x02;
+            gCombatState |= COMBAT_STATE_IN_COMBAT;
+            gCombatState &= ~COMBAT_STATE_PLAYER_TURN;
             // Cursor is owned entirely by the frame loop's combat-busy latch — do NOT
             // set the watch cursor here. A player-initiated fight (cstart) opens on the
             // DUDE's own turn, so combatBusy is false from the first frame; a watch set
@@ -3487,8 +3532,8 @@ private:
         setInCombat(false);
         _myTurn = false;
         if (clientViewerActive()) {
-            gCombatState &= ~(COMBAT_STATE_0x01 | COMBAT_STATE_0x02);
-            gCombatState |= COMBAT_STATE_0x02;
+            gCombatState &= ~(COMBAT_STATE_IN_COMBAT | COMBAT_STATE_PLAYER_TURN);
+            gCombatState |= COMBAT_STATE_PLAYER_TURN;
         }
         if (clientViewerActive()) {
             if (!wasInCombat) {
@@ -3516,8 +3561,8 @@ private:
         setInCombat(false);
         _myTurn = false;
         // Vanilla resting state (mirror of _combat_over): 0x01 clear, 0x02 set.
-        gCombatState &= ~(COMBAT_STATE_0x01 | COMBAT_STATE_0x02);
-        gCombatState |= COMBAT_STATE_0x02;
+        gCombatState &= ~(COMBAT_STATE_IN_COMBAT | COMBAT_STATE_PLAYER_TURN);
+        gCombatState |= COMBAT_STATE_PLAYER_TURN;
         // Doors slide shut over the buttons (vanilla), THEN the AP bar goes unlit —
         // not red (red is the in-combat not-your-turn state, §3.a).
         interfaceBarEndButtonsHide(true);
@@ -3585,14 +3630,14 @@ private:
         if (_myTurn && !wasMyTurn) {
             debugPrint("client_net: turn start, this player's turn (%d action points)\n", ap);
         }
-        gCombatState |= COMBAT_STATE_0x01;
+        gCombatState |= COMBAT_STATE_IN_COMBAT;
         // Whose turn it is, for the armor class stat: a critter's unspent action points
         // count toward it except on its own turn (GitHub issue 24). Set before the bar
         // is redrawn below, which draws that counter.
         combatViewerSetTurnObject(lookup(netId));
         interfaceBarEndButtonsShow(true); // idempotent: animates only the first reveal
         if (_myTurn) {
-            gCombatState |= COMBAT_STATE_0x02; // free to act
+            gCombatState |= COMBAT_STATE_PLAYER_TURN; // free to act
             // Mirror the bonus-move budget into the real engine global (§3.0) so the
             // AP dots draw the green bonus-move dots and game_mouse's in-combat path
             // preview reads the right move budget. Derived state only — the viewer
@@ -3623,7 +3668,7 @@ private:
             interfaceRenderActionPoints(ap, freeMove);
             interfaceBarEndButtonsRenderGreenLights();
         } else {
-            gCombatState &= ~COMBAT_STATE_0x02; // another actor's turn
+            gCombatState &= ~COMBAT_STATE_PLAYER_TURN; // another actor's turn
             // The Bonus Move budget is this player's, for this player's turn: what was
             // left of it goes when the turn does, as in the original.
             _combat_free_move = 0;
@@ -3791,7 +3836,7 @@ private:
             switch (op) {
             case PRES_OP_SEQ_BEGIN: {
                 int flags = r.i32();
-                if (execute) reg_anim_begin(flags);
+                if (execute) reg_anim_begin(static_cast<AnimationRequestOptions>(flags));
                 break;
             }
             case PRES_OP_SEQ_END:
@@ -3806,14 +3851,14 @@ private:
                 int handle = r.i32();
                 int fid = r.i32();
                 int tile = r.i32();
-                int elev = r.i32();
+                MapElevation elev = wireElevation(r.i32());
                 int flags = r.i32();
-                int rotation = r.i32(); // stream v2: the transient's facing (else 0 = "up")
+                Rotation rotation = wireRotation(r.i32()); // stream v2: the transient's facing (else 0 = "up")
                 int adoptNetId = r.i32(); // stream v4: real netId to ALSO map onto this transient
                 (void)flags; // transients are always born hidden+NO_SAVE below
                 auto spawnTransient = [&]() -> Object* {
                     Object* obj = nullptr;
-                    if (objectCreateWithFidPid(&obj, fid, -1) == 0 && obj != nullptr) {
+                    if (objectCreateWithFrmIdProtoId(&obj, FrmId(fid), ProtoId(-1)) == 0 && obj != nullptr) {
                         _seqTransients++;
                         objectHide(obj, nullptr); // born hidden — the ANIMATE/MOVE ops reveal it
                         obj->flags |= OBJECT_NO_SAVE;
@@ -3902,11 +3947,12 @@ private:
                 int delay = r.i32();
                 if (execute) {
                     Object* o = resolveSeqRef(ref, handles);
-                    if (o != nullptr) {
-                        if (op == PRES_OP_ANIMATE) animationRegisterAnimate(o, anim, delay);
-                        else if (op == PRES_OP_ANIMATE_REV) animationRegisterAnimateReversed(o, anim, delay);
-                        else if (op == PRES_OP_ANIMATE_FOREVER) animationRegisterAnimateForever(o, anim, delay);
-                        else animationRegisterAnimateAndHide(o, anim, delay);
+                    if (o != nullptr && animationTypeIsValid(anim)) {
+                        AnimationType animType = static_cast<AnimationType>(anim);
+                        if (op == PRES_OP_ANIMATE) animationRegisterAnimate(o, animType, delay);
+                        else if (op == PRES_OP_ANIMATE_REV) animationRegisterAnimateReversed(o, animType, delay);
+                        else if (op == PRES_OP_ANIMATE_FOREVER) animationRegisterAnimateForever(o, animType, delay);
+                        else animationRegisterAnimateAndHide(o, animType, delay);
                     }
                 } else {
                     reserveSeqRef(ref);
@@ -3921,7 +3967,7 @@ private:
             }
             case PRES_OP_SET_FID: {
                 int ref = r.i32(); int fid = r.i32(); int delay = r.i32();
-                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o) animationRegisterSetFid(o, fid, delay); }
+                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o) animationRegisterSetFrmId(o, FrmId(fid), delay); }
                 else reserveSeqRef(ref);
                 break;
             }
@@ -3933,19 +3979,19 @@ private:
             }
             case PRES_OP_UNSET_FLAG: {
                 int ref = r.i32(); int flag = r.i32(); int delay = r.i32();
-                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o) animationRegisterUnsetFlag(o, flag, delay); }
+                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o) animationRegisterUnsetFlag(o, static_cast<ObjectFlags>(flag), delay); }
                 else reserveSeqRef(ref);
                 break;
             }
             case PRES_OP_MOVE_STRAIGHT: {
                 int ref = r.i32(); int tile = r.i32(); int elev = r.i32(); int anim = r.i32(); int delay = r.i32();
-                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o) animationRegisterMoveToTileStraight(o, tile, elev, anim, delay); }
+                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o && animationTypeIsValid(anim)) animationRegisterMoveToTileStraight(o, tile, wireElevation(elev), static_cast<AnimationType>(anim), delay); }
                 else reserveSeqRef(ref);
                 break;
             }
             case PRES_OP_MOVE_STRAIGHT_WAIT: {
                 int ref = r.i32(); int tile = r.i32(); int elev = r.i32(); int anim = r.i32(); int delay = r.i32();
-                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o) animationRegisterMoveToTileStraightAndWaitForComplete(o, tile, elev, anim, delay); }
+                if (execute) { Object* o = resolveSeqRef(ref, handles); if (o && animationTypeIsValid(anim)) animationRegisterMoveToTileStraightAndWaitForComplete(o, tile, wireElevation(elev), static_cast<AnimationType>(anim), delay); }
                 else reserveSeqRef(ref);
                 break;
             }
@@ -3964,7 +4010,7 @@ private:
                         // Fuel the replayed walk with the server's PRE-walk AP: the real engine
                         // charges AP per step (animation.cc:2117) and the mover's LOCAL AP is
                         // stale/drained, so without this the walk dies after ~1 tile and snaps.
-                        if (preWalkAp >= 0 && FID_TYPE(o->fid) == OBJ_TYPE_CRITTER) {
+                        if (preWalkAp >= 0 && objectTypeFromFid(o->fid) == OBJ_TYPE_CRITTER) {
                             o->data.critter.combat.ap = preWalkAp;
                         }
                         // Walk to the tile the server's walk ACTUALLY reached (the held
@@ -3991,8 +4037,8 @@ private:
                         // heldTile is logged for the same reason: heldTile=-1 means walkTile is
                         // the recorded INTENT dest, so a dist far above ap is the other cause.
                         int walkRc = (anim == ANIM_RUNNING)
-                            ? animationRegisterRunToTile(o, walkTile, elev, ap, delay)
-                            : animationRegisterMoveToTile(o, walkTile, elev, ap, delay);
+                            ? animationRegisterRunToTile(o, walkTile, wireElevation(elev), ap, delay)
+                            : animationRegisterMoveToTile(o, walkTile, wireElevation(elev), ap, delay);
                         if (getenv("F2_TRACE_EVENTS") != nullptr) {
                             fprintf(stderr, "[cmove-play] net=%d curTile=%d destTile=%d walkTile=%d dist=%d anim=%d ap=%d preAp=%d heldTile=%d rc=%d\n",
                                 o->netId, o->tile, tile, walkTile, tileDistanceBetween(o->tile, walkTile), anim, ap, preWalkAp, heldTile, walkRc);
@@ -4013,7 +4059,7 @@ private:
                 if (execute) {
                     Object* o = resolveSeqRef(ref, handles);
                     Object* target = resolveSeqRef(targetRef, handles);
-                    if (o && preWalkAp >= 0 && FID_TYPE(o->fid) == OBJ_TYPE_CRITTER) {
+                    if (o && preWalkAp >= 0 && objectTypeFromFid(o->fid) == OBJ_TYPE_CRITTER) {
                         o->data.critter.combat.ap = preWalkAp;
                     }
                     // Prefer the held authoritative END tile (where the server's walk stopped
@@ -4074,8 +4120,8 @@ private:
                         fprintf(stderr, "[ctakeout] net=%d code=%d fid=0x%x resolved=%d\n",
                             o ? o->netId : -1, code, o ? o->fid : 0, o != nullptr ? 1 : 0);
                     }
-                    if (o) {
-                        animationRegisterTakeOutWeapon(o, code, delay);
+                    if (o && weaponAnimationIsValid(code)) {
+                        animationRegisterTakeOutWeapon(o, static_cast<WeaponAnimation>(code), delay);
                         // Mark the drawing critter Active so (1) the pump HOLDS the following
                         // attack until the draw finishes (else the attack's reg_anim cancels
                         // the take-out mid-draw → the wield is never seen), and (2) the held
@@ -4094,7 +4140,7 @@ private:
             }
             case PRES_OP_PING: {
                 int flags = r.i32(); int delay = r.i32();
-                if (execute) animationRegisterPing(flags, delay);
+                if (execute) animationRegisterPing(static_cast<AnimationRequestOptions>(flags), delay);
                 break;
             }
             case PRES_OP_CALL: {
@@ -4217,7 +4263,8 @@ private:
         Attack attack;
         memset(&attack, 0, sizeof(attack));
         attack.attacker = attacker;
-        attack.hitMode = pa.hitMode;
+        HitMode hitMode = hitModeIsValid(pa.hitMode) ? static_cast<HitMode>(pa.hitMode) : HIT_MODE_PUNCH;
+        attack.hitMode = hitMode;
         // Weapon comes from the mirrored inventory by hit mode. This is authoritative
         // because onObjectDelta applies OBJECT_DELTA_INVENTORY — an AI critter that
         // equips/switches its weapon mid-fight updates the mirror, so a ranged NPC
@@ -4230,12 +4277,12 @@ private:
         // lazily recreate it in the mirror (CREATE-ONLY, never free — so the in-flight-
         // replay double-free hazard the equip-flags path avoids stays untouched) and
         // seat it in the firing hand so _action_attack's inventory re-resolve finds it.
-        Object* weapon = critterGetWeaponForHitMode(attacker, pa.hitMode);
+        Object* weapon = critterGetWeaponForHitMode(attacker, hitMode);
         if (pa.weaponPid < 0) {
             weapon = nullptr; // authoritative unarmed
         } else if (weapon == nullptr || weapon->pid != pa.weaponPid) {
-            int handFlag = 0;
-            switch (pa.hitMode) {
+            ObjectFlags handFlag = OBJECT_NONE;
+            switch (hitMode) {
             case HIT_MODE_LEFT_WEAPON_PRIMARY:
             case HIT_MODE_LEFT_WEAPON_SECONDARY:
             case HIT_MODE_LEFT_WEAPON_RELOAD:
@@ -4260,9 +4307,9 @@ private:
                 }
             }
             // Not in the mirror at all → recreate it (the gDude-reconcile idiom).
-            if (found == nullptr && handFlag != 0) {
+            if (found == nullptr && handFlag != OBJECT_NONE) {
                 Object* item = nullptr;
-                if (objectCreateWithPid(&item, pa.weaponPid) == 0 && item != nullptr) {
+                if (objectCreateWithProtoId(&item, ProtoId(pa.weaponPid)) == 0 && item != nullptr) {
                     _obj_disconnect(item, nullptr); // inventory-only, not in the world
                     itemAdd(attacker, item, 1);
                     if (pa.weaponNetId != 0) {
@@ -4272,7 +4319,7 @@ private:
                     found = item;
                 }
             }
-            if (found != nullptr && handFlag != 0) {
+            if (found != nullptr && handFlag != OBJECT_NONE) {
                 // Seat it in the firing hand so critterGetWeaponForHitMode /
                 // _action_attack resolve it. Free that hand on any other item first.
                 for (int i = 0; i < attacker->data.inventory.length; i++) {
@@ -4287,13 +4334,15 @@ private:
         }
         attack.weapon = weapon;
         attack.attackerDamage = pa.attackerDamage;
-        attack.attackerFlags = pa.attackerFlags;
+        attack.attackerFlags = static_cast<Dam>(pa.attackerFlags);
         attack.defender = defender;
         attack.tile = defender->tile;
-        attack.defenderHitLocation = pa.defenderHitLocation;
+        attack.defenderHitLocation = hitLocationIsValid(pa.defenderHitLocation)
+            ? static_cast<HitLocation>(pa.defenderHitLocation)
+            : HIT_LOCATION_UNCALLED;
         attack.defenderDamage = pa.defenderDamage;
-        attack.defenderFlags = pa.defenderFlags;
-        // Compact out unmapped extras (a null Object* would crash _show_damage_extras,
+        attack.defenderFlags = static_cast<Dam>(pa.defenderFlags);
+        // Compact out unmapped extras (a null Object* would crash showDamageToExtras,
         // which dereferences obj->fid). Keep damage/flags aligned to survivors.
         attack.extrasLength = 0;
         for (int i = 0; i < pa.extraCount; i++) {
@@ -4304,7 +4353,7 @@ private:
             int j = attack.extrasLength;
             attack.extras[j] = extra;
             attack.extrasDamage[j] = pa.extraDamage[i];
-            attack.extrasFlags[j] = pa.extraFlags[i];
+            attack.extrasFlags[j] = static_cast<Dam>(pa.extraFlags[i]);
             attack.extrasLength = j + 1;
         }
 
@@ -4316,7 +4365,7 @@ private:
                 pa.attackerNetId, pa.hitMode,
                 attack.weapon != nullptr ? attack.weapon->pid : -1,
                 attack.weapon != nullptr ? attack.weapon->fid : 0,
-                weaponGetAnimationForHitMode(attack.weapon, pa.hitMode));
+                weaponGetAnimationForHitMode(attack.weapon, hitMode));
         }
         clientCombatAnimPlay(&attack);
 
@@ -4630,15 +4679,40 @@ private:
     // the combat presentation has finished showing whatever killed Horrigan.
     void onEndgame(Reader& r)
     {
-        (void)r;
+        int parts = r.i32();
         if (!clientViewerActive()) return;
-        _endgamePending = true;
+        _endgameParts |= parts;
     }
 
     // Reply to the pre-join `account <name>` query (main.cc). Deliberately NOT gated on
     // clientViewerActive: it is asked on a throwaway connection before the viewer
     // exists, which is the whole point. Tagged with the asking session; anyone else's
     // answer is ignored.
+    void onScriptSettings(Reader& r)
+    {
+        const int rowCount = (int)r.u16();
+        int applied = 0;
+        for (int i = 0; i < rowCount; i++) {
+            ScriptSettingRow row = {};
+            row.kind = static_cast<ScriptSetting>(r.u8());
+            row.a = r.i32();
+            row.b = r.i32();
+            row.value = r.i32();
+            const std::string text = r.str();
+            if (r.overflow()) {
+                break;
+            }
+            if (clientViewerActive()) {
+                row.text = text.c_str();
+                scriptSettingApply(row);
+                applied++;
+            }
+        }
+        if (getenv("F2_TRACE_EVENTS") != nullptr) {
+            fprintf(stderr, "[setting] applied %d of %d\n", applied, rowCount);
+        }
+    }
+
     void onAccountState(Reader& r)
     {
         int sessionId = r.i32();
@@ -4661,7 +4735,7 @@ private:
         // Marking seen locally too keeps the viewer's own ledger honest for anything
         // client-side that reads it; the server's copy is the authority and the one
         // that reaches the save.
-        gameMoviePlay(movie, flags);
+        gameMoviePlay(static_cast<GameMovie>(movie), static_cast<GameMovieFlags>(flags));
 
         // Release the room. FIRST ACK WINS by design (game_movie.h): whoever gets
         // here first — finished or skipped — ends it for everybody.
@@ -4871,8 +4945,8 @@ private:
         int count = (int)r.u16();
         bool changed = false;
         for (int i = 0; i < count; i++) {
-            if (r.u8() != 0 && !gameMovieIsSeen(i)) {
-                gameMovieMarkSeen(i); // bounds-guarded; monotonic (seen never clears)
+            if (r.u8() != 0 && !gameMovieIsSeen(static_cast<GameMovie>(i))) {
+                gameMovieMarkSeen(static_cast<GameMovie>(i)); // bounds-guarded; monotonic (seen never clears)
                 changed = true;
             }
         }
@@ -4915,7 +4989,10 @@ private:
         _musicRetryAtMs = 0;
         _musicFailNoticed = false;
 
-        _gsound_background_play_level_music(name.c_str(), fadeIn);
+        bool knownMode = fadeIn >= static_cast<int>(GameSoundReadLimitMode::LoadNoPlay)
+            && fadeIn <= static_cast<int>(GameSoundReadLimitMode::LimitAfter);
+        _gsound_background_play_level_music(name.c_str(),
+            knownMode ? static_cast<GameSoundReadLimitMode>(fadeIn) : GameSoundReadLimitMode::LimitAfter);
     }
 
     void onMusicStop(Reader& r)
@@ -5070,7 +5147,7 @@ private:
         windowDebugDump("audit");
         objectDebugDumpFloating("audit");
         for (Object* o = objectFindFirst(); o != nullptr; o = objectFindNext()) {
-            if (PID_TYPE(o->pid) != OBJ_TYPE_CRITTER) {
+            if (objectTypeFromPid(o->pid) != OBJ_TYPE_CRITTER) {
                 continue;
             }
             bool playerArt = false;
@@ -5227,7 +5304,8 @@ private:
         wmGenData.isWalking = walking;
         wmGenData.walkDistance = walkDist;
         wmGenData.carFuel = r.i32();
-        wmGenData.currentAreaId = r.i32();
+        int areaId = r.i32();
+        wmGenData.currentAreaId = cityIsValid(areaId) ? static_cast<City>(areaId) : CITY_INVALID;
         wmGenData.isInCar = r.u8() != 0;
         int visitedState = r.i32();
         unsigned int entranceMask = (unsigned int)r.i32();
@@ -5240,7 +5318,9 @@ private:
         // of server state, not local progress.
         if (wmGenData.currentAreaId != -1) {
             CityInfo* city = &(wmAreaInfoList[wmGenData.currentAreaId]);
-            city->visitedState = visitedState;
+            if (visitedStateIsValid(visitedState)) {
+                city->visitedState = static_cast<VisitedState>(visitedState);
+            }
             int count = city->entrancesLength;
             if (count > 32) {
                 count = 32;
@@ -5275,8 +5355,14 @@ private:
             unsigned int mask = (unsigned int)r.i32();
             if (r.overflow()) return;
             CityInfo* city = &(wmAreaInfoList[i]);
-            city->state = state;
-            city->visitedState = visited;
+            if (state == CITY_STATE_UNKNOWN || state == CITY_STATE_KNOWN) {
+                city->state = static_cast<CityState>(state);
+            }
+            // Sent as one byte; VisitedState::Invisible is negative.
+            int visitedState = static_cast<signed char>(visited);
+            if (visitedStateIsValid(visitedState)) {
+                city->visitedState = static_cast<VisitedState>(visitedState);
+            }
             int entrances = city->entrancesLength;
             if (entrances > 32) entrances = 32;
             for (int e = 0; e < entrances; e++) {
@@ -5304,7 +5390,10 @@ private:
             TileInfo* tile = &(wmTileInfoList[tileIndex]);
             for (int column = 0; column < SUBTILE_GRID_HEIGHT; column++) {
                 for (int row = 0; row < SUBTILE_GRID_WIDTH; row++, i++) {
-                    tile->subtiles[column][row].state = r.u8();
+                    int state = r.u8();
+                    if (state <= SUBTILE_STATE_VISITED) {
+                        tile->subtiles[column][row].state = static_cast<SubtileState>(state);
+                    }
                 }
             }
         }
@@ -5350,7 +5439,7 @@ public:
         if (_musicRetryAtMs != 0 && now < _musicRetryAtMs) return;
         _musicRetryAtMs = now + 10000;
         std::string track = want; // backgroundSoundLoad rewrites the buffer `last` points into
-        int rc = _gsound_background_play_level_music(track.c_str(), 12);
+        int rc = _gsound_background_play_level_music(track.c_str(), GameSoundReadLimitMode::LimitAfter);
         debugPrint("client-viewer: music watchdog restarted '%s' rc=%d\n", track.c_str(), rc);
         // A failed restart is logged, not shown. The restart often fails once while a
         // join or a map load still has the mixer starved, and the watchdog tries again
@@ -5393,7 +5482,7 @@ private:
     std::string _promptTitle;
     std::string _promptBody;
     bool _wipePending = false; // EVENT_PARTY_WIPE, consumed by the main loop
-    bool _endgamePending = false; // EVENT_ENDGAME, consumed by the main loop
+    int _endgameParts = 0; // EVENT_ENDGAME, consumed by the main loop
     int _accountState = kAccountUnanswered; // EVENT_ACCOUNT_STATE, read by the pre-join query
     bool _holdForLoad = false; // worldmap ended with a map load pending: hold on black (bugs/021)
     bool _muteOldWorld = false; // drop sfx/floats of the map we left until the new one is applied
@@ -5497,6 +5586,9 @@ public:
                 // rather than misparse every frame after this point.
                 debugPrint("client_net: wire version %u != %u (server and viewer must ship together)\n",
                     version, kWireVersion);
+                fprintf(stderr, "client-viewer: this server runs a different release of the co-op (%u, this game is %u)."
+                                " Everyone needs the same one.\n",
+                    version, kWireVersion);
                 return false;
             }
             _mySessionId = (int)readU32(_buf.data() + _pos + 6);
@@ -5592,7 +5684,7 @@ public:
     bool takePrompt(int* promptId, std::string* title, std::string* body) { return _decoder.takePrompt(promptId, title, body); }
     bool takePartyWipe() { return _decoder.takePartyWipe(); }
     bool wipePending() const { return _decoder.wipePending(); }
-    bool takeEndgame() { return _decoder.takeEndgame(); }
+    int takeEndgame() { return _decoder.takeEndgame(); }
     bool endgamePending() const { return _decoder.endgamePending(); }
     int accountState() const { return _decoder.accountState(); }
     bool takeWorldmapHoldForLoad() { return _decoder.takeWorldmapHoldForLoad(); }
@@ -5913,9 +6005,9 @@ bool ClientConnection::wipePending() const
     return _impl->stream != nullptr && _impl->stream->wipePending();
 }
 
-bool ClientConnection::takeEndgame()
+int ClientConnection::takeEndgame()
 {
-    return _impl->stream != nullptr && _impl->stream->takeEndgame();
+    return _impl->stream != nullptr ? _impl->stream->takeEndgame() : 0;
 }
 
 bool ClientConnection::endgamePending() const
@@ -6069,7 +6161,7 @@ static void showPendingEncounterPrompt()
     dialogBoxTraceNext("wmenc");
     int rc = showDialogBox(title.c_str(), &bodyPtr, 1, 169, 116,
         _colorTable[32328], nullptr, _colorTable[32328],
-        DIALOG_BOX_LARGE | DIALOG_BOX_YES_NO);
+        DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons);
     fprintf(stderr, "[wmenc] prompt box CLOSED after %ums: rc=%d -> %s\n",
         getTicksSince(openedAt), rc, rc != 0 ? "encaccept" : "encdecline");
     gEncounterPromptActive = false;
@@ -6116,7 +6208,7 @@ static void showPendingYesNoPrompt()
     debugPrint("client-viewer: yes/no box %d OPEN: %s\n", promptId, title.c_str());
     int rc = showDialogBox(title.c_str(), bodyPtrs, lineCount, 169, 116,
         _colorTable[32328], nullptr, _colorTable[32328],
-        DIALOG_BOX_LARGE | DIALOG_BOX_YES_NO);
+        DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons);
     bool moot = gPromptClosedByServer;
     gPromptActiveId = 0;
     gPromptClosedByServer = false;

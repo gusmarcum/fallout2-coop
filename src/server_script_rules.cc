@@ -86,12 +86,12 @@ static void serverMirrorArmorGrant(int opcode, Program* program)
         // is about to hand to `owner` (and which itemAdd would refuse anyway once
         // it has an owner).
         Object* copy = nullptr;
-        if (objectCreateWithPid(&copy, item->pid) != 0 || copy == nullptr) {
+        if (objectCreateWithProtoId(&copy, ProtoId(item->pid)) != 0 || copy == nullptr) {
             fprintf(stderr, "f2_server: mirror-grant pid=%d slot=%d create FAILED\n", item->pid, slot);
             continue;
         }
 
-        // Inventory-resident, never in the world (objectCreateWithPid places it).
+        // Inventory-resident, never in the world (objectCreateWithProtoId places it).
         _obj_disconnect(copy, nullptr);
         if (itemAdd(other, copy, 1) != 0) {
             objectDestroy(copy, nullptr);

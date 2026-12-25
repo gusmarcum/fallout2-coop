@@ -34,6 +34,9 @@ unsigned int inputReplayGetIteration();
 // sticky button state when no event is due this iteration).
 bool inputReplayOverrideMouse(MouseData* data);
 
+// Whether a recorded trace is driving the mouse and keyboard.
+bool inputReplayIsReplaying();
+
 // Record hooks. No-ops unless recording.
 void inputReplayRecordMouse(const MouseData* data);
 void inputReplayRecordKey(int scancode, bool down);

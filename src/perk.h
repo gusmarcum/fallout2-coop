@@ -1,9 +1,11 @@
 #ifndef PERK_H
 #define PERK_H
 
+#include "art.h"
 #include "db.h"
 #include "obj_types.h"
 #include "perk_defs.h"
+#include "skill_defs.h"
 
 namespace fallout {
 
@@ -15,23 +17,69 @@ typedef enum PerkChoicePending {
     PERK_CHOICE_PENDING_MUTATE,
 } PerkChoicePending;
 
+enum class PerkProperty {
+    FrmId,
+    MaxRank,
+    MinLevel,
+    Stat,
+    StatModifier,
+    Param1,
+    Value1,
+    ParamMode,
+    Param2,
+    Value2,
+    Strength,
+    Perception,
+    Endurance,
+    Charisma,
+    Intelligence,
+    Agility,
+    Luck,
+};
+
 int perksInit();
 void perksReset();
 void perksExit();
 int perksLoad(File* stream);
 int perksSave(File* stream);
-int perkAdd(Object* critter, int perk);
-int perkAddForce(Object* critter, int perk);
-int perkRemove(Object* critter, int perk);
-int perkChoiceApply(Object* critter, int perk, const int* perksBackup, int* pendingChoicePtr);
-int perkGetAvailablePerks(Object* critter, int* perks);
-int perkGetRank(Object* critter, int perk);
-char* perkGetName(int perk);
-char* perkGetDescription(int perk);
-int perkGetFrmId(int perk);
-void perkAddEffect(Object* critter, int perk);
-void perkRemoveEffect(Object* critter, int perk);
-int perkGetSkillModifier(Object* critter, int skill);
+int perkAdd(Object* critter, Perk perk);
+int perkAddAtLevel(Object* critter, Perk perk, int level);
+int perkAddForce(Object* critter, Perk perk);
+int perkRemove(Object* critter, Perk perk);
+int perkGetAvailablePerks(Object* critter, int level, Perk* perks);
+int perkGetRank(Object* critter, Perk perk);
+char* perkGetName(Perk perk);
+int perkGetMaxRank(Perk perk);
+char* perkGetDescription(Perk perk);
+SkillDexFrmId perkGetFrmId(Perk perk);
+bool perkSetProperty(Perk perk, PerkProperty property, int value);
+bool perkSetName(Perk perk, const char* value);
+bool perkSetDescription(Perk perk, const char* value);
+void perkAddEffect(Object* critter, Perk perk);
+void perkRemoveEffect(Object* critter, Perk perk);
+int perkGetSkillModifier(Object* critter, Skill skill);
+int perkGetNightVisionBonus();
+int perkGetMasterTraderBonus();
+int perkGetEducatedBonus();
+int perkGetHealerMinBonus();
+int perkGetHealerMaxBonus();
+int perkGetLifegiverBonus();
+int perkGetWeaponLongRangeBonus();
+int perkGetWeaponScopeRangeBonus();
+int perkGetWeaponScopeRangePenalty();
+int perkGetWeaponAccurateBonus();
+int perkGetVaultCityInoculationsPoisonBonus();
+int perkGetVaultCityInoculationsRadBonus();
+int perkGetCautiousNatureBonus();
+int perkGetComprehensionBonus();
+int perkGetDemolitionExpertBonus();
+int perkGetLivingAnatomyBonus();
+int perkGetPyromaniacBonus();
+int perkGetStonewallPercent();
+int perkGetWeaponHandlingBonus();
+
+// Ledger H-44: commit a perk and report the follow-up choice it demands.
+int perkChoiceApply(Object* critter, int perk, const int* perksBackup, int* pendingChoicePtr, int level = -1);
 
 // Copy the host's perk ranks into every extra player actor's row. Pairs with
 // protoPlayerActorSheetsSeed — call both, or an extra gets the host's skills and
@@ -71,12 +119,6 @@ void perkOwedPickSet(Object* critter, bool owed);
 int perkPlayerActorOwedPickRowWrite(File* stream, int slot);
 int perkPlayerActorOwedPickRowRead(File* stream, int slot);
 
-// Returns true if perk is valid.
-static inline bool perkIsValid(int perk)
-{
-    return perk >= 0 && perk < PERK_COUNT;
-}
-
 // Returns true if critter has at least one rank in specified perk.
 //
 // NOTE: Most perks have only 1 rank, which means dude either have perk, or
@@ -87,7 +129,7 @@ static inline bool perkIsValid(int perk)
 // the actual value for displaying. So a macro could exist, or this very
 // function, but due to similarity to [perkGetRank] it could have been
 // collapsed by compiler.
-static inline bool perkHasRank(Object* critter, int perk)
+static inline bool perkHasRank(Object* critter, Perk perk)
 {
     return perkGetRank(critter, perk) != 0;
 }

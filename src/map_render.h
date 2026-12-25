@@ -14,7 +14,7 @@ namespace fallout {
 // include that.
 //
 // This header declares the pieces the split newly exposes:
-//  - the two elevation-refresh procs that core _map_init wires into the
+//  - the two elevation-refresh procs that core mapInit wires into the
 //    _map_scroll_refresh proc pointer by name (isoWindowRefreshRectGame/Mapper);
 //  - the two core helpers the moved isoInit calls by name (square_init /
 //    mapMakeMapsDirectory), whose definitions stay in map.cc;
@@ -23,7 +23,7 @@ namespace fallout {
 //    exposure is the mechanical stand-in for the eventual client-init hook
 //    (see CMake split task).
 
-// Refresh procs assigned to _map_scroll_refresh by core _map_init (and used as
+// Refresh procs assigned to _map_scroll_refresh by core mapInit (and used as
 // the _map_scroll_refresh initializer). Their bodies live in map_render.cc but
 // must be visible to map.cc by name.
 void isoWindowRefreshRectGame(Rect* rect);

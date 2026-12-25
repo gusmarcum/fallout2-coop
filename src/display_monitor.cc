@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include <fstream>
+#include <string>
 
 #include "art.h"
 #include "color.h"
@@ -16,6 +17,7 @@
 #include "memory.h"
 #include "msg_channel.h"
 #include "sfall_config.h"
+#include "settings.h"
 #include "svga.h"
 #include "text_font.h"
 #include "window_manager.h"
@@ -54,21 +56,21 @@ static void consoleFileExit();
 static void consoleFileAddMessage(const char* message);
 static void consoleFileFlush();
 
-// 0x51850C
+// 0x51850C disp_init
 static bool gDisplayMonitorInitialized = false;
 
 // The rectangle that display monitor occupies in the main interface window.
 //
-// 0x518510
+// 0x518510 disp_rect
 static Rect gDisplayMonitorRect;
 
-// 0x518520
+// 0x518520 dn_bid
 static int gDisplayMonitorScrollDownButton = -1;
 
-// 0x518524
+// 0x518524 up_bid
 static int gDisplayMonitorScrollUpButton = -1;
 
-// 0x56DBFC
+// 0x56DBFC display_string_buf
 static char gDisplayMonitorLines[DISPLAY_MONITOR_LINES_CAPACITY][DISPLAY_MONITOR_LINE_LENGTH];
 
 // The channel each stored line was added on, indexed in lockstep with
@@ -94,41 +96,41 @@ static unsigned char gDisplayMonitorLineChannels[DISPLAY_MONITOR_LINES_CAPACITY]
 // mean it.
 struct MessageChannelStyle {
     int r, g, b; // 0-31 each
-    int flags; // FONT_SHADOW / FONT_UNDERLINE / FONT_MONO
+    DrawTextFlags flags; // DRAW_TEXT_FLAG_SHADOWED / DRAW_TEXT_FLAG_UNDERLINED / FONT_MONO
     int font; // -1 = DISPLAY_MONITOR_FONT
 };
 
 static const MessageChannelStyle gMessageChannelStyles[kMsgChannelCount] = {
-    /* kMsgChannelDefault */ { 0, 31, 0, 0, -1 }, // vanilla green (_colorTable[992])
-    /* kMsgChannelCombat  */ { 31, 20, 0, 0, -1 }, // amber — the fight narrating itself
-    /* kMsgChannelRefusal */ { 20, 20, 20, 0, -1 }, // grey — nothing happened; recede
-    /* kMsgChannelSystem  */ { 10, 24, 31, FONT_SHADOW, -1 }, // pale blue — not the game world
-    /* kMsgChannelChat    */ { 31, 31, 31, 0, -1 }, // white — a person is talking
-    /* kMsgChannelReward  */ { 31, 31, 10, FONT_UNDERLINE, -1 }, // yellow — you gained something
+    /* kMsgChannelDefault */ { 0, 31, 0, DRAW_TEXT_FLAG_NONE, -1 }, // vanilla green (_colorTable[992])
+    /* kMsgChannelCombat  */ { 31, 20, 0, DRAW_TEXT_FLAG_NONE, -1 }, // amber — the fight narrating itself
+    /* kMsgChannelRefusal */ { 20, 20, 20, DRAW_TEXT_FLAG_NONE, -1 }, // grey — nothing happened; recede
+    /* kMsgChannelSystem  */ { 10, 24, 31, DRAW_TEXT_FLAG_SHADOWED, -1 }, // pale blue — not the game world
+    /* kMsgChannelChat    */ { 31, 31, 31, DRAW_TEXT_FLAG_NONE, -1 }, // white — a person is talking
+    /* kMsgChannelReward  */ { 31, 31, 10, DRAW_TEXT_FLAG_UNDERLINED, -1 }, // yellow — you gained something
 };
 
-// 0x56FB3C
+// 0x56FB3C disp_buf
 static unsigned char* gDisplayMonitorBackgroundFrmData;
 
-// 0x56FB40
+// 0x56FB40 max_disp
 static int _max_disp;
 
-// 0x56FB44
+// 0x56FB44 display_enabled
 static bool gDisplayMonitorEnabled;
 
-// 0x56FB48
+// 0x56FB48 disp_curr
 static int _disp_curr;
 
-// 0x56FB4C
+// 0x56FB4C intface_full_width
 static int _intface_full_width;
 
-// 0x56FB50
+// 0x56FB50 max
 static int gDisplayMonitorLinesCapacity;
 
-// 0x56FB54
+// 0x56FB54 disp_start
 static int _disp_start;
 
-// 0x56FB58
+// 0x56FB58 lastTime
 static unsigned int gDisplayMonitorLastBeepTimestamp;
 
 // Row pitch, captured from DISPLAY_MONITOR_FONT at init alongside _max_disp. Held
@@ -140,7 +142,7 @@ static int gDisplayMonitorLineHeight;
 static std::ofstream gConsoleFileStream;
 static int gConsoleFilePrintCount = 0;
 
-// 0x431610
+// 0x431610 display_init
 int displayMonitorInit()
 {
     if (!gDisplayMonitorInitialized) {
@@ -176,8 +178,7 @@ int displayMonitorInit()
                 DISPLAY_MONITOR_WIDTH);
         } else {
             FrmImage backgroundFrmImage;
-            int backgroundFid = buildFid(OBJ_TYPE_INTERFACE, 16, 0, 0, 0);
-            if (!backgroundFrmImage.lock(backgroundFid)) {
+            if (!backgroundFrmImage.lock(InterfaceFrameId::MainInterface)) {
                 internal_free(gDisplayMonitorBackgroundFrmData);
                 return -1;
             }
@@ -205,7 +206,7 @@ int displayMonitorInit()
             nullptr,
             nullptr,
             nullptr,
-            0);
+            BUTTON_FLAG_NONE);
         if (gDisplayMonitorScrollUpButton != -1) {
             buttonSetMouseCallbacks(gDisplayMonitorScrollUpButton,
                 displayMonitorScrollUpOnMouseEnter,
@@ -226,7 +227,7 @@ int displayMonitorInit()
             nullptr,
             nullptr,
             nullptr,
-            0);
+            BUTTON_FLAG_NONE);
         if (gDisplayMonitorScrollDownButton != -1) {
             buttonSetMouseCallbacks(gDisplayMonitorScrollDownButton,
                 displayMonitorScrollDownOnMouseEnter,
@@ -248,7 +249,7 @@ int displayMonitorInit()
     return 0;
 }
 
-// 0x431800
+// 0x431800 display_reset
 int displayMonitorReset()
 {
     // NOTE: Uninline.
@@ -260,7 +261,7 @@ int displayMonitorReset()
     return 0;
 }
 
-// 0x43184C
+// 0x43184C display_exit
 void displayMonitorExit()
 {
     if (gDisplayMonitorInitialized) {
@@ -272,15 +273,15 @@ void displayMonitorExit()
     }
 }
 
-// 0x43186C
-void displayMonitorAddMessage(char* str)
+// 0x43186C display_print
+void displayMonitorAddMessage(const char* str)
 {
     displayMonitorAddMessageStyled(str, kMsgChannelDefault);
 }
 
-void displayMonitorAddMessageStyled(char* str, int channel)
+void displayMonitorAddMessageStyled(const char* str, int channel)
 {
-    if (!gDisplayMonitorInitialized) {
+    if (!gDisplayMonitorInitialized || str == nullptr) {
         return;
     }
 
@@ -325,10 +326,13 @@ void displayMonitorAddMessageStyled(char* str, int channel)
         }
     }
 
+    std::string mutableMessage(str);
+    char* mutableStr = mutableMessage.data();
+
     // TODO: Refactor these two loops.
-    char* v1 = nullptr;
+    char* splitPos = nullptr;
     while (true) {
-        while (fontGetStringWidth(str) < DISPLAY_MONITOR_WIDTH - _max_disp - knobWidth) {
+        while (fontGetStringWidth(mutableStr) <= DISPLAY_MONITOR_WIDTH - _max_disp - knobWidth) {
             char* temp = gDisplayMonitorLines[_disp_start];
             int length;
             if (knob != '\0') {
@@ -339,33 +343,33 @@ void displayMonitorAddMessageStyled(char* str, int channel)
             } else {
                 length = DISPLAY_MONITOR_LINE_LENGTH - 1;
             }
-            strncpy(temp, str, length);
+            strncpy(temp, mutableStr, length);
             gDisplayMonitorLines[_disp_start][DISPLAY_MONITOR_LINE_LENGTH - 1] = '\0';
             gDisplayMonitorLineChannels[_disp_start] = style;
             _disp_start = (_disp_start + 1) % gDisplayMonitorLinesCapacity;
 
-            if (v1 == nullptr) {
+            if (splitPos == nullptr) {
                 fontSetCurrent(oldFont);
                 _disp_curr = _disp_start;
                 displayMonitorRefresh();
                 return;
             }
 
-            str = v1 + 1;
-            *v1 = ' ';
-            v1 = nullptr;
+            mutableStr = splitPos + 1;
+            *splitPos = ' ';
+            splitPos = nullptr;
         }
 
-        char* space = strrchr(str, ' ');
+        char* space = strrchr(mutableStr, ' ');
         if (space == nullptr) {
             break;
         }
 
-        if (v1 != nullptr) {
-            *v1 = ' ';
+        if (splitPos != nullptr) {
+            *splitPos = ' ';
         }
 
-        v1 = space;
+        splitPos = space;
         if (space != nullptr) {
             *space = '\0';
         }
@@ -381,7 +385,7 @@ void displayMonitorAddMessageStyled(char* str, int channel)
     } else {
         length = DISPLAY_MONITOR_LINE_LENGTH - 1;
     }
-    strncpy(temp, str, length);
+    strncpy(temp, mutableStr, length);
 
     gDisplayMonitorLines[_disp_start][DISPLAY_MONITOR_LINE_LENGTH - 1] = '\0';
     gDisplayMonitorLineChannels[_disp_start] = style;
@@ -394,7 +398,7 @@ void displayMonitorAddMessageStyled(char* str, int channel)
 
 // NOTE: Inlined.
 //
-// 0x431A2C
+// 0x431A2C display_clear
 static void display_clear()
 {
     int index;
@@ -411,7 +415,7 @@ static void display_clear()
     }
 }
 
-// 0x431A78
+// 0x431A78 display_redraw
 static void displayMonitorRefresh()
 {
     if (!gDisplayMonitorInitialized) {
@@ -446,7 +450,7 @@ static void displayMonitorRefresh()
         } else if (fontGetCurrent() != DISPLAY_MONITOR_FONT) {
             fontSetCurrent(DISPLAY_MONITOR_FONT);
         }
-        int color = _colorTable[(style.r << 10) | (style.g << 5) | style.b] | style.flags;
+        ColorWithFlags color = _colorTable[(style.r << 10) | (style.g << 5) | style.b] | style.flags;
 
         // The row PITCH stays the monitor font's line height even when a style
         // overrides the font: _max_disp was computed from it, so walking by
@@ -465,7 +469,7 @@ static void displayMonitorRefresh()
     fontSetCurrent(oldFont);
 }
 
-// 0x431B70
+// 0x431B70 display_scroll_up
 static void displayMonitorScrollUpOnMouseDown(int btn, int keyCode)
 {
     if ((gDisplayMonitorLinesCapacity + _disp_curr - 1) % gDisplayMonitorLinesCapacity != _disp_start) {
@@ -474,7 +478,7 @@ static void displayMonitorScrollUpOnMouseDown(int btn, int keyCode)
     }
 }
 
-// 0x431B9C
+// 0x431B9C display_scroll_down
 static void displayMonitorScrollDownOnMouseDown(int btn, int keyCode)
 {
     if (_disp_curr != _disp_start) {
@@ -483,25 +487,25 @@ static void displayMonitorScrollDownOnMouseDown(int btn, int keyCode)
     }
 }
 
-// 0x431BC8
+// 0x431BC8 display_arrow_up
 static void displayMonitorScrollUpOnMouseEnter(int btn, int keyCode)
 {
     gameMouseSetCursor(MOUSE_CURSOR_SMALL_ARROW_UP);
 }
 
-// 0x431BD4
+// 0x431BD4 display_arrow_down
 static void displayMonitorScrollDownOnMouseEnter(int btn, int keyCode)
 {
     gameMouseSetCursor(MOUSE_CURSOR_SMALL_ARROW_DOWN);
 }
 
-// 0x431BE0
+// 0x431BE0 display_arrow_restore
 static void displayMonitorOnMouseExit(int btn, int keyCode)
 {
     gameMouseSetCursor(MOUSE_CURSOR_ARROW);
 }
 
-// 0x431BEC
+// 0x431BEC display_disable
 void displayMonitorDisable()
 {
     if (gDisplayMonitorEnabled) {
@@ -511,7 +515,7 @@ void displayMonitorDisable()
     }
 }
 
-// 0x431C14
+// 0x431C14 display_enable
 void displayMonitorEnable()
 {
     if (!gDisplayMonitorEnabled) {
@@ -523,14 +527,9 @@ void displayMonitorEnable()
 
 static void consoleFileInit()
 {
-    char* consoleFilePath;
-    configGetString(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_CONSOLE_OUTPUT_FILE_KEY, &consoleFilePath);
-    if (consoleFilePath != nullptr && *consoleFilePath == '\0') {
-        consoleFilePath = nullptr;
-    }
-
-    if (consoleFilePath != nullptr) {
-        gConsoleFileStream.open(consoleFilePath);
+    const std::string& consolePath = settings.debug.console_output_path;
+    if (!consolePath.empty()) {
+        gConsoleFileStream.open(consolePath);
     }
 }
 

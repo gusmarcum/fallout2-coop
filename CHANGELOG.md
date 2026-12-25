@@ -4,6 +4,61 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
+## v2.0.0 (2026-12-24)
+
+The engine underneath is now the current
+[fallout2-ce/fallout2-ce](https://github.com/fallout2-ce/fallout2-ce) instead of the 2025
+Community Edition the project started from, and with it the big mods load in co-op.
+Everything v1.4.3 does is carried over. Everybody has to update: a v1.4.3 client cannot join
+a server of this version, or the other way round. The old client is dropped without a message.
+Checked with a save from v1.4.2, which loads unchanged.
+
+### Changed
+
+- **The game folder needs `ce.dat`.** The new engine keeps its own art and texts in it. It is
+  in the zip and goes next to the exe. The launchers say so when it is missing.
+- **Enemies are harder to stall.** The new engine fixes an enemy getting stuck when a large
+  animal such as a brahmin is its target. A pack of dogs that used to stand there will now
+  finish the herd and come for you.
+- **A perk that a mod's script gives belongs to the player who earned it**, shows on that
+  player's own character sheet, and is kept across a save. Before, one list was shared.
+- **A mod's always-running scripts run on the server** (sfall's global scripts), in a new
+  world as well as in a loaded one, in play and on the world map. They take the players in
+  turn, so a script that looks through your pockets looks through everybody's. One that
+  changes a player's stats stays with that player. Before, a new world never started them
+  and a loaded one ran them once.
+- **The big mods load: the Restoration Project, Fallout Et Tu and Fallout Sonora.** Two
+  automated players have been on every map they use. Nobody has played one through yet.
+- **What a mod changes in the rules reaches every player**: the skill limit, item numbers,
+  what a perk asks for, the hours of rest, names of towns and terrain. The server also reads
+  the mod's own rule file now: its experience table, damage formula, start date, first
+  clothes. Without that every mod ran by Fallout 2's rules.
+- **Skill points and perks per level are each player's own**, where a trait or a mod changes
+  them. A bonus that depends on who you are (Night Person in Et Tu) stays with the player who
+  has it.
+- An ending that goes on after the slides (Et Tu's Overseer) waits until everybody has seen
+  them, and the credits come after the last scene.
+- **A new game starts where the mod starts it** (Et Tu at Vault 13). The server launcher
+  always used the Temple of Trials.
+- Screenshots are PNG files.
+
+### Fixed
+
+- A server no longer shuts down when a mod's map holds a critter with more hit points than
+  its maximum. It says so on the console and carries on.
+- An encounter that a mod's script forces on the party takes everybody to its map. It would
+  have left them on a world map that took no clicks.
+- In a fight, the right item shows in the hand of somebody who carries several of the same
+  kind. The whole stack in the pack was taken for the one in hand.
+- "Rest until morning" wakes at the hour the clock in the Pip-Boy shows, where a mod moves it.
+- A mod's script that draws a window, plays a sound or fades the screen no longer stops the
+  server.
+- Two things on one hex could swap places in what a joining player saw, a robot lying still
+  could stand up, and something a script put in somebody's pockets could not be stolen by the
+  other players. All three match now.
+- The cursor of a client in a window stays where it was when another window is in front. It
+  jumped to the top left corner and could scroll the map.
+
 ## v1.4.3 (2026-10-14)
 
 Fixes two things v1.4.2 broke (a trap that made you dodge ten times in a row, and healing

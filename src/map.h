@@ -8,6 +8,7 @@
 #include "map_defs.h"
 #include "message.h"
 #include "platform_compat.h"
+#include "worldmap.h"
 
 namespace fallout {
 
@@ -15,9 +16,9 @@ namespace fallout {
 #define ORIGINAL_ISO_WINDOW_HEIGHT 380
 
 // TODO: Probably not needed -> replace with array?
-typedef struct TileData {
-    int field_0[SQUARE_GRID_SIZE];
-} TileData;
+struct TileData {
+    int tileFid[SQUARE_GRID_SIZE]; // contains two shortened 16 bit fids within (12 bit FrameId + 4 bit flags), lower half is floor tile fid and upper half is roof tile fid
+};
 
 typedef struct MapHeader {
     // map_ver
@@ -30,10 +31,10 @@ typedef struct MapHeader {
     int enteringTile;
 
     // map_ent_elev
-    int enteringElevation;
+    MapElevation enteringElevation;
 
     // map_ent_rot
-    int enteringRotation;
+    Rotation enteringRotation;
 
     // map_num_loc_vars
     int localVariablesCount;
@@ -42,7 +43,7 @@ typedef struct MapHeader {
     int scriptIndex;
 
     // map_flags
-    int flags;
+    MapHeaderFlags flags;
 
     // map_darkness
     int darkness;
@@ -51,7 +52,7 @@ typedef struct MapHeader {
     int globalVariablesCount;
 
     // map_number
-    int index;
+    Map index;
 
     // Time in game ticks when PC last visited this map.
     unsigned int lastVisitTime;
@@ -59,10 +60,10 @@ typedef struct MapHeader {
 } MapHeader;
 
 typedef struct MapTransition {
-    int map;
-    int elevation;
+    Map map;
+    MapElevation elevation;
     int tile;
-    int rotation;
+    Rotation rotation;
 } MapTransition;
 
 typedef void IsoWindowRefreshProc(Rect* rect);
@@ -72,7 +73,7 @@ extern int* gMapLocalVars;
 extern int* gMapGlobalVars;
 extern int gMapLocalVarsLength;
 extern int gMapGlobalVarsLength;
-extern int gElevation;
+extern MapElevation gElevation;
 
 extern MessageList gMapMessageList;
 extern MapHeader gMapHeader;
@@ -83,24 +84,24 @@ int isoInit();
 void isoReset();
 void isoExit();
 void mapVariablesFree();
-void _map_init();
-void _map_exit();
+void mapInit();
+void mapExit();
 void isoEnable();
 bool isoDisable();
 bool isoIsDisabled();
-int mapSetElevation(int elevation);
+int mapSetElevation(MapElevation elevation);
 int mapSetGlobalVar(int var, ProgramValue& value);
 int mapGetGlobalVar(int var, ProgramValue& value);
 int mapSetLocalVar(int var, ProgramValue& value);
 int mapGetLocalVar(int var, ProgramValue& value);
-int _map_malloc_local_var(int a1);
-void mapSetStart(int a1, int a2, int a3);
-char* mapGetName(int map_num, int elev);
-bool _is_map_idx_same(int map_num1, int map_num2);
-int _get_map_idx_same(int map_num1, int map_num2);
-char* mapGetCityName(int map_num);
-char* _map_get_description_idx_(int map_index);
-int mapGetCurrentMap();
+int mapAllocLocalVars(int numNewVars);
+void mapSetStart(int tile, MapElevation elevation, Rotation rotation);
+char* mapGetName(Map map_num, MapElevation elev);
+bool mapAreSameArea(Map map_num1, Map map_num2);
+int _get_map_idx_same(Map map_num1, Map map_num2);
+char* mapGetCityName(Map map_num);
+char* mapDescriptionById(Map map_index);
+Map mapGetCurrentMap();
 
 // Monotonic count of map-load ATTEMPTS (bumped at mapLoad's ENTRY, the universal
 // choke — NOT on success: a FAILED load still runs mapNewMap()/_obj_remove_all() and
@@ -119,11 +120,19 @@ int mapGetCurrentMap();
 // path), but if that changes, it must bump too.
 unsigned int mapGetLoadGeneration();
 int mapScroll(int dx, int dy);
-int mapSetEnteringLocation(int a1, int a2, int a3);
+int mapSetEnteringLocation(MapElevation elevation, int tile, Rotation rotation);
 void mapNewMap();
 int mapLoadByName(char* fileName);
-int mapLoadById(int map_index);
+int mapLoadById(Map map_index);
+const char* mapBuildPath(const char* name);
+// Resolves a VFS-relative data path (e.g. "MAPS\\ARROYO.MAP") to a writable path, creating its directory.
+// Save root is the validated mapper dev_path when set, otherwise the master patches path.
+const char* mapBuildDataSavePath(const char* relativePath);
+// Convenience wrapper around mapBuildDataSavePath for files under MAPS\, mirroring
+// mapBuildPath semantics: name is the bare filename, e.g. "ARROYO.MAP".
+const char* mapBuildSavePath(const char* name);
 int mapLoadSaved(char* fileName);
+int mapGetLoadedAreaId();
 // Inner stream loader + join-blob serializer (STEP 4, CLIENT_JOIN_DESIGN.md §B).
 int mapLoad(File* stream);
 int mapSaveToStream(File* stream, int* mapBodyLenOut = nullptr);
@@ -134,7 +143,7 @@ void _map_fix_critter_combat_data();
 // STEP-4 viewer join: suppress mapLoad's map-enter/update procs (the viewer is a
 // puppet, CLIENT_JOIN_DESIGN.md §E). Set true before loading a blob, false after.
 void mapSetViewerLoad(bool viewerLoad);
-int _map_target_load_area();
+int mapGetLoadedAreaId();
 int mapSetTransition(MapTransition* transition);
 // Same transition latch with an explicit player initiator. Elevator requests are
 // drained after their ServerActorScope has ended, so they must carry the rider here.
@@ -145,7 +154,9 @@ unsigned int mapTransitionXpAudienceMask();
 void mapSetTransitionSuppressed(bool suppressed);
 bool mapTransitionPending();
 int mapHandleTransition();
-int _map_save_in_game(bool a1);
+int _map_save_in_game(bool isLeavingMap);
+bool mapExitScriptsRunning();
+int _map_save(bool isInGame = false);
 // Delete a file under the patches dir (discards a random encounter map's .SAV).
 // Homed here, not in loadsave.cc: pure filesystem, and map.cc is its only caller,
 // so the core no longer reaches a client-only symbol. See the definition.

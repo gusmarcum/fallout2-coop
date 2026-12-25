@@ -116,7 +116,7 @@ enum class Replay {
 struct MoveHoldFrame {
     bool hasPos = false;
     int tile = 0;
-    int elev = 0;
+    MapElevation elev = ELEVATION_FIRST;
     bool hasAp = false;
     int ap = 0;
 };
@@ -152,7 +152,7 @@ struct PresEntry {
     // The stand fid the sprite wears WHILE unposed (parked, held). The fid tripwire
     // guards against THIS (not walkFid) until the pose is applied. Unused once posed.
     int parkedFid = 0;
-    int elevation = 0;
+    MapElevation elevation = ELEVATION_FIRST;
     // The advance-generation at this glide's most recent hop push. A push sharing the
     // last push's gen arrived in the SAME frame (a combat burst); a later gen is a
     // fresh trickle arrival (the lag domain).
@@ -163,7 +163,7 @@ struct PresEntry {
     // The server's authoritative end-facing, deferred here so a parked/gliding sprite
     // doesn't snap-turn before moving; applied when the glide drains.
     bool hasPendingRot = false;
-    int pendingRot = 0;
+    Rotation pendingRot = ROTATION_NE;
     // An authoritative fid that arrived mid-glide, ROUTED here (applied at drain)
     // instead of written through — a write-through would trip the fid check and kill
     // the run, stand-sliding it (PRESENTATION_FSM_DESIGN §4.1a).
@@ -180,9 +180,9 @@ struct PresEntry {
     bool dHasFid = false;
     int dFid = 0;
     bool dHasFlags = false;
-    unsigned int dFlags = 0;
+    ObjectFlags dFlags = OBJECT_NONE;
     bool dHasRot = false; // facing is final visual state too — held like fid/flags so an
-    int dRot = 0; // attacker doesn't snap to face its target before its turn presents
+    Rotation dRot = ROTATION_NE; // attacker doesn't snap to face its target before its turn presents
     // A COUPLED position keyframe (Pillar 1): a durMs<=0 authoritative MOVE that arrived
     // while this object had a live replay — the knockback whose slide the replay animates.
     // Held (obj->tile stays at the pre-knockback origin so the slide animates from there,
@@ -191,7 +191,7 @@ struct PresEntry {
     // single loose snap, not tied to a MOVE_TO_TILE seq's frame.
     bool dHasSnapPos = false;
     int dSnapTile = 0;
-    int dSnapElev = 0;
+    MapElevation dSnapElev = ELEVATION_FIRST;
 
     // ---- in-combat MOVE hold (COMBAT_MOVE_RECORD_DESIGN.md) ----
     // A recorded combat walk owns the mover's motion; its authoritative position + AP
@@ -297,7 +297,7 @@ bool glideSuspended(const PresEntry& e)
 // Rebuild obj's fid with a different anim code, keeping id/weapon, facing rot.
 int animFid(Object* obj, int anim, int rotation)
 {
-    return buildFid(FID_TYPE(obj->fid), obj->fid & 0xFFF, anim, (obj->fid & 0xF000) >> 12, rotation + 1);
+    return buildFid(objectTypeFromFid(obj->fid), obj->fid & 0xFFF, anim, (obj->fid & 0xF000) >> 12, rotation + 1);
 }
 
 // Desired obj->x/y so the sprite renders at fraction t256/256 along the front hop,
@@ -309,9 +309,9 @@ bool walkOffset(const PresEntry& e, int t256, int* dx, int* dy)
 {
     const Hop& hop = e.hops.front();
     int fx, fy, tx, ty, ax, ay;
-    if (tileToScreenXY(hop.fromTile, &fx, &fy, e.elevation) == -1) return false;
-    if (tileToScreenXY(hop.toTile, &tx, &ty, e.elevation) == -1) return false;
-    if (tileToScreenXY(e.obj->tile, &ax, &ay, e.elevation) == -1) return false;
+    if (tileToScreenXY(hop.fromTile, &fx, &fy) == -1) return false;
+    if (tileToScreenXY(hop.toTile, &tx, &ty) == -1) return false;
+    if (tileToScreenXY(e.obj->tile, &ax, &ay) == -1) return false;
     *dx = fx + (tx - fx) * t256 / 256 - ax;
     *dy = fy + (ty - fy) * t256 / 256 - ay;
     return true;
@@ -445,18 +445,18 @@ void endGlide(PresEntry& e)
 // dropped sequence, a cap.
 void settleDoorFrame(Object* obj)
 {
-    if (obj == nullptr || PID_TYPE(obj->pid) != OBJ_TYPE_SCENERY || FID_TYPE(obj->fid) != OBJ_TYPE_SCENERY) {
+    if (obj == nullptr || ProtoId(obj).objectType() != OBJ_TYPE_SCENERY || FrmId(obj).objectType() != OBJ_TYPE_SCENERY) {
         return;
     }
     Proto* proto = nullptr;
-    if (protoGetProto(obj->pid, &proto) == -1 || proto->scenery.type != SCENERY_TYPE_DOOR) {
+    if (protoGetProto(obj, &proto) == -1 || proto->scenery.type != SCENERY_TYPE_DOOR) {
         return;
     }
     if (animationIsBusy(obj) != 0) {
         return;
     }
     CacheEntry* handle = nullptr;
-    Art* art = artLock(obj->fid, &handle);
+    Art* art = artLock(FrmId(obj), &handle);
     if (art == nullptr) {
         return;
     }
@@ -498,7 +498,8 @@ void resolveHeld(PresEntry& e, bool resume, FrameReap reap = FrameReap::All)
                 obj->netId, reap == FrameReap::One ? "ONE" : "ALL", (int)e.holdFrames.size(), obj->tile, e.activeIsMove ? 1 : 0);
         }
         bool hasPos = false, hasAp = false;
-        int tile = 0, elev = 0, ap = 0;
+        int tile = 0, ap = 0;
+        MapElevation elev = ELEVATION_FIRST;
         do {
             MoveHoldFrame f = e.holdFrames.front();
             e.holdFrames.pop_front();
@@ -531,7 +532,7 @@ void resolveHeld(PresEntry& e, bool resume, FrameReap reap = FrameReap::All)
     }
     e.dHasSnapPos = false; // consumed (or superseded by a recorded-walk pos) — never linger
     if (e.dHasFid) {
-        objectSetFid(obj, e.dFid, nullptr);
+        objectSetFrmId(obj, FrmId(e.dFid), nullptr);
         // Reset the frame to 0. objectSetFid changes only obj->fid, never obj->frame,
         // and the held fid is a SETTLED pose — most importantly the single-frame SF
         // corpse a kill produces. The just-finished fall/hit animation left obj->frame
@@ -722,7 +723,7 @@ void advanceGlides()
                 // re-faces the stand pose (doing it before would change obj->fid and make
                 // walkRetract skip the stand reset).
                 bool hasPendingRot = e.hasPendingRot;
-                int pendingRot = e.pendingRot;
+                Rotation pendingRot = e.pendingRot;
                 bool hasPendingFid = e.hasPendingFid;
                 int pendingFid = e.pendingFid;
                 endGlide(e); // stands the critter down (synthesized STAND); clears glide
@@ -895,8 +896,9 @@ void advanceReplays()
             // lands once more when the last of them is over.
             bool more = e.owed > 0;
             bool keepFid = more && e.dHasFid, keepFlags = more && e.dHasFlags, keepRot = more && e.dHasRot;
-            int keptFid = e.dFid, keptRot = e.dRot;
-            unsigned int keptFlags = e.dFlags;
+            int keptFid = e.dFid;
+            Rotation keptRot = e.dRot;
+            ObjectFlags keptFlags = e.dFlags;
             resolveHeld(e, /*resume=*/true, e.activeIsMove ? FrameReap::One : FrameReap::None);
             e.activeIsMove = false;
             if (more) {
@@ -1121,7 +1123,7 @@ void presAdvance()
 // Public: glide (GLIDE)
 // ============================================================================
 
-void clientAnimOnMove(Object* obj, int fromTile, int toTile, int fromElevation, int toElevation, int durMs, bool hold, bool run)
+void clientAnimOnMove(Object* obj, int fromTile, int toTile, MapElevation fromElevation, MapElevation toElevation, int durMs, bool hold, bool run)
 {
     if (!gEnabled || obj == nullptr) {
         return;
@@ -1136,11 +1138,11 @@ void clientAnimOnMove(Object* obj, int fromTile, int toTile, int fromElevation, 
     // any in-flight glide.
     if (durMs <= 0 || fromElevation != toElevation
         || tileDistanceBetween(fromTile, toTile) != 1
-        || FID_TYPE(obj->fid) != OBJ_TYPE_CRITTER) {
+        || objectTypeFromFid(obj->fid) != OBJ_TYPE_CRITTER) {
         if (getenv("F2_TRACE_EVENTS") != nullptr) {
             fprintf(stderr, "[walk] SNAP net=%d dur=%d dElev=%d dist=%d type=%d\n",
                 obj->netId, durMs, (fromElevation != toElevation) ? 1 : 0,
-                tileDistanceBetween(fromTile, toTile), FID_TYPE(obj->fid));
+                tileDistanceBetween(fromTile, toTile), objectTypeFromFid(obj->fid));
         }
         if (hasGlide) {
             endGlide(*ep);
@@ -1198,7 +1200,7 @@ void clientAnimOnMove(Object* obj, int fromTile, int toTile, int fromElevation, 
     // The artExists fallback below STAYS. That one is not a guess: plenty of
     // critters ship no run frames at all, and walking them is correct.
     int anim = run ? ANIM_RUNNING : ANIM_WALK;
-    int rotation = tileGetRotationTo(fromTile, toTile);
+    Rotation rotation = tileGetRotationTo(fromTile, toTile);
     int fid = animFid(obj, anim, rotation);
     if (anim == ANIM_RUNNING && !artExists(fid)) {
         anim = ANIM_WALK;
@@ -1210,7 +1212,7 @@ void clientAnimOnMove(Object* obj, int fromTile, int toTile, int fromElevation, 
 
     int fps = 10;
     CacheEntry* artKey;
-    Art* art = artLock(fid, &artKey);
+    Art* art = artLock(FrmId(fid), &artKey);
     if (art != nullptr) {
         fps = artGetFramesPerSecond(art);
         artUnlock(artKey);
@@ -1282,7 +1284,7 @@ void clientApplyPose(Object* obj, int fid)
     // never resets obj->frame; a stale high frame index on the new art renders the wrong
     // frame or NOTHING ([[frame-index-render-gotcha]]). Every fid write on a synced sprite
     // must go through here so the frame reset can never be forgotten.
-    objectSetFid(obj, fid, nullptr);
+    objectSetFrmId(obj, FrmId(fid), nullptr);
     objectSetFrame(obj, 0, nullptr);
 }
 
@@ -1300,7 +1302,7 @@ bool clientAnimDeferFid(Object* obj, int fid)
     return true;
 }
 
-bool clientAnimDeferRotation(Object* obj, int rotation)
+bool clientAnimDeferRotation(Object* obj, Rotation rotation)
 {
     PresEntry* e = entryFind(obj);
     if (!gEnabled || e == nullptr || e->hops.empty()) {
@@ -1517,7 +1519,7 @@ void clientCombatAnimArmMoveHold(Object* obj)
     }
 }
 
-bool clientCombatAnimDeferMove(Object* obj, int tile, int elev)
+bool clientCombatAnimDeferMove(Object* obj, int tile, MapElevation elev)
 {
     // Hold the mover's authoritative MOVE into the CURRENTLY-decoding seq's frame (the back
     // of the FIFO; the recorded walk owns the motion, applied at resolveHeld). Last write
@@ -1537,7 +1539,7 @@ bool clientCombatAnimDeferMove(Object* obj, int tile, int elev)
     return true;
 }
 
-bool clientCombatAnimDeferSnapMove(Object* obj, int tile, int elev)
+bool clientCombatAnimDeferSnapMove(Object* obj, int tile, MapElevation elev)
 {
     // Hold a durMs<=0 authoritative MOVE (a knockback snap) when this object has a LIVE
     // replay — i.e. the coupled slide that animates this displacement is reserved/playing.
@@ -1625,8 +1627,8 @@ int clientCombatAnimForgetAp(Object* obj)
     return dropped;
 }
 
-bool clientCombatAnimDeferDelta(Object* obj, bool hasFid, int fid, bool hasFlags, unsigned int flags,
-    bool hasRot, int rot)
+bool clientCombatAnimDeferDelta(Object* obj, bool hasFid, int fid, bool hasFlags, ObjectFlags flags,
+    bool hasRot, Rotation rot)
 {
     if (!gEnabled) {
         return false;
@@ -1726,11 +1728,11 @@ void clientCombatAnimPlay(Attack* attack)
     // this same beat), so it is still unarmed — the fire fid would resolve to
     // body+FIRE+unarmed, which has no art and renders NOTHING. Set the armed stand fid.
     // Unarmed (weapon == null) → code 0 → unarmed stand, so melee/punch is unchanged.
-    int weaponCode = (attack->weapon != nullptr && itemGetType(attack->weapon) == ITEM_TYPE_WEAPON)
+    WeaponAnimation weaponCode = (attack->weapon != nullptr && itemGetType(attack->weapon) == ITEM_TYPE_WEAPON)
         ? weaponGetAnimationCode(attack->weapon)
-        : 0;
-    objectSetFid(attack->attacker,
-        buildFid(OBJ_TYPE_CRITTER, attack->attacker->fid & 0xFFF, ANIM_STAND, weaponCode, attack->attacker->rotation + 1),
+        : WeaponAnimation::None;
+    objectSetFrmId(attack->attacker,
+        FrmId(buildFid(OBJ_TYPE_CRITTER, attack->attacker->fid & 0xFFF, ANIM_STAND, static_cast<int>(weaponCode), attack->attacker->rotation + 1)),
         nullptr);
     objectSetFrame(attack->attacker, 0, nullptr);
 

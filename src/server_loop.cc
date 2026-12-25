@@ -11,6 +11,8 @@
 #include "animation_scheduler.h"
 #include "db.h"
 #include "barter_intent.h"
+#include "script_settings.h"
+#include "sfall_global_scripts.h"
 #include "worldmap_intent.h"
 #include "client_net.h" // clientViewerActive/SetActive — core-reachable role flag
 #include "combat.h"
@@ -463,6 +465,7 @@ static void serverEmitBaseline()
     }
 
     serverEmitPlayerRoster();
+    scriptSettingsSendAll();
 
     // Co-op WORLD-STATE: ship the movie SEEN ledger so a late joiner's local ledger
     // matches the world's. The client's own _proto_dude_update_gender derives its
@@ -572,6 +575,14 @@ void serverTick(int tick, const std::function<void(int)>& intentsDrain, bool adv
     }
     simClockAdvance(kServerTickDelta);
     _process_bk();
+    // SFALL: MainLoopHook. A mod's scripts that run all the time, where the game's own main
+    // loop runs them: after the background work, before the requests it raised.
+    // A conversation holds the whole beat inside it, so none is going on here. One whose
+    // script broke off before its end would leave the mode set, and with it every save refused.
+    GameMode::exitGameMode(GameMode::kDialog);
+
+    sfall_gl_scr_process_server(false);
+    scriptSettingsSendChanges();
     // ─── Companion follow heartbeat (bugs/027) ──────────────────────────────
     // Out of combat, a companion only moves because its critter_p_proc measures
     // the distance to its leader and orders a run - and the engine services
@@ -604,7 +615,7 @@ void serverTick(int tick, const std::function<void(int)>& intentsDrain, bool adv
             bool trace = traceParty && (heartbeats++ % 50 == 0);
             for (int index = 1; index < partyMemberCount(); index++) {
                 Object* member = partyMemberAt(index);
-                if (member == nullptr || PID_TYPE(member->pid) != OBJ_TYPE_CRITTER) {
+                if (member == nullptr || ProtoId(member).objectType() != OBJ_TYPE_CRITTER) {
                     continue;
                 }
                 if ((member->flags & OBJECT_HIDDEN) != 0 || critterIsDead(member)) {
@@ -629,15 +640,15 @@ void serverTick(int tick, const std::function<void(int)>& intentsDrain, bool adv
     // the Gecko robot terminal, consoles, computers) parks a pending-dialog
     // game state plus gGameDialogSpeaker for the vanilla UI loop to pick up
     // (_gdialogSystemEnter, game_ui.cc). The dedicated server has no UI loop,
-    // so the request sat there forever and the player only saw _obj_use's
+    // so the request sat there forever and the player only saw objectUse's
     // "You see: Computer". Service it here through the same handler the TALK
     // request uses, so the drive is attributed to the clicking player and the
     // nodes are streamed; mirror _gdialogSystemEnter's state bookkeeping.
-    if (gameGetState() == GAME_STATE_5 && gGameDialogSpeaker != nullptr) {
+    if (gameGetState() == GameState::DialogRequested && gGameDialogSpeaker != nullptr) {
         Object* speaker = gGameDialogSpeaker;
         gameUpdateState(); // 5 -> 4
         scriptRequestHandler()->dialogEnter(speaker);
-        gameRequestState(GAME_STATE_2);
+        gameRequestState(GameState::DialogFinished);
         gameUpdateState(); // 3 -> 2
     }
     if (gWorldmapBeat) {

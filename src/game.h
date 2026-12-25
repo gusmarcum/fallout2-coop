@@ -1,24 +1,33 @@
 #ifndef GAME_H
 #define GAME_H
 
-#include "game_vars.h"
+#include "enums.h"
 #include "message.h"
+#include "touch.h"
+#include "window_manager.h"
 
 namespace fallout {
 
-typedef enum GameState {
-    GAME_STATE_0,
-    GAME_STATE_1,
-    GAME_STATE_2,
-    GAME_STATE_3,
-    GAME_STATE_4,
-    GAME_STATE_5,
-} GameState;
+enum class GameState : int {
+    Normal,
+    NormalPending,
+    DialogFinished,
+    DialogFinishedPending,
+    DialogActive,
+    DialogRequested,
+};
+
+enum GameQuitRequest : int {
+    GAME_QUIT_REQUEST_NONE = 0,
+    GAME_QUIT_REQUEST_END_COMBAT = 1,
+    GAME_QUIT_REQUEST_MAIN_MENU = 2,
+    GAME_QUIT_REQUEST_EXIT = 3,
+};
 
 extern int* gGameGlobalVars;
 extern int gGameGlobalVarsLength;
-extern const char* asc_5186C8;
-extern int _game_user_wants_to_quit;
+extern const char* gGameMsgPath;
+extern GameQuitRequest _game_user_wants_to_quit;
 
 // True only for a TERMINAL quit — the dude died, the endgame ran, a load is
 // pending (values 2/3). Value 1 is NOT a quit: it is the engine's in-band
@@ -31,6 +40,7 @@ bool gameTerminalQuitRequested();
 void gameClearTerminalQuit();
 
 extern MessageList gMiscMessageList;
+extern MessageList gCeMessageList;
 
 // Boot/teardown primitives defined in game.cc (core). Formerly file-static
 // helpers of gameInitWithOptions/gameExit; exported when the client lifecycle
@@ -40,7 +50,6 @@ int gameDbInit();
 int gameLoadGlobalVars();
 void gameFreeGlobalVars();
 
-int gameInitWithOptions(const char* windowTitle, bool isMapper, int a3, int a4, int argc, char** argv);
 
 // The simulation half of `gameReset` (game.cc, core): every module reset that
 // a load has to run whether or not a screen exists — object list, scripts,
@@ -54,27 +63,50 @@ int gameInitWithOptions(const char* windowTitle, bool isMapper, int a3, int a4, 
 // difference from the original single ordered list.
 void gameResetSim();
 
+extern bool gGameLoaded;
+
+int gameInitWithOptions(const char* windowTitle, bool isMapper, int font, WindowManagerInitFlags flags, int argc, char** argv);
 void gameReset();
+
+// Boot and teardown primitives, formerly file-static helpers of
+// gameInitWithOptions and gameExit. Exported when the client lifecycle
+// orchestrators moved to game_lifecycle.cc, so that TU and the headless
+// server boot path can both reuse them.
+int gameDbInit();
+void gameFreeGlobalVars();
+
+// The half of a reset the dedicated server needs. gameReset() in
+// game_lifecycle.cc runs this and then the viewer-only chrome.
+void gameResetSim();
 void gameExit();
 int gameHandleKey(int eventCode, bool isInCombatMode);
-void gameUiDisable(int a1);
+void gameUiDisable(int allowScrolling);
 void gameUiEnable();
 bool gameUiIsDisabled();
-int gameGetGlobalVar(int var);
-int gameSetGlobalVar(int var, int value);
+int gameGetGlobalVar(GameGlobalVar var);
+int gameSetGlobalVar(GameGlobalVar var, int value);
 int globalVarsRead(const char* path, const char* section, int* variablesListLengthPtr, int** variablesListPtr);
-int gameGetState();
-int gameRequestState(int newGameState);
+GameState gameGetState();
+int gameRequestState(GameState newGameState);
 void gameUpdateState();
 int showQuitConfirmationDialog();
 
+int gameLoadGlobalVars();
 int gameShowDeathDialog(const char* message);
-void* gameGetGlobalPointer(int var);
-int gameSetGlobalPointer(int var, void* value);
+void gameHandleSkilldexResult(SkilldexRC rc);
+void showHelp();
+void* gameGetGlobalPointer(GameGlobalVar var);
+int gameSetGlobalPointer(GameGlobalVar var, void* value);
+
+inline bool globalVariableIsValid(int var)
+{
+    return var >= 0 && var < gGameGlobalVarsLength;
+}
 
 class GameMode {
 public:
-    enum Flags {
+    enum Flags : unsigned int {
+        kNone = 0x0,
         kWorldmap = 0x1,
         kDialog = 0x4,
         kOptions = 0x8,
@@ -98,22 +130,38 @@ public:
         kSpecial = 0x80000000,
     };
 
-    static void enterGameMode(int gameMode);
-    static void exitGameMode(int gameMode);
-    static bool isInGameMode(int gameMode);
-    static int getCurrentGameMode() { return currentGameMode; }
+    static void enterGameMode(Flags gameMode);
+    static void exitGameMode(Flags gameMode);
+    static void exitGameModeQuietly(Flags gameMode);
+    static bool isInGameMode(Flags gameMode);
+    static Flags getCurrentGameMode() { return currentGameMode; }
 
 private:
-    static int currentGameMode;
+    static Flags currentGameMode;
 };
+
+constexpr inline GameMode::Flags operator~(GameMode::Flags rhs)
+{
+    return static_cast<GameMode::Flags>(~static_cast<unsigned int>(rhs));
+}
+
+constexpr inline GameMode::Flags operator&(GameMode::Flags lhs, GameMode::Flags rhs)
+{
+    return static_cast<GameMode::Flags>(static_cast<unsigned int>(lhs) & static_cast<unsigned int>(rhs));
+}
+
+constexpr inline GameMode::Flags operator|(GameMode::Flags lhs, GameMode::Flags rhs)
+{
+    return static_cast<GameMode::Flags>(static_cast<unsigned int>(lhs) | static_cast<unsigned int>(rhs));
+}
 
 class ScopedGameMode {
 public:
-    ScopedGameMode(int gameMode);
+    ScopedGameMode(GameMode::Flags gameMode);
     ~ScopedGameMode();
 
 private:
-    int gameMode;
+    GameMode::Flags gameMode;
 };
 
 } // namespace fallout

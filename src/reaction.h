@@ -5,14 +5,16 @@
 
 namespace fallout {
 
-typedef enum NpcReaction {
+enum NpcReaction : int {
     NPC_REACTION_BAD,
     NPC_REACTION_NEUTRAL,
     NPC_REACTION_GOOD,
-} NpcReaction;
+};
 
-int reactionSetValue(Object* critter, int a2);
-int reactionTranslateValue(int a1);
+int reactionSetValue(Object* critter, int value);
+NpcReaction reactionTranslateValue(int value);
+void reactionSetThresholds(int neutralThreshold, int goodThreshold);
+void reactionResetThresholds();
 int _reaction_influence_();
 int reactionGetValue(Object* critter);
 

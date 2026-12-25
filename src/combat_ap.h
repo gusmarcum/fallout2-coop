@@ -21,7 +21,7 @@ namespace fallout {
 //                                                      (2 with Quick Pockets), charged
 //                                                      at OPEN and nothing per action
 //                                                      inside it.
-//   2. _check_scenery_ap_cost    (proto_instance.cc) — using or looting a world
+//   2. checkSceneryUseActionPointCost    (proto_instance.cc) — using or looting a world
 //                                                      object, 3 AP.
 //   3. actionUseItemOnObjectWithApCost (actions.cc)  — an inventory item used on a
 //                                                      world target, 2 AP.

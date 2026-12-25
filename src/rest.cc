@@ -5,7 +5,9 @@
 #include "game.h"
 #include "party_member.h"
 #include "scripts.h"
+#include "sfall_script_hooks.h"
 #include "stat.h"
+#include "worldmap.h"
 
 namespace fallout {
 
@@ -31,6 +33,26 @@ namespace fallout {
 // The frame proc returning true means "the player stopped it" (ESC / quit) — the
 // difference between that and a queued event firing is reported back, because the
 // pipboy screen bails out of itself only on the event.
+
+// HOOK_RESTTIMER for a step that moved the clock; true = a script stops the rest.
+static bool restTimerStops(RestEventType eventType, int hours, int minutes)
+{
+    return scriptHooks_RestTimer(gameTimeGetTime(), eventType, hours, minutes);
+}
+
+// One presented frame; true = stop. A script may refuse the escape key.
+static bool restFrameStops(RestFrameProc* onFrame, int hours, int minutes)
+{
+    if (onFrame == nullptr || !onFrame()) {
+        return false;
+    }
+
+    if (_game_user_wants_to_quit != GAME_QUIT_REQUEST_NONE) {
+        return true;
+    }
+
+    return restTimerStops(REST_EVENT_TYPE_CANCEL, hours, minutes);
+}
 
 RestOutcome restPerform(int hours, int minutes, int duration, RestFrameProc* onFrame)
 {
@@ -63,7 +85,8 @@ RestOutcome restPerform(int hours, int minutes, int duration, RestFrameProc* onF
                     break;
                 }
 
-                if (onFrame != nullptr && onFrame()) {
+                if (restTimerStops(REST_EVENT_TYPE_PROGRESS, hours, minutes)
+                    || restFrameStops(onFrame, hours, minutes)) {
                     outcome = kRestAborted;
                 }
             }
@@ -71,6 +94,9 @@ RestOutcome restPerform(int hours, int minutes, int duration, RestFrameProc* onF
             if (outcome == kRestCompleted) {
                 // Ledger H-40: final clock snap + heal-cadence accrual.
                 restSimMinutesFinish(gameTime, minutes);
+                if (restTimerStops(hours == 0 ? REST_EVENT_TYPE_COMPLETE : REST_EVENT_TYPE_PROGRESS, hours, minutes)) {
+                    outcome = kRestAborted;
+                }
             }
         }
 
@@ -94,17 +120,26 @@ RestOutcome restPerform(int hours, int minutes, int duration, RestFrameProc* onF
                     break;
                 }
 
-                if (onFrame != nullptr && onFrame()) {
+                if (restTimerStops(REST_EVENT_TYPE_PROGRESS, hours, minutes)
+                    || restFrameStops(onFrame, hours, minutes)) {
                     outcome = kRestAborted;
                 }
             }
 
             if (outcome == kRestCompleted) {
                 restSimHoursFinish(gameTime, hours);
+                if (restTimerStops(REST_EVENT_TYPE_COMPLETE, hours, minutes)) {
+                    outcome = kRestAborted;
+                }
             }
         }
     } else if (duration == PIPBOY_REST_DURATION_UNTIL_HEALED
         || duration == PIPBOY_REST_DURATION_UNTIL_PARTY_HEALED) {
+        // Where the map turns healing off these would never finish.
+        if (wmRestModeNoHealing()) {
+            return kRestCompleted;
+        }
+
         int currentHp = critterGetHitPoints(gDude);
         int maxHp = critterGetStat(gDude, STAT_MAXIMUM_HIT_POINTS);
         if (currentHp == maxHp

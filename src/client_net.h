@@ -156,7 +156,7 @@ public:
     // The game is won (EVENT_ENDGAME). Same latch shape as the wipe: endgamePending()
     // lets the ticker clear a modal out of the way, takeEndgame() is the main loop's
     // one-shot to play the ending slides and the credits. No reload follows.
-    bool takeEndgame();
+    int takeEndgame(); // EndgamePart bits
     bool endgamePending() const;
     // Answer to the pre-join `account <name>` query (main.cc): kAccountUnanswered until
     // the server replies, then known or new. Read on a throwaway connection made before

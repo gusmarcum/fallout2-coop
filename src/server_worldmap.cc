@@ -1,4 +1,5 @@
 #include "server_worldmap.h"
+#include "script_settings.h"
 #include "server_loop.h"
 
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include "map.h"
 #include "presenter.h"
 #include "scripts.h" // scriptsDisable — the reversible half of the leaving-the-map teardown
+#include "sfall_global_scripts.h"
 #include "sim_clock.h"
 #include "worldmap.h"
 #include "worldmap_intent.h"
@@ -87,7 +89,7 @@ static void emitAreasIfChanged()
             if (city->entrances[e].state != 0) mask |= 1u << e;
         }
         states[i] = city->state;
-        visited[i] = city->visitedState;
+        visited[i] = static_cast<int>(city->visitedState);
         masks[i] = mask;
         flat.push_back((unsigned char)city->state);
         flat.push_back((unsigned char)city->visitedState);
@@ -115,7 +117,7 @@ static void emitState()
     unsigned int entranceMask = 0;
     if (wmGenData.currentAreaId != -1) {
         CityInfo* city = &(wmAreaInfoList[wmGenData.currentAreaId]);
-        visitedState = city->visitedState;
+        visitedState = static_cast<int>(city->visitedState);
         int count = city->entrancesLength;
         if (count > 32) {
             count = 32; // the mask is 32 bits; no FO2 city comes close
@@ -241,7 +243,8 @@ int worldmapServerDriver()
         gDude != nullptr ? gDude->netId : -1);
 
     unsigned int partyHealTime = 0;
-    int map = -1;
+    Map map = MAP_INVALID;
+    bool localMapEnter = false;
 
     // ►► THE POSITION THE TRANSITION LEFT US AT — the anchor the ESC undo restores.
     // The map behind this screen is still fully resident (see the teardown note at the
@@ -275,6 +278,11 @@ int worldmapServerDriver()
             // Same fix, same reason, as the wmtravel probe (command.cc).
             simClockAdvance(kServerTickDelta);
             unsigned int now = simClockNow();
+
+            // SFALL: WorldmapLoopHook. Before the step, so that an encounter a script forces
+            // is met on this one.
+            sfall_gl_scr_process_server(true);
+            scriptSettingsSendChanges();
 
             int worldX = wmGenData.worldPosX;
             int worldY = wmGenData.worldPosY;
@@ -340,6 +348,8 @@ int worldmapServerDriver()
                 if (!gWorldmapServerPump()) {
                     break;
                 }
+                sfall_gl_scr_process_server(true);
+                scriptSettingsSendChanges();
                 haveIntent = worldmapIntentPeek(&intent);
             }
         }
@@ -368,18 +378,29 @@ int worldmapServerDriver()
                 // intent.x is the town-map ENTRANCE the traveller picked, or -1 for
                 // "wherever this city's front door is" — an unvisited city has no
                 // layout to show, so the viewer cannot pick and does not try.
+                auto enterFrontDoor = [&map]() {
+                    MapElevation elevation;
+                    int tile;
+                    Rotation rotation;
+                    if (wmAreaFindFirstValidMap(&map, &elevation, &tile, &rotation) == -1) {
+                        return false;
+                    }
+                    mapSetEnteringLocation(elevation, tile, rotation);
+                    return true;
+                };
                 bool resolved = intent.x >= 0
                     ? wmAreaResolveEntrance(intent.x, &map) != -1
-                    : wmAreaFindFirstValidMap(&map) != -1;
+                    : enterFrontDoor();
                 if (!resolved && intent.x >= 0) {
                     // A refused entrance must not silently become the front door: that
                     // would let a bad index quietly relocate the party. Fall back only
                     // to the same answer the player would have got without a town map.
                     fprintf(stderr, "f2_server: wmenter entrance %d refused (out of range or undiscovered)\n", intent.x);
-                    resolved = wmAreaFindFirstValidMap(&map) != -1;
+                    resolved = enterFrontDoor();
                 }
                 if (resolved) {
-                    city->visitedState = 2;
+                    city->visitedState = VisitedState::Visited;
+                    localMapEnter = true;
 
                     if (wmGenData.isInCar) {
                         wmGenData.isInCar = false;
@@ -397,7 +418,8 @@ int worldmapServerDriver()
                 // the same "nowhere in particular" terrain a random encounter
                 // stages on. Without this the driver exits with map == -1 and
                 // the player just gets a dead worldmap.
-                map = 0;
+                map = MAP_FIRST;
+                localMapEnter = true;
             }
             break;
         } else if (intent.kind == WM_INTENT_ESCAPE) {
@@ -508,6 +530,9 @@ int worldmapServerDriver()
         // and map_exit_p_proc must still get its turn — at entry nothing had disabled
         // them yet, and scriptExecProc() would silently skip it otherwise.
         wmTransitionResumeScripts();
+        if (localMapEnter) {
+            wmRunLocalMapEnterHook(&map);
+        }
         wmTransitionSaveMap();
         wmTransitionSuspendScripts();
         

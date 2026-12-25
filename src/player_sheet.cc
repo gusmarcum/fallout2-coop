@@ -12,6 +12,7 @@
 #include "perk.h"
 #include "presenter.h"
 #include "proto.h"
+#include "sfall_perks.h"
 #include "queue.h"
 #include "server_accounts.h"
 #include "server_players.h"
@@ -42,6 +43,10 @@ namespace fallout {
 // needs goes in a tail section of the save appendix instead (see 'PASU' below).
 static constexpr int kPlayerSheetBlockMagic = 0x50534854; // 'PSHT' (v1)
 static constexpr int kPlayerSheetBlockMagicV2 = 0x50534832; // 'PSH2' (v2)
+// 'PSH3' (v3): each row ends with the perks a mod's script gave that player (sfall_perks.cc).
+// Written only when a player in the block has one, so a game without them saves and sends
+// v2, byte for byte. Any older block means those players have none.
+static constexpr int kPlayerSheetBlockMagicV3 = 0x50534833;
 
 // Sentinel ahead of the DISK appendix (extra actor bodies + sheets). Doubles as
 // the "is there an appendix" probe: the loader reads this word at the tail and
@@ -89,7 +94,18 @@ static bool gPlayerSheetDirty[kMaxPlayerActors] = { false };
 // skillsPlayerActorSeed, critterPlayerActorSeedNames), plus the v2 tail. Keeping
 // the two orders identical is what makes "seeded but not shipped" a reviewable
 // one-line diff instead of a hunt — add to both or the actor is a chimera.
-static int playerSheetRowWrite(File* stream, int slot)
+static int playerSheetBlockMagicFor(int firstSlot, int count)
+{
+    for (int slot = firstSlot; slot < firstSlot + count; slot++) {
+        if (!sfallPerksPlayerRowEmpty(slot)) {
+            return kPlayerSheetBlockMagicV3;
+        }
+    }
+
+    return kPlayerSheetBlockMagicV2;
+}
+
+static int playerSheetRowWrite(File* stream, int slot, int magic)
 {
     if (protoPlayerActorRowWrite(stream, slot) == -1) {
         return -1;
@@ -121,10 +137,14 @@ static int playerSheetRowWrite(File* stream, int slot)
         return -1;
     }
 
+    if (magic == kPlayerSheetBlockMagicV3 && sfallPerksPlayerRowWrite(stream, slot) == -1) {
+        return -1;
+    }
+
     return 0;
 }
 
-static int playerSheetRowRead(File* stream, int slot, bool withOwedPick)
+static int playerSheetRowRead(File* stream, int slot, bool withOwedPick, bool withScriptedPerks)
 {
     if (protoPlayerActorRowRead(stream, slot) == -1) {
         return -1;
@@ -156,6 +176,14 @@ static int playerSheetRowRead(File* stream, int slot, bool withOwedPick)
         }
     }
 
+    if (withScriptedPerks) {
+        if (sfallPerksPlayerRowRead(stream, slot) == -1) {
+            return -1;
+        }
+    } else {
+        sfallPerksPlayerRowClear(slot);
+    }
+
     return 0;
 }
 
@@ -169,7 +197,8 @@ int playerSheetBlockWrite(File* stream, int firstSlot)
         return 0;
     }
 
-    if (fileWriteInt32(stream, kPlayerSheetBlockMagicV2) == -1) {
+    int magic = playerSheetBlockMagicFor(firstSlot, count);
+    if (fileWriteInt32(stream, magic) == -1) {
         return -1;
     }
 
@@ -182,7 +211,7 @@ int playerSheetBlockWrite(File* stream, int firstSlot)
     }
 
     for (int slot = firstSlot; slot < firstSlot + count; slot++) {
-        if (playerSheetRowWrite(stream, slot) == -1) {
+        if (playerSheetRowWrite(stream, slot, magic) == -1) {
             return -1;
         }
     }
@@ -197,7 +226,8 @@ int playerSheetBlockRead(File* stream)
         return -1;
     }
 
-    bool v2 = magic == kPlayerSheetBlockMagicV2;
+    bool v3 = magic == kPlayerSheetBlockMagicV3;
+    bool v2 = magic == kPlayerSheetBlockMagicV2 || v3;
     if (magic != kPlayerSheetBlockMagic && !v2) {
         debugPrint("player_sheet: bad block magic 0x%08x\n", magic);
         return -1;
@@ -223,7 +253,7 @@ int playerSheetBlockRead(File* stream)
     }
 
     for (int slot = firstSlot; slot < firstSlot + count; slot++) {
-        if (playerSheetRowRead(stream, slot, v2) == -1) {
+        if (playerSheetRowRead(stream, slot, v2, v3) == -1) {
             debugPrint("player_sheet: slot %d row read failed\n", slot);
             return -1;
         }
@@ -543,7 +573,8 @@ int playerActorAppendixLoad(File* stream)
 // firstSlot=slot + count=1 + the row). Used by the live delta channel.
 static int playerSheetBlockWriteOne(File* stream, int slot)
 {
-    if (fileWriteInt32(stream, kPlayerSheetBlockMagicV2) == -1) {
+    int magic = playerSheetBlockMagicFor(slot, 1);
+    if (fileWriteInt32(stream, magic) == -1) {
         return -1;
     }
     if (fileWriteInt32(stream, slot) == -1) {
@@ -552,7 +583,7 @@ static int playerSheetBlockWriteOne(File* stream, int slot)
     if (fileWriteInt32(stream, 1) == -1) {
         return -1;
     }
-    return playerSheetRowWrite(stream, slot);
+    return playerSheetRowWrite(stream, slot, magic);
 }
 
 void playerSheetMarkDirty(Object* critter)

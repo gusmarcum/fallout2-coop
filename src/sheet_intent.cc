@@ -31,7 +31,7 @@ struct SheetSpend {
     // Tag!: the skill its follow-up tagged, -1 until it is answered.
     int tagSkill;
     // Mutate!: the trait pair before its swap, valid once `mutated`.
-    int traitsBefore[TRAITS_MAX_SELECTED_COUNT];
+    Trait traitsBefore[TRAITS_MAX_SELECTED_COUNT];
     bool mutated;
     // What the pick itself added on top of the perk (perkChoiceApply: Educated's
     // points, Lifegiver's maximum and current hit points), MEASURED rather than assumed:
@@ -71,7 +71,7 @@ static void sheetSpendLog(SheetEditSession* session, int kind, int index)
     spend.index = index;
     spend.tagSkill = -1;
     for (int i = 0; i < TRAITS_MAX_SELECTED_COUNT; i++) {
-        spend.traitsBefore[i] = -1;
+        spend.traitsBefore[i] = TRAIT_INVALID;
     }
     spend.mutated = false;
     spend.pointsGiven = 0;
@@ -138,7 +138,7 @@ void sheetEditSessionOpen(Object* actor)
     // number the player is looking at.
     ServerActorScope scope(actor);
     for (int skill = 0; skill < SKILL_COUNT; skill++) {
-        session->skillBaseline[skill] = skillGetValue(actor, skill);
+        session->skillBaseline[skill] = skillGetValue(actor, static_cast<Skill>(skill));
     }
     session->open = true;
     // A new screen, a new Cancel: what an earlier screen spent is not this one's to
@@ -186,7 +186,7 @@ int sheetEditSkillUp(Object* actor, int skill)
     // to this actor makes the guard pass and puts the budget in the right row.
     ServerActorScope scope(actor);
 
-    int rc = skillAdd(actor, skill);
+    int rc = skillAdd(actor, static_cast<Skill>(skill));
     switch (rc) {
     case 0:
         // The skill value lands in the actor's proto row directly, not through a
@@ -227,11 +227,11 @@ int sheetEditSkillDown(Object* actor, int skill)
 
     // ►► THE POINT FOUNTAIN GUARD. Without the baseline a player could walk a
     // starting skill down and pocket refunds for points they were never awarded.
-    if (skillGetValue(actor, skill) <= session->skillBaseline[skill]) {
+    if (skillGetValue(actor, static_cast<Skill>(skill)) <= session->skillBaseline[skill]) {
         return kSheetEditAtBaseline;
     }
 
-    int rc = skillSub(actor, skill);
+    int rc = skillSub(actor, static_cast<Skill>(skill));
     switch (rc) {
     case 0:
         // A refund re-lights the badge: there is a point to spend again.
@@ -280,7 +280,7 @@ int sheetEditPerkPick(Object* actor, int perk, int* pendingChoice)
     // the ranks as they were before the pick, exactly as the perk dialog does.
     int ranksBefore[PERK_COUNT];
     for (int index = 0; index < PERK_COUNT; index++) {
-        ranksBefore[index] = perkGetRank(actor, index);
+        ranksBefore[index] = perkGetRank(actor, static_cast<Perk>(index));
     }
 
     int pointsBefore = pcGetStat(PC_STAT_UNSPENT_SKILL_POINTS);
@@ -329,7 +329,7 @@ int sheetEditPerkPick(Object* actor, int perk, int* pendingChoice)
 static int sheetEditChoiceCancel(Object* actor, SheetEditSession* session, int perk)
 {
     ServerActorScope scope(actor);
-    perkRemove(actor, perk);
+    perkRemove(actor, static_cast<Perk>(perk));
     perkOwedPickAdd(actor, 1); // hand the cancelled pick back, without erasing others
     pcLevelUpBadgeRefresh(actor);
     session->pendingChoice = PERK_CHOICE_PENDING_NONE;
@@ -360,7 +360,7 @@ int sheetEditTagPick(Object* actor, int skill)
 
     ServerActorScope scope(actor);
 
-    int tagged[NUM_TAGGED_SKILLS];
+    Skill tagged[NUM_TAGGED_SKILLS];
     skillsGetTagged(tagged, NUM_TAGGED_SKILLS, actor);
     for (int index = 0; index < NUM_TAGGED_SKILLS; index++) {
         if (tagged[index] == skill) {
@@ -370,7 +370,7 @@ int sheetEditTagPick(Object* actor, int skill)
 
     // Writes slot 3 and commits. skillsSetTagged underneath takes no subject here,
     // so the scope is what puts the tag on this actor's row rather than the host's.
-    skillsTagPerkApply(tagged, skill);
+    skillsTagPerkApply(tagged, static_cast<Skill>(skill));
 
     SheetSpend* tagSpend = sheetSpendLastPerk(session, PERK_TAG);
     if (tagSpend != nullptr) {
@@ -401,9 +401,9 @@ int sheetEditMutatePick(Object* actor, int dropTrait, int gainTrait)
 
     ServerActorScope scope(actor);
 
-    int traits[TRAITS_MAX_SELECTED_COUNT];
+    Trait traits[TRAITS_MAX_SELECTED_COUNT];
     traitsGetSelected(&(traits[0]), &(traits[1]), actor);
-    const int traitsBefore[TRAITS_MAX_SELECTED_COUNT] = { traits[0], traits[1] };
+    const Trait traitsBefore[TRAITS_MAX_SELECTED_COUNT] = { traits[0], traits[1] };
 
     // Addressed by TRAIT ID, not by the dialog's line number: the perk dialog sorts
     // its list alphabetically, so a line index would make the protocol depend on the
@@ -414,9 +414,9 @@ int sheetEditMutatePick(Object* actor, int dropTrait, int gainTrait)
         }
         if (traits[0] == dropTrait) {
             traits[0] = traits[1];
-            traits[1] = -1;
+            traits[1] = TRAIT_INVALID;
         } else if (traits[1] == dropTrait) {
-            traits[1] = -1;
+            traits[1] = TRAIT_INVALID;
         } else {
             return kSheetEditBadIndex; // not one of this actor's traits
         }
@@ -429,10 +429,10 @@ int sheetEditMutatePick(Object* actor, int dropTrait, int gainTrait)
         if (traits[0] == gainTrait || traits[1] == gainTrait) {
             return kSheetEditBadIndex; // already has it
         }
-        if (traits[0] == -1) {
-            traits[0] = gainTrait;
-        } else if (traits[1] == -1) {
-            traits[1] = gainTrait;
+        if (traits[0] == TRAIT_INVALID) {
+            traits[0] = static_cast<Trait>(gainTrait);
+        } else if (traits[1] == TRAIT_INVALID) {
+            traits[1] = static_cast<Trait>(gainTrait);
         } else {
             return kSheetEditRefused; // both slots full and nothing dropped
         }
@@ -465,11 +465,11 @@ static void sheetSpendUndoPerk(Object* actor, const SheetSpend& spend)
     int perk = spend.index;
 
     if (perk == PERK_TAG && spend.tagSkill != -1) {
-        int tagged[NUM_TAGGED_SKILLS];
+        Skill tagged[NUM_TAGGED_SKILLS];
         skillsGetTagged(tagged, NUM_TAGGED_SKILLS, actor);
         for (int i = 0; i < NUM_TAGGED_SKILLS; i++) {
             if (tagged[i] == spend.tagSkill) {
-                tagged[i] = -1;
+                tagged[i] = SKILL_INVALID;
             }
         }
         skillsSetTagged(tagged, NUM_TAGGED_SKILLS, actor);
@@ -493,7 +493,7 @@ static void sheetSpendUndoPerk(Object* actor, const SheetSpend& spend)
         pcSetStat(PC_STAT_UNSPENT_SKILL_POINTS, sp >= spend.pointsGiven ? sp - spend.pointsGiven : 0);
     }
 
-    perkRemove(actor, perk);
+    perkRemove(actor, static_cast<Perk>(perk));
     perkOwedPickAdd(actor, 1); // the pick goes back to be made again
 }
 
@@ -527,12 +527,12 @@ int sheetEditCancel(Object* actor, bool* keptHereAndNow)
         const SheetSpend& spend = session->spends[i];
         switch (spend.kind) {
         case kSheetSpendSkillUp:
-            if (skillSub(actor, spend.index) != 0) {
+            if (skillSub(actor, static_cast<Skill>(spend.index)) != 0) {
                 fprintf(stderr, "f2_server: sheet cancel could not sell back a point in skill %d\n", spend.index);
             }
             break;
         case kSheetSpendSkillDown:
-            if (skillAdd(actor, spend.index) != 0) {
+            if (skillAdd(actor, static_cast<Skill>(spend.index)) != 0) {
                 fprintf(stderr, "f2_server: sheet cancel could not buy back a point in skill %d\n", spend.index);
             }
             break;
@@ -553,7 +553,7 @@ int sheetEditCancel(Object* actor, bool* keptHereAndNow)
 
     // The undo floor for "-" is where the screen opened, which is where it is again.
     for (int skill = 0; skill < SKILL_COUNT; skill++) {
-        session->skillBaseline[skill] = skillGetValue(actor, skill);
+        session->skillBaseline[skill] = skillGetValue(actor, static_cast<Skill>(skill));
     }
 
     critterUpdateDerivedStats(actor);

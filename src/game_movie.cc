@@ -1,15 +1,20 @@
 #include "game_movie.h"
 
+#include <array>
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 
 #include "audio_engine.h" // audioEngineResume — a movie needs a running audio device even if unfocused
 #include "color.h"
+#include "content_config.h"
 #include "cycle.h"
 #include "debug.h"
 #include "game.h"
 #include "game_mouse.h"
 #include "game_sound.h"
+#include "game_speed.h"
 #include "input.h"
 #include "mouse.h"
 #include "movie.h"
@@ -21,20 +26,23 @@
 #include "svga.h"
 #include "text_font.h"
 #include "touch.h"
+#include "window.h"
 #include "window_manager.h"
 
 namespace fallout {
 
-#define GAME_MOVIE_WINDOW_WIDTH 640
-#define GAME_MOVIE_WINDOW_HEIGHT 480
-
 static char* gameMovieBuildSubtitlesFilePath(char* movieFilePath);
+static bool gameMovieFindFilePath(char* movieFilePath, size_t movieFilePathSize, const char* movieFileName);
+static bool gameMovieFindFilePathInDir(char* movieFilePath, size_t movieFilePathSize, const char* dir, const char* movieFileName);
+static void gameMovieInitFileNames();
+static bool gameMovieIsValidFileName(const char* fileName);
+static void gameMovieLoadConfigFileNames();
 
 // 0x50352A
 static const float flt_50352A = 0.032258064f;
 
-// 0x518DA0
-static const char* gMovieFileNames[MOVIE_COUNT] = {
+// 0x518DA0 movie_list
+static const char* movieDefaultFileNames[MOVIE_COUNT] = {
     "iplogo.mve",
     "intro.mve",
     "elder.mve",
@@ -54,7 +62,9 @@ static const char* gMovieFileNames[MOVIE_COUNT] = {
     "credits.mve",
 };
 
-// 0x518DE4
+static std::array<std::string, GAME_MOVIE_MAX_COUNT> movieFileNames;
+
+// 0x518DE4 subtitlePalList
 static const char* gMoviePaletteFilePaths[MOVIE_COUNT] = {
     nullptr,
     "art\\cuts\\introsub.pal",
@@ -75,27 +85,35 @@ static const char* gMoviePaletteFilePaths[MOVIE_COUNT] = {
     "art\\cuts\\crdtssub.pal",
 };
 
-// 0x518E28
+// 0x518E28 gmMovieIsPlaying
 static bool gGameMovieIsPlaying = false;
 
-// 0x518E2C
+// 0x518E2C gmPaletteWasFaded
 static bool gGameMovieFaded = false;
 
-// 0x596C89
+// 0x596C78 gmovie_played_list
+// gGameMoviesSeen lives in game_movie_state.cc: the co-op server has to
+// ship the seen-table to joining viewers, so the state moved out and the
+// projector stayed.
+
+// 0x596C89 full_path
 static char gGameMovieSubtitlesFilePath[COMPAT_MAX_PATH];
 
 // gmovie_init
-// 0x44E5C0
+// 0x44E5C0 gmovie_init
 int gameMoviesInit()
 {
-    int v1 = 0;
+    int volume = 0;
     if (backgroundSoundIsEnabled()) {
-        v1 = backgroundSoundGetVolume();
+        volume = backgroundSoundGetVolume();
     }
 
-    movieSetVolume(v1);
+    movieSetVolume(volume);
 
     movieSetBuildSubtitleFilePathProc(gameMovieBuildSubtitlesFilePath);
+
+    gameMovieInitFileNames();
+    gameMovieLoadConfigFileNames();
 
     gameMoviesResetSeen();
 
@@ -105,7 +123,7 @@ int gameMoviesInit()
     return 0;
 }
 
-// 0x44E60C
+// 0x44E60C gmovie_reset
 void gameMoviesReset()
 {
     gameMoviesResetSeen();
@@ -114,22 +132,28 @@ void gameMoviesReset()
     gGameMovieFaded = false;
 }
 
+// 0x44E638 gmovie_load
+
+// 0x44E664 gmovie_save
+
 // gmovie_play
-// 0x44E690
-int gameMoviePlay(int movie, int flags)
+// 0x44E690 gmovie_play
+int gameMoviePlay(GameMovie movie, GameMovieFlags flags)
 {
-    // The viewer plays movies by a wire-supplied index (onMoviePlay) — a trust
-    // boundary. Reject out-of-range before it reaches gMovieFileNames[movie] (OOB
-    // read) or gameMovieMarkSeen (OOB write). SP passes MOVIE_* constants only.
-    if (movie < 0 || movie >= MOVIE_COUNT) {
+    ScopedGameSpeedPause speedPause;
+    // The viewer plays movies by a wire-supplied index (onMoviePlay), which is a
+    // trust boundary; upstream's check covers it and rejects an unconfigured
+    // slot besides, so ours is gone rather than duplicated.
+    if (!gameMovieExtendedIsValid(movie) || movieFileNames[movie].empty()) {
+        debugPrint("\ngmovie_play() - Error: Invalid movie %d\n", movie);
         return -1;
     }
 
-    // Headless server: no playback pipeline (no frame/audio sync -> the
-    // _movieRun / _MVE_sndSync loop spins forever). Preserve the only
-    // sim-visible side effect -- gameMovieIsSeen is savegame state queried by
-    // scripts (H-30) -- and skip the window/movie/palette machinery. Never
-    // leaves gGameMovieIsPlaying set (script critter cadence gates on it).
+    // Headless server: no playback pipeline (no frame/audio sync, so the
+    // _movieRun / _MVE_sndSync loop spins forever). Preserve the only sim-visible
+    // side effect -- gameMovieIsSeen is savegame state queried by scripts (H-30)
+    // -- and skip the window/movie/palette machinery. Never leaves
+    // gGameMovieIsPlaying set (script critter cadence gates on it).
     if (serverLoopActive()) {
         gameMovieMarkSeen(movie);
         return 0;
@@ -141,96 +165,71 @@ int gameMoviePlay(int movie, int flags)
     // viewer that was ALREADY unfocused when the movie started. The MVE player is
     // slaved to the audio play cursor (audio_engine.cc), and a window that lost
     // focus BEFORE the movie began already paused its device (input.cc FOCUS_LOST,
-    // gameMovieIsPlaying() was still false then) — so the callback never fires, the
+    // gameMovieIsPlaying() was still false then) -- so the callback never fires, the
     // cursor never advances, and the decoder stalls at frame 0 (a black window that
     // only "unsticks" if you focus it). Resume unconditionally here; audioEngineMixin
     // keeps the OUTPUT muted while unfocused, so this plays the cutscene through
     // silently rather than not at all. [[movie-playback-coop]]
     audioEngineResume();
 
-    const char* movieFileName = gMovieFileNames[movie];
+    const char* movieFileName = movieFileNames[movie].c_str();
     debugPrint("\nPlaying movie: %s\n", movieFileName);
 
-    const char* language = settings.system.language.c_str();
     char movieFilePath[COMPAT_MAX_PATH];
-    int movieFileSize;
     bool movieFound = false;
 
-    if (compat_stricmp(language, ENGLISH) != 0) {
-        snprintf(movieFilePath, sizeof(movieFilePath), "art\\%s\\cuts\\%s", language, gMovieFileNames[movie]);
-        movieFound = dbGetFileSize(movieFilePath, &movieFileSize) == 0;
-    }
+    movieFound = gameMovieFindFilePath(movieFilePath, sizeof(movieFilePath), movieFileName);
 
     if (!movieFound) {
-        snprintf(movieFilePath, sizeof(movieFilePath), "art\\cuts\\%s", gMovieFileNames[movie]);
-        movieFound = dbGetFileSize(movieFilePath, &movieFileSize) == 0;
-    }
-
-    if (!movieFound) {
-        debugPrint("\ngmovie_play() - Error: Unable to open %s\n", gMovieFileNames[movie]);
+        debugPrint("\ngmovie_play() - Error: Unable to open %s\n", movieFileName);
         gGameMovieIsPlaying = false;
         return -1;
     }
 
-    if ((flags & GAME_MOVIE_FADE_IN) != 0) {
+    if ((flags & GameMovieFlags::FadeIn) != GameMovieFlags::None) {
         paletteFadeTo(gPaletteBlack);
         gGameMovieFaded = true;
     }
 
-    // On a viewer running larger than the movie's 640x480, the movie window is
-    // centered and its border is exposed. _zero_vid_mem blacks the raw surface, but
-    // the GNW compositor can repaint stale window content (the tactical view) into
-    // that border mid-playback, which the movie's OWN palette then renders as colour
-    // noise (the "messed up background"). A full-screen black window BEHIND the movie
-    // paints the border black through the compositor itself, so it survives every
-    // repaint. Created before the movie window so it sits below it; destroyed just
-    // before the post-movie windowRefreshAll. color 0 = filled with the black index.
-    int movieBackdropWin = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), 0, 0);
-
-    int gameMovieWindowX = (screenGetWidth() - GAME_MOVIE_WINDOW_WIDTH) / 2;
-    int gameMovieWindowY = (screenGetHeight() - GAME_MOVIE_WINDOW_HEIGHT) / 2;
-    int win = windowCreate(gameMovieWindowX,
-        gameMovieWindowY,
-        GAME_MOVIE_WINDOW_WIDTH,
-        GAME_MOVIE_WINDOW_HEIGHT,
+    int win = windowCreate(0,
         0,
-        WINDOW_MODAL);
+        screenGetWidth(),
+        screenGetHeight(),
+        COLOR_FIRST,
+        WINDOW_MODAL | WINDOW_MOVE_ON_TOP);
     if (win == -1) {
-        if (movieBackdropWin != -1) {
-            windowDestroy(movieBackdropWin);
-        }
         gGameMovieIsPlaying = false;
         return -1;
     }
 
-    if ((flags & GAME_MOVIE_STOP_MUSIC) != 0) {
+    if ((flags & GameMovieFlags::StopMusic) != GameMovieFlags::None) {
         backgroundSoundDelete();
-    } else if ((flags & GAME_MOVIE_PAUSE_MUSIC) != 0) {
+    } else if ((flags & GameMovieFlags::PauseMusic) != GameMovieFlags::None) {
         backgroundSoundPause();
     }
 
     windowRefresh(win);
 
     bool subtitlesEnabled = settings.preferences.subtitles;
-    int v1 = 4;
+    MovieFlags movieFlags = MovieFlags::DirectCentered;
     if (subtitlesEnabled) {
         char* subtitlesFilePath = gameMovieBuildSubtitlesFilePath(movieFilePath);
 
         int subtitlesFileSize;
         if (dbGetFileSize(subtitlesFilePath, &subtitlesFileSize) == 0) {
-            v1 = 12;
+            movieFlags = MovieFlags::DirectCentered | MovieFlags::Subtitles;
         } else {
             subtitlesEnabled = false;
         }
     }
 
-    movieSetFlags(v1);
+    movieSetFlags(movieFlags);
 
-    int oldTextColor;
+    Color oldTextColor;
     int oldFont;
     if (subtitlesEnabled) {
         const char* subtitlesPaletteFilePath;
-        if (gMoviePaletteFilePaths[movie] != nullptr) {
+        if (gameMovieIsValid(movie) && gMoviePaletteFilePaths[movie] != nullptr) {
             subtitlesPaletteFilePath = gMoviePaletteFilePaths[movie];
         } else {
             subtitlesPaletteFilePath = "art\\cuts\\subtitle.pal";
@@ -238,8 +237,8 @@ int gameMoviePlay(int movie, int flags)
 
         colorPaletteLoad(subtitlesPaletteFilePath);
 
-        oldTextColor = windowGetTextColor();
-        windowSetTextColor(1.0, 1.0, 1.0);
+        oldTextColor = scriptWindowGetTextColor();
+        scriptWindowSetTextColor(1.0, 1.0, 1.0);
 
         oldFont = fontGetCurrent();
         windowSetFont(101);
@@ -251,7 +250,7 @@ int gameMoviePlay(int movie, int flags)
         mouseShowCursor();
     }
 
-    while (mouseGetEvent() != 0) {
+    while (mouseGetEvent() != MouseButtonEvent::None) {
         _mouse_info();
     }
 
@@ -263,8 +262,8 @@ int gameMoviePlay(int movie, int flags)
     _zero_vid_mem();
     _movieRun(win, movieFilePath);
 
-    int v11 = 0;
-    int buttons;
+    MouseButtonEvent pressed = MouseButtonEvent::None;
+    MouseButtonEvent buttons;
     do {
         if (!_moviePlaying() || _game_user_wants_to_quit || inputGetInput() != -1) {
             break;
@@ -279,8 +278,10 @@ int gameMoviePlay(int movie, int flags)
         int y;
         _mouse_get_raw_state(&x, &y, &buttons);
 
-        v11 |= buttons;
-    } while (((v11 & 1) == 0 && (v11 & 2) == 0) || (buttons & 1) != 0 || (buttons & 2) != 0);
+        pressed |= buttons;
+        // Exit on mouse only after a click cycle: observe left/right down at
+        // least once, then wait until both are released.
+    } while (((pressed & MouseButtonEvent::LeftButtonDown) == MouseButtonEvent::None && (pressed & MouseButtonEvent::RightButtonDown) == MouseButtonEvent::None) || (buttons & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None || (buttons & MouseButtonEvent::RightButtonDown) != MouseButtonEvent::None);
 
     _movieStop();
     _moviefx_stop();
@@ -305,23 +306,20 @@ int gameMoviePlay(int movie, int flags)
         float r = (float)((Color2RGB(oldTextColor) & 0x7C00) >> 10) * flt_50352A;
         float g = (float)((Color2RGB(oldTextColor) & 0x3E0) >> 5) * flt_50352A;
         float b = (float)(Color2RGB(oldTextColor) & 0x1F) * flt_50352A;
-        windowSetTextColor(r, g, b);
+        scriptWindowSetTextColor(r, g, b);
     }
 
     windowDestroy(win);
-    if (movieBackdropWin != -1) {
-        windowDestroy(movieBackdropWin);
-    }
 
     // CE: Destroying a window redraws only content it was covering (centered
     // 640x480). This leads to everything outside this rect to remain black.
     windowRefreshAll(&_scr_size);
 
-    if ((flags & GAME_MOVIE_PAUSE_MUSIC) != 0) {
+    if ((flags & GameMovieFlags::PauseMusic) != GameMovieFlags::None) {
         backgroundSoundResume();
     }
 
-    if ((flags & GAME_MOVIE_FADE_OUT) != 0) {
+    if ((flags & GameMovieFlags::FadeOut) != GameMovieFlags::None) {
         if (!subtitlesEnabled) {
             colorPaletteLoad("color.pal");
         }
@@ -334,7 +332,28 @@ int gameMoviePlay(int movie, int flags)
     return 0;
 }
 
-// 0x44EAE4
+const char* gameMovieGetDefaultFileName(GameMovie movie)
+{
+    if (!gameMovieIsValid(movie)) {
+        return nullptr;
+    }
+
+    return movieDefaultFileNames[movie];
+}
+
+bool gameMovieSetPath(GameMovie movie, const char* fileName)
+{
+    if (!gameMovieExtendedIsValid(movie) || !gameMovieIsValidFileName(fileName)) {
+        return false;
+    }
+
+    movieFileNames[movie] = fileName;
+    return true;
+}
+
+// gameMovieMarkSeen is defined in game_movie_state.cc.
+
+// 0x44EAE4 gmPaletteFinish
 void gameMovieFadeOut()
 {
     if (gGameMovieFaded) {
@@ -343,13 +362,15 @@ void gameMovieFadeOut()
     }
 }
 
-// 0x44EB14
+// 0x44EB04 gmovie_has_been_played
+
+// 0x44EB14 gmovieIsPlaying
 bool gameMovieIsPlaying()
 {
     return gGameMovieIsPlaying;
 }
 
-// 0x44EB1C
+// 0x44EB1C gmovie_subtitle_func
 static char* gameMovieBuildSubtitlesFilePath(char* movieFilePath)
 {
     char* path = movieFilePath;
@@ -362,13 +383,69 @@ static char* gameMovieBuildSubtitlesFilePath(char* movieFilePath)
     snprintf(gGameMovieSubtitlesFilePath, sizeof(gGameMovieSubtitlesFilePath), "text\\%s\\cuts\\%s", settings.system.language.c_str(), path);
 
     char* pch = strrchr(gGameMovieSubtitlesFilePath, '.');
-    if (*pch != '\0') {
+    if (pch != nullptr) {
         *pch = '\0';
     }
 
     strcpy(gGameMovieSubtitlesFilePath + strlen(gGameMovieSubtitlesFilePath), ".SVE");
 
     return gGameMovieSubtitlesFilePath;
+}
+
+static bool gameMovieFindFilePath(char* movieFilePath, size_t movieFilePathSize, const char* movieFileName)
+{
+    assert(movieFilePath != nullptr);
+    assert(movieFileName != nullptr);
+
+    const char* language = settings.system.language.c_str();
+    if (compat_stricmp(language, ENGLISH) != 0) {
+        char localizedDir[COMPAT_MAX_PATH];
+        snprintf(localizedDir, sizeof(localizedDir), "art\\%s\\cuts", language);
+        if (gameMovieFindFilePathInDir(movieFilePath, movieFilePathSize, localizedDir, movieFileName)) {
+            return true;
+        }
+    }
+
+    return gameMovieFindFilePathInDir(movieFilePath, movieFilePathSize, "art\\cuts", movieFileName);
+}
+
+static bool gameMovieFindFilePathInDir(char* movieFilePath, size_t movieFilePathSize, const char* dir, const char* movieFileName)
+{
+    snprintf(movieFilePath, movieFilePathSize, "%s\\%s", dir, movieFileName);
+
+    int movieFileSize;
+    return dbGetFileSize(movieFilePath, &movieFileSize) == 0;
+}
+
+static void gameMovieInitFileNames()
+{
+    for (auto& fileName : movieFileNames) {
+        fileName.clear();
+    }
+
+    for (int index = MOVIE_FIRST; index < MOVIE_COUNT; index++) {
+        movieFileNames[index] = movieDefaultFileNames[index];
+    }
+}
+
+static bool gameMovieIsValidFileName(const char* fileName)
+{
+    return fileName != nullptr
+        && fileName[0] != '\0'
+        && strpbrk(fileName, "\\/:") == nullptr;
+}
+
+static void gameMovieLoadConfigFileNames()
+{
+    char key[16];
+    for (GameMovie index = MOVIE_FIRST; index < GAME_MOVIE_MAX_COUNT; index++) {
+        snprintf(key, sizeof(key), "movie%d", index + 1);
+
+        char* fileName;
+        if (configGetString(&gContentConfig, CONTENT_CONFIG_MOVIES_SECTION, key, &fileName) && fileName[0] != '\0') {
+            gameMovieSetPath(index, fileName);
+        }
+    }
 }
 
 } // namespace fallout

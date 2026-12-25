@@ -2,6 +2,7 @@
 #define FALLOUT_CLIENT_PRESENT_H_
 
 #include "combat_defs.h" // Attack
+#include "map_defs.h"
 #include "obj_types.h"
 
 namespace fallout {
@@ -78,7 +79,7 @@ void presAdvance();
 // `run` is AUTHORITATIVE, off the wire (EVENT_MOVE). Do not re-derive it from
 // durMs — that made the animation a function of server load. See
 // presenter_network.h presenterSetNextMoveRun.
-void clientAnimOnMove(Object* obj, int fromTile, int toTile, int fromElevation, int toElevation, int durMs, bool hold = false, bool run = false);
+void clientAnimOnMove(Object* obj, int fromTile, int toTile, MapElevation fromElevation, MapElevation toElevation, int durMs, bool hold = false, bool run = false);
 
 // Drop any presentation glide on obj (an attack pose is taking over, or a non-MOVE
 // path authoritatively repositioned it). Reconciles the lagging obj->tile to its
@@ -98,7 +99,7 @@ bool clientAnimDeferFid(Object* obj, int fid);
 // drain, after per-hop travel facing) so a parked/gliding sprite doesn't snap-turn
 // to its end direction before moving. Returns true if obj has a glide (deferred);
 // false if not (apply now).
-bool clientAnimDeferRotation(Object* obj, int rotation);
+bool clientAnimDeferRotation(Object* obj, Rotation rotation);
 
 // Is obj mid-glide (any hop, held or playing)? The frame loop folds the dude's glide
 // into the combat-busy input lock.
@@ -166,7 +167,7 @@ void clientCombatAnimMarkActive(Object* obj, unsigned int capMs, bool ownsMoveFr
 // (and stash for reconcile at walk completion) iff the object is an armed recorded-walk
 // mover, else false (caller applies normally). VIEWER-only.
 void clientCombatAnimArmMoveHold(Object* obj);
-bool clientCombatAnimDeferMove(Object* obj, int tile, int elev);
+bool clientCombatAnimDeferMove(Object* obj, int tile, MapElevation elev);
 bool clientCombatAnimDeferAp(Object* obj, int ap);
 // Drop every AP value still parked behind `obj`'s replaying walk (DeferAp above) without
 // touching the held positions. A TURN START is the authoritative AP baseline; a value the
@@ -183,14 +184,14 @@ int clientCombatAnimHeldMoveTile(Object* obj);
 // coupled slide animating the displacement. Committed at resolveHeld (the slide's action
 // frame) so the slide runs from the true origin, not a stale post-snap one (bug J; pacing
 // §8.5). Returns false (caller snaps as today) when obj has no replay entry. VIEWER-only.
-bool clientCombatAnimDeferSnapMove(Object* obj, int tile, int elev);
+bool clientCombatAnimDeferSnapMove(Object* obj, int tile, MapElevation elev);
 
 // Deferred-final-state hook from the OBJECT_DELTA decoder. While obj is a replay
 // participant (reserved OR active) this HOLDS its fid/flags/rotation (applied on
 // completion) and returns true so the caller skips them; returns false when obj is
 // not a participant. Numeric deltas (hp/ap/...) are NEVER held — apply regardless.
-bool clientCombatAnimDeferDelta(Object* obj, bool hasFid, int fid, bool hasFlags, unsigned int flags,
-    bool hasRot, int rot);
+bool clientCombatAnimDeferDelta(Object* obj, bool hasFid, int fid, bool hasFlags, ObjectFlags flags,
+    bool hasRot, Rotation rot);
 
 // A MOVE (or any non-attack reposition) on a participant ends its hold immediately —
 // apply the held fid/flags/rot now and release it (knockback-rides-MOVE). Safe when

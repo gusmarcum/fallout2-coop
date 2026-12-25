@@ -13,7 +13,7 @@
 #include "map.h" // gMapHeader / mapSetTransition
 #include "object.h"
 #include "proto_types.h" // PROTO_ID_* — the three elevator-door scenery pids
-#include "proto_instance.h" // _obj_attempt_placement
+#include "proto_instance.h" // objectAttemptPlacement
 #include "server_players.h" // playerActorAt/Count/Online — the party rides together
 #include "sfall_config.h"
 #include "tile.h" // tileDistanceBetween
@@ -223,6 +223,8 @@ static ElevatorDescription gElevatorDescriptions[ELEVATORS_MAX][ELEVATOR_LEVEL_M
     },
 };
 
+static int gElevatorConfiguredLevels[ELEVATORS_MAX];
+
 // The number of buttons this elevator's panel has — the range a level index from a
 // client must fall inside. Reads the same (possibly sfall-overridden) table the
 // resolvers use, so the check can never disagree with the resolution.
@@ -240,6 +242,30 @@ int elevatorLevelCount(int elevator)
 // Sierra Army Depot / Military Base remap math.
 int elevatorResolveStartLevel(int elevator, int map, int elevation)
 {
+    // Custom elevators identify the starting button by map and elevation. A unique
+    // map match is the fallback; ambiguous or absent matches use the first button.
+    if (elevator >= ELEVATOR_COUNT) {
+        int mapLevel = 0;
+        int mapMatches = 0;
+        for (int level = 0; level < gElevatorLevels[elevator]; level++) {
+            const ElevatorDescription* destination = &(gElevatorDescriptions[elevator][level]);
+            if (destination->map != map) {
+                continue;
+            }
+            if (destination->elevation == elevation) {
+                return level;
+            }
+            mapLevel = level;
+            mapMatches++;
+        }
+        if (mapMatches == 1) {
+            return mapLevel;
+        }
+        debugPrint("\nElevator select: custom elevator %d has no destination for map=%d elevation=%d; starting at first button",
+            elevator, map, elevation);
+        return 0;
+    }
+
     const ElevatorDescription* elevatorDescription = gElevatorDescriptions[elevator];
 
     int index;
@@ -250,8 +276,9 @@ int elevatorResolveStartLevel(int elevator, int map, int elevation)
     }
 
     if (index < ELEVATOR_LEVEL_MAX) {
-        if (elevatorDescription[elevation + index].tile != -1) {
-            elevation += index;
+        int adjustedIndex = elevation + index;
+        if (adjustedIndex >= 0 && adjustedIndex < ELEVATOR_LEVEL_MAX && elevatorDescription[adjustedIndex].tile != -1) {
+            elevation = adjustedIndex;
         }
     }
 
@@ -273,7 +300,31 @@ int elevatorResolveStartLevel(int elevator, int map, int elevation)
         elevation -= 3;
     }
 
-    return elevation;
+    return std::clamp(elevation, 0, std::max(gElevatorLevels[elevator] - 1, 0));
+}
+
+int elevatorFindExitLevel(int elevator, int map, int elevation)
+{
+    if (elevator < 0 || elevator >= ELEVATORS_MAX) {
+        return -1;
+    }
+
+    for (int index = 0; index < ELEVATOR_LEVEL_MAX; index++) {
+        if (gElevatorDescriptions[elevator][index].map == map && gElevatorDescriptions[elevator][index].elevation == elevation) {
+            return index;
+        }
+    }
+
+    return -1;
+}
+
+int elevatorConfiguredLevelCount(int elevator)
+{
+    if (elevator < 0 || elevator >= ELEVATORS_MAX) {
+        return 0;
+    }
+
+    return gElevatorConfiguredLevels[elevator];
 }
 
 // Ledger H-57: resolve a chosen elevator level into its {map, elevation,
@@ -292,6 +343,21 @@ void elevatorResolveDestination(int elevator, int level, int* mapPtr, int* eleva
 // split exists to remove. Init-time, once, and the file is usually absent.
 void elevatorsDataInit()
 {
+    // Each init starts from the built-in tables, so one game's elevators.ini does
+    // not leak into the next.
+    static int defaultLevels[ELEVATORS_MAX];
+    static ElevatorDescription defaultDescriptions[ELEVATORS_MAX][ELEVATOR_LEVEL_MAX];
+    static bool defaultsSaved = false;
+    if (!defaultsSaved) {
+        memcpy(defaultLevels, gElevatorLevels, sizeof(defaultLevels));
+        memcpy(defaultDescriptions, gElevatorDescriptions, sizeof(defaultDescriptions));
+        defaultsSaved = true;
+    } else {
+        memcpy(gElevatorLevels, defaultLevels, sizeof(defaultLevels));
+        memcpy(gElevatorDescriptions, defaultDescriptions, sizeof(defaultDescriptions));
+    }
+    memcpy(gElevatorConfiguredLevels, gElevatorLevels, sizeof(gElevatorConfiguredLevels));
+
     char* elevatorsFileName;
     configGetString(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_ELEVATORS_FILE_KEY, &elevatorsFileName);
     if (elevatorsFileName == nullptr || *elevatorsFileName == '\0') {
@@ -310,9 +376,13 @@ void elevatorsDataInit()
             snprintf(sectionKey, sizeof(sectionKey), "%d", index);
 
             if (index >= ELEVATOR_COUNT) {
-                int levels = 0;
+                // Match sfall's ascending load order: inherit the Image target's
+                // count if already processed, otherwise its default.
+                int type = 0;
+                configGetInt(&elevatorsConfig, sectionKey, "Image", &type);
+                int levels = gElevatorConfiguredLevels[std::clamp(type, 0, ELEVATORS_MAX - 1)];
                 configGetInt(&elevatorsConfig, sectionKey, "ButtonCount", &levels);
-                gElevatorLevels[index] = std::clamp(levels, 2, ELEVATOR_LEVEL_MAX);
+                gElevatorConfiguredLevels[index] = std::clamp(levels, 2, ELEVATOR_LEVEL_MAX);
             }
 
             for (int level = 0; level < ELEVATOR_LEVEL_MAX; level++) {
@@ -329,17 +399,15 @@ void elevatorsDataInit()
 
         // The "Image" remap: an elevator can borrow another's panel, and with it
         // that panel's BUTTON COUNT. Applied here for the level count (data) and
-        // again in elevator.cc for the art.
+        // again in elevator.cc for the art. Resolved from the definitions, without
+        // following the target's own Image.
         for (int index = 0; index < ELEVATORS_MAX; index++) {
             snprintf(sectionKey, sizeof(sectionKey), "%d", index);
 
-            int type;
-            if (configGetInt(&elevatorsConfig, sectionKey, "Image", &type)) {
-                type = std::clamp(type, 0, ELEVATORS_MAX - 1);
-                if (index != type) {
-                    gElevatorLevels[index] = gElevatorLevels[type];
-                }
-            }
+            int type = index < ELEVATOR_COUNT ? index : 0;
+            configGetInt(&elevatorsConfig, sectionKey, "Image", &type);
+            type = std::clamp(type, 0, ELEVATORS_MAX - 1);
+            gElevatorLevels[index] = gElevatorConfiguredLevels[type];
         }
     }
 
@@ -352,9 +420,9 @@ static Object* elevatorFindDoors(Object* rider)
 {
     Object* doors = objectFindFirstAtElevation(rider->elevation);
     while (doors != nullptr) {
-        int pid = doors->pid;
-        if (PID_TYPE(pid) == OBJ_TYPE_SCENERY
-            && (pid == PROTO_ID_0x2000099 || pid == PROTO_ID_0x20001A5 || pid == PROTO_ID_0x20001D6)
+        ProtoId pid = ProtoId(doors);
+        if (pid.objectType() == OBJ_TYPE_SCENERY
+            && (pid == SceneryProtoTypeId::BrotherhoodDoor || pid == SceneryProtoTypeId::ElevatorDoor || pid == SceneryProtoTypeId::ElevatorDoorAlternate)
             && tileDistanceBetween(doors->tile, rider->tile) <= 4) {
             break;
         }
@@ -409,8 +477,8 @@ void elevatorRideApply(Object* rider, int map, int elevation, int tile)
 
         MapTransition transition;
         memset(&transition, 0, sizeof(transition));
-        transition.map = map;
-        transition.elevation = elevation;
+        transition.map = static_cast<Map>(map);
+        transition.elevation = static_cast<MapElevation>(elevation);
         transition.tile = tile;
         transition.rotation = ROTATION_SE;
         mapSetTransitionForActor(&transition, rider);
@@ -424,10 +492,10 @@ void elevatorRideApply(Object* rider, int map, int elevation, int tile)
 
     reg_anim_clear(rider);
     objectSetRotation(rider, ROTATION_SE, nullptr);
-    _obj_attempt_placement(rider, tile, elevation, 0);
+    objectAttemptPlacement(rider, tile, static_cast<MapElevation>(elevation), 0);
 
     // Everyone else who is online and not the rider, onto free tiles beside it. A
-    // radius of 1 lets _obj_attempt_placement itself spread them if the free-tile
+    // radius of 1 lets objectAttemptPlacement itself spread them if the free-tile
     // search comes up empty; co-locating is better than stranding a player on a
     // floor the party has left (map.cc's own rule for reattach). Picking the floor
     // the rider is already on leaves no one behind, so no one else is moved.
@@ -437,10 +505,10 @@ void elevatorRideApply(Object* rider, int map, int elevation, int tile)
             continue;
         }
 
-        int near = playerActorFindFreeTileNear(tile, elevation);
+        int freeTile = playerActorFindFreeTileNear(tile, elevation);
         reg_anim_clear(actor);
         objectSetRotation(actor, ROTATION_SE, nullptr);
-        _obj_attempt_placement(actor, near != -1 ? near : tile, elevation, 1);
+        objectAttemptPlacement(actor, freeTile != -1 ? freeTile : tile, static_cast<MapElevation>(elevation), 1);
     }
 
     if (doors != nullptr) {

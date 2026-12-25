@@ -1,28 +1,33 @@
 #include "input.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 
 #include <SDL.h>
+#include <lodepng.h>
 
 #include "audio_engine.h"
 #include "client_net.h"
 #include "color.h"
-#include "dbox.h" // TEMP [wmenc]: dialogBoxTraceActiveTag — name the ESC producer
+#include "dbox.h" // TEMP [wmenc]: dialogBoxTraceActiveTag, names the ESC producer
+#include "debug.h"
 #include "delay.h"
 #include "dinput.h"
 #include "draw.h"
+#include "game.h"
 #include "game_movie.h"
+#include "game_speed.h"
 #include "input_replay.h"
 #include "kb.h"
 #include "memory.h"
 #include "mouse.h"
-#include "server_loop.h"
-#include "sim_clock.h"
+#include "movie.h"
+#include "sfall_kb_helpers.h"
+#include "sfall_script_hooks.h"
 #include "svga.h"
 #include "text_font.h"
 #include "touch.h"
 #include "win32.h"
+#include "window_manager.h"
 
 namespace fallout {
 
@@ -41,20 +46,29 @@ typedef struct RepeatInfo {
     int repeatCount;
 } RepeatInfo;
 
+// Unscaled wall clock behind getRealTicks() (timing.cc), registered in inputInit().
+static unsigned int _sdlGetTicks()
+{
+    return SDL_GetTicks();
+}
+
 static int dequeueInputEvent();
+static bool handleVideoEvent(const SDL_Event& event);
 static void screenshotBlitter(unsigned char* src, int src_pitch, int a3, int x, int y, int width, int height, int dest_x, int dest_y);
 static void buildNormalizedQwertyKeys();
 static void _GNW95_process_key(KeyboardData* data);
+static int inputGetHookMouseButton(int sdlButton);
+static void inputHandleMouseClickHook(int sdlButton, bool pressed);
 
-// 0x51E23C
+// 0x51E23C GNW95_repeat_rate
 static int gKeyboardKeyRepeatRate = 80;
 
-// 0x51E240
+// 0x51E240 GNW95_repeat_delay
 static int gKeyboardKeyRepeatDelay = 500;
 
 // A map of SDL_SCANCODE_* constants normalized for QWERTY keyboard.
 //
-// 0x6ABC70
+// 0x6ABC70 GNW95_key_map
 static int gNormalizedQwertyKeys[SDL_NUM_SCANCODES];
 
 // Ring buffer of input events.
@@ -62,45 +76,69 @@ static int gNormalizedQwertyKeys[SDL_NUM_SCANCODES];
 // Looks like this buffer does not support overwriting of values. Once the
 // buffer is full it will not overwrite values until they are dequeued.
 //
-// 0x6ABD70
+// 0x6ABD70 input_buffer
 static InputEvent gInputEventQueue[40];
 
-// 0x6ABF50
+// 0x6ABF50 GNW95_key_time_stamps
 static RepeatInfo _GNW95_key_time_stamps[SDL_NUM_SCANCODES];
 
-// 0x6AC750
+// 0x6AC750 input_mx
 static int _input_mx;
 
-// 0x6AC754
+// 0x6AC754 input_my
 static int _input_my;
 
-// 0x6AC760
+// 0x6AC760 screendump_key
 static int gScreenshotKeyCode;
 
-// 0x6AC764
-static int _using_msec_timer;
-
-// 0x6AC76C
+// 0x6AC76C screendump_func
 static ScreenshotHandler* gScreenshotHandler;
 
-// 0x6AC770
+// 0x6AC770 input_get
 static int gInputEventQueueReadIndex;
 
-// 0x6AC774
+// 0x6AC774 screendump_buf
 static unsigned char* gScreenshotBuffer;
 
-// 0x6AC77C
+// 0x6AC77C input_put
 static int gInputEventQueueWriteIndex;
 
-// Wall-clock source for the timing layer (f2_core timing.cc), registered below
-// in inputInit(). Keeps SDL confined to f2_client while getTicks() lives in core.
-static unsigned int _sdlGetTicks()
+// global for inventoryOpenUseItemOn inventory to prevent click through bug
+bool gBlockMouseUpEvent = false;
+
+static int inputGetHookMouseButton(int sdlButton)
 {
-    return SDL_GetTicks();
+    switch (sdlButton) {
+    case SDL_BUTTON_LEFT:
+        return 0;
+    case SDL_BUTTON_RIGHT:
+        return 1;
+    case SDL_BUTTON_MIDDLE:
+        return 2;
+    case SDL_BUTTON_X1:
+        return 3;
+    case SDL_BUTTON_X2:
+        return 4;
+    default:
+        if (sdlButton >= 6 && sdlButton <= 8) {
+            return sdlButton - 1;
+        }
+        return -1;
+    }
+}
+
+static void inputHandleMouseClickHook(int sdlButton, bool pressed)
+{
+    if (!gGameLoaded) return;
+
+    int hookButton = inputGetHookMouseButton(sdlButton);
+    if (hookButton == -1) return;
+
+    ScriptHookCall(HOOK_MOUSECLICK, 0, { pressed ? 1 : 0, hookButton }).call();
 }
 
 // 0x4C8A70
-int inputInit(int a1)
+int inputInit()
 {
     if (!directInputInit()) {
         return -1;
@@ -121,13 +159,13 @@ int inputInit(int a1)
     buildNormalizedQwertyKeys();
     _GNW95_clear_time_stamps();
 
-    _using_msec_timer = a1;
     gInputEventQueueWriteIndex = 0;
     gInputEventQueueReadIndex = -1;
     _input_mx = -1;
     _input_my = -1;
     tickersReset();
-    clockProviderSet(_sdlGetTicks);
+    clockProviderSet(gameSpeedGetTicks);
+    realClockProviderSet(_sdlGetTicks);
     gScreenshotHandler = screenshotHandlerDefaultImpl;
     gScreenshotKeyCode = KEY_ALT_C;
 
@@ -152,7 +190,7 @@ int inputGetInput()
 
     _GNW95_process_message();
 
-    // A network viewer is a passive mirror — it must keep pumping the socket
+    // A network viewer is a passive mirror: it must keep pumping the socket
     // and rendering while unfocused (the lost-focus block would freeze it and
     // backpressure the server). The normal game keeps its pause-on-focus-loss.
     if (!gProgramIsActive && !clientViewerActive()) {
@@ -162,7 +200,7 @@ int inputGetInput()
     _process_bk();
 
     v3 = dequeueInputEvent();
-    if (v3 == -1 && mouseGetEvent() & 0x33) {
+    if (v3 == -1 && (mouseGetEvent() & (MouseButtonEvent::AnyButtonDown | MouseButtonEvent::AnyButtonUp)) != MouseButtonEvent::None) {
         mouseGetPosition(&_input_mx, &_input_my);
         return -2;
     } else {
@@ -192,8 +230,8 @@ void _process_bk()
     if (v1 != -1) {
         // TEMP DIAGNOSTIC [wmenc]: the two producers of input, named. The encounter
         // prompt is closed by a KEY_ESCAPE one frame after it opens, and these two
-        // lines plus the injection sites in client_net.cc are ALL the ways an ESC can
-        // reach it — so exactly one of them prints, and that is the answer.
+        // lines plus the injection sites in client_net.cc are all the ways an ESC can
+        // reach it, so exactly one of them prints.
         if (v1 == KEY_ESCAPE && dialogBoxTraceActiveTag() != nullptr) {
             fprintf(stderr, "[%s] ESC produced by _win_check_all_buttons (a window BUTTON or menu bar)\n",
                 dialogBoxTraceActiveTag());
@@ -214,13 +252,13 @@ void _process_bk()
 }
 
 // 0x4C8C04
-void enqueueInputEvent(int a1)
+void enqueueInputEvent(int logicalKey)
 {
-    if (a1 == -1) {
+    if (logicalKey == -1) {
         return;
     }
 
-    if (a1 == gScreenshotKeyCode) {
+    if (logicalKey == gScreenshotKeyCode) {
         takeScreenshot();
         return;
     }
@@ -230,7 +268,7 @@ void enqueueInputEvent(int a1)
     }
 
     InputEvent* inputEvent = &(gInputEventQueue[gInputEventQueueWriteIndex]);
-    inputEvent->logicalKey = a1;
+    inputEvent->logicalKey = logicalKey;
 
     mouseGetPosition(&(inputEvent->mouseX), &(inputEvent->mouseY));
 
@@ -277,40 +315,50 @@ void inputEventQueueReset()
 {
     gInputEventQueueReadIndex = -1;
     gInputEventQueueWriteIndex = 0;
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        // A modal input flush must still honor renderer recovery.
+        handleVideoEvent(e);
+    }
+    sfall_kb_clear_synthetic_key_events();
 }
+
+// 0x4C8D1C
+
+// 0x4C8D74
+
+// 0x4C8DC4
+
+// 0x4C8DE4
+
+// 0x4C8DF0
 
 // 0x4C8F4C
 void takeScreenshot()
 {
     int width = _scr_size.right - _scr_size.left + 1;
     int height = _scr_size.bottom - _scr_size.top + 1;
-    gScreenshotBuffer = (unsigned char*)internal_malloc(width * height);
+    gScreenshotBuffer = (unsigned char*)internal_malloc(static_cast<size_t>(width) * height);
     if (gScreenshotBuffer == nullptr) {
         return;
     }
 
-    WINDOWDRAWINGPROC v0 = _scr_blit;
+    WINDOWDRAWINGPROC old_src = _scr_blit;
     _scr_blit = screenshotBlitter;
 
-    WINDOWDRAWINGPROC v2 = _mouse_blit;
-    _mouse_blit = screenshotBlitter;
-
-    WindowDrawingProc2* v1 = _mouse_blit_trans;
-    _mouse_blit_trans = nullptr;
-
     windowRefreshAll(&_scr_size);
+    _scr_blit = old_src;
+    mouseDrawScreenshotCursor(gScreenshotBuffer, width, height);
 
-    _mouse_blit_trans = v1;
-    _mouse_blit = v2;
-    _scr_blit = v0;
-
-    unsigned char* palette = _getSystemPalette();
+    // Save screenshots with the palette currently presented on screen so the
+    // exported colors match brightness-adjusted rendering.
+    unsigned char* palette = gSdlSurface != nullptr ? directDrawGetPalette() : _getSystemPalette();
     gScreenshotHandler(width, height, gScreenshotBuffer, palette);
     internal_free(gScreenshotBuffer);
 }
 
 // 0x4C8FF0
-static void screenshotBlitter(unsigned char* src, int srcPitch, int a3, int srcX, int srcY, int width, int height, int destX, int destY)
+static void screenshotBlitter(unsigned char* src, int srcPitch, int _, int srcX, int srcY, int width, int height, int destX, int destY)
 {
     int destWidth = _scr_size.right - _scr_size.left + 1;
     blitBufferToBuffer(src + srcPitch * srcY + srcX, width, height, srcPitch, gScreenshotBuffer + destWidth * destY + destX, destWidth);
@@ -435,6 +483,50 @@ int screenshotHandlerDefaultImpl(int width, int height, unsigned char* data, uns
     return 0;
 }
 
+int screenshotHandlerPngImpl(int width, int height, unsigned char* data, unsigned char* palette)
+{
+    char fileName[16];
+    FILE* stream;
+    int fileIndex;
+
+    for (fileIndex = 0; fileIndex < 100000; fileIndex++) {
+        snprintf(fileName, sizeof(fileName), "scr%.5d.png", fileIndex);
+
+        stream = compat_fopen(fileName, "rb");
+        if (stream == nullptr) {
+            break;
+        }
+
+        fclose(stream);
+    }
+
+    if (fileIndex == 100000) {
+        return -1;
+    }
+
+    stream = compat_fopen(fileName, "wb");
+    if (stream == nullptr) {
+        return -1;
+    }
+    fclose(stream);
+
+    int imgLen = width * height;
+    std::vector<unsigned char> image(imgLen * 3);
+
+    for (size_t i = 0; i < imgLen; i++) {
+        image[i * 3] = palette[data[i] * 3] << 2;
+        image[i * 3 + 1] = palette[data[i] * 3 + 1] << 2;
+        image[i * 3 + 2] = palette[data[i] * 3 + 2] << 2;
+    }
+
+    unsigned error = lodepng::encode(fileName, image, width, height, LCT_RGB, 8);
+    if (error) {
+        return -1;
+    }
+
+    return 0;
+}
+
 // 0x4C9358
 void screenshotHandlerConfigure(int keyCode, ScreenshotHandler* handler)
 {
@@ -450,27 +542,28 @@ void screenshotHandlerConfigure(int keyCode, ScreenshotHandler* handler)
 // 0x4C937C
 void inputPauseForTocks(unsigned int delay)
 {
-    // NOTE: Uninline.
-    unsigned int start = getTicks();
-    unsigned int end = getTicks();
-
-    // NOTE: Uninline.
-    unsigned int diff = getTicksBetween(end, start);
-    while (diff < delay) {
+    const auto start = getTicks();
+    while (getTicksSince(start) < delay) {
         _process_bk();
-
-        end = getTicks();
-
-        // NOTE: Uninline.
-        diff = getTicksBetween(end, start);
+        // Keep servicing background work without spinning between timer ticks.
+        delay_ms(1);
     }
 }
 
 // 0x4C93B8
 void inputBlockForTocks(unsigned int ms)
 {
-    delay_ms(ms);
+    unsigned int start = getTicks();
+    while (getTicksSince(start) < ms) {
+        delay_ms(1);
+    }
 }
+
+// 0x4C93E0
+
+// 0x4C9400
+
+// 0x4C9410
 
 // 0x4C9490
 static void buildNormalizedQwertyKeys()
@@ -789,11 +882,12 @@ static void buildNormalizedQwertyKeys()
     keys[SDL_SCANCODE_RALT] = SDL_SCANCODE_RALT;
     keys[SDL_SCANCODE_HOME] = SDL_SCANCODE_HOME;
     keys[SDL_SCANCODE_UP] = SDL_SCANCODE_UP;
-    keys[SDL_SCANCODE_PAGEUP] = SDL_SCANCODE_PAGEUP;
+    keys[SDL_SCANCODE_PRIOR] = SDL_SCANCODE_PRIOR;
     keys[SDL_SCANCODE_LEFT] = SDL_SCANCODE_LEFT;
     keys[SDL_SCANCODE_RIGHT] = SDL_SCANCODE_RIGHT;
     keys[SDL_SCANCODE_END] = SDL_SCANCODE_END;
     keys[SDL_SCANCODE_DOWN] = SDL_SCANCODE_DOWN;
+    keys[SDL_SCANCODE_PAGEUP] = SDL_SCANCODE_PAGEUP;
     keys[SDL_SCANCODE_PAGEDOWN] = SDL_SCANCODE_PAGEDOWN;
     keys[SDL_SCANCODE_INSERT] = SDL_SCANCODE_INSERT;
     keys[SDL_SCANCODE_DELETE] = SDL_SCANCODE_DELETE;
@@ -808,6 +902,29 @@ int _GNW95_input_init()
     return 0;
 }
 
+static bool handleVideoEvent(const SDL_Event& event)
+{
+    switch (event.type) {
+    case SDL_RENDER_TARGETS_RESET:
+        handleRenderTargetsReset();
+        return true;
+    case SDL_RENDER_DEVICE_RESET:
+        handleRenderDeviceReset();
+        return true;
+    case SDL_WINDOWEVENT:
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        if (event.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) {
+#else
+        if (event.window.event == SDL_WINDOWEVENT_MOVED) {
+#endif
+            handleWindowDisplayChanged();
+            return true;
+        }
+        break;
+    }
+    return false;
+}
+
 // 0x4C9CF0
 void _GNW95_process_message()
 {
@@ -815,16 +932,23 @@ void _GNW95_process_message()
     // is disabled, because if we ignore it, we'll never be able to reactivate
     // it again.
 
+    KeyboardData keyboardData;
     inputReplayPumpTick();
 
-    KeyboardData keyboardData;
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        if (handleVideoEvent(e)) {
+            continue;
+        }
+
         switch (e.type) {
         case SDL_MOUSEMOTION:
         case SDL_MOUSEBUTTONDOWN:
         case SDL_MOUSEBUTTONUP:
         case SDL_MOUSEWHEEL:
+            if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) {
+                inputHandleMouseClickHook(e.button.button, e.type == SDL_MOUSEBUTTONDOWN);
+            }
             handleMouseEvent(&e);
             break;
         case SDL_FINGERDOWN:
@@ -837,14 +961,25 @@ void _GNW95_process_message()
             touch_handle_end(&(e.tfinger));
             break;
         case SDL_KEYDOWN:
-        case SDL_KEYUP:
+        case SDL_KEYUP: {
+            keyboardData.key = e.key.keysym.scancode;
+            keyboardData.down = (e.key.state & SDL_PRESSED) != 0;
+            bool syntheticSfallKey = sfall_kb_consume_synthetic_key_event(keyboardData.key, keyboardData.down);
             if (!keyboardIsDisabled()) {
-                keyboardData.key = e.key.keysym.scancode;
-                keyboardData.down = (e.key.state & SDL_PRESSED) != 0;
+                if (!e.key.repeat && !syntheticSfallKey) {
+                    int keyOverride = sfall_kb_handle_key_pressed(keyboardData.key, keyboardData.down);
+                    if (keyOverride == SDL_SCANCODE_UNKNOWN) {
+                        break;
+                    }
+                    if (keyOverride != -1) {
+                        keyboardData.key = keyOverride;
+                    }
+                }
                 inputReplayRecordKey(keyboardData.key, keyboardData.down != 0);
                 _GNW95_process_key(&keyboardData);
             }
             break;
+        }
         case SDL_WINDOWEVENT:
             switch (e.window.event) {
             case SDL_WINDOWEVENT_EXPOSED:
@@ -852,9 +987,7 @@ void _GNW95_process_message()
                 break;
             case SDL_WINDOWEVENT_ENTER:
                 // Re-assert the windowed mouse grab whenever the pointer re-enters
-                // the window. FOCUS_GAINED alone misses cases where the confine was
-                // dropped without a focus change (some WMs/compositors), which reads
-                // as "the cursor sometimes escapes the window".
+                // the window: some WMs drop the confine without a focus change.
                 if (gSdlWindowedMode && gSdlWindow != nullptr) {
                     SDL_SetWindowGrab(gSdlWindow, SDL_TRUE);
                 }
@@ -864,6 +997,13 @@ void _GNW95_process_message()
                 break;
             case SDL_WINDOWEVENT_FOCUS_GAINED:
                 gProgramIsActive = true;
+                if (gSdlRenderer == nullptr) {
+                    handleRenderDeviceReset();
+                }
+                movieHandleFocusGained();
+                if (!mouseDeviceInitMode()) {
+                    debugPrint("Failed to initialize mouse mode on focus gained: %s\n", SDL_GetError());
+                }
                 windowRefreshAll(&_scr_size);
                 audioEngineResume();
                 // Re-confine the mouse when a windowed window regains focus (SDL
@@ -874,22 +1014,16 @@ void _GNW95_process_message()
                 break;
             case SDL_WINDOWEVENT_FOCUS_LOST:
                 gProgramIsActive = false;
-                // Explicitly RELEASE the windowed mouse grab on focus loss. SDL keeps
-                // the grab FLAG set across focus changes, so re-calling
-                // SetWindowGrab(TRUE) on FOCUS_GAINED is a no-op and the WM never
-                // re-confines — the cursor escapes after the first alt-tab. Dropping
-                // it here makes the regain a real off->on transition that re-applies
-                // the confine. Also lets alt-tab leave the window freely.
+                mouseDeviceInitMode();
+                // Release the windowed grab on focus loss. SDL keeps the grab flag
+                // across focus changes, so without this the re-grab on FOCUS_GAINED
+                // is a no-op and the cursor escapes after the first alt-tab.
                 if (gSdlWindowedMode && gSdlWindow != nullptr) {
                     SDL_SetWindowGrab(gSdlWindow, SDL_FALSE);
                 }
-                // Keep audio running while a movie plays: the MVE player syncs
-                // playback to the audio clock, so pausing the device stalls the
-                // movie forever — and it stalls inside gameMoviePlay's own blocking
-                // loop, which on the network viewer wedges the server in the movie
-                // barrier with no escape but a hard kill. Movies are meant to play
-                // through even when the window is not focused; FOCUS_GAINED's resume
-                // is a harmless no-op when we never paused.
+                // Keep audio running while a movie plays: the MVE player syncs to
+                // the audio clock, so pausing the device stalls the movie forever,
+                // and on a network viewer that wedges the server's movie barrier.
                 if (!gameMovieIsPlaying()) {
                     audioEnginePause();
                 }
@@ -906,7 +1040,7 @@ void _GNW95_process_message()
 
     if (gProgramIsActive && !keyboardIsDisabled()) {
         // NOTE: Uninline
-        int tick = getTicks();
+        int tick = getRealTicks();
 
         for (int key = 0; key < SDL_NUM_SCANCODES; key++) {
             RepeatInfo* ptr = &(_GNW95_key_time_stamps[key]);
@@ -946,7 +1080,7 @@ static void _GNW95_process_key(KeyboardData* data)
 
     RepeatInfo* ptr = &(_GNW95_key_time_stamps[scanCode]);
     if (data->down == 1) {
-        ptr->tick = getTicks();
+        ptr->tick = getRealTicks();
         ptr->repeatCount = 0;
     } else {
         ptr->tick = -1;
@@ -975,8 +1109,32 @@ void beginTextInput()
     SDL_StartTextInput();
 }
 
+// Also tells SDL where the text is, so on-screen keyboards and input methods don't cover it.
+void beginTextInput(int win, int x, int y, int width, int height)
+{
+    // SDL wants window coordinates, and can't convert to them before 2.0.18.
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    Rect rect;
+    if (windowGetRect(win, &rect) == 0) {
+        int left = rect.left + x;
+        int top = rect.top + y;
+        int right = left + width;
+        int bottom = top + height;
+        SDL_RenderLogicalToWindow(gSdlRenderer, left, top, &left, &top);
+        SDL_RenderLogicalToWindow(gSdlRenderer, right, bottom, &right, &bottom);
+        SDL_Rect textRect = { left, top, right - left, bottom - top };
+        SDL_SetTextInputRect(&textRect);
+    }
+#endif
+    beginTextInput();
+}
+
 void endTextInput()
 {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    SDL_Rect none = { 0, 0, 0, 0 };
+    SDL_SetTextInputRect(&none);
+#endif
     SDL_StopTextInput();
 }
 

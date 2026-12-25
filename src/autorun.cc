@@ -7,20 +7,21 @@
 #endif
 
 #ifdef _WIN32
-// 0x530010
+// 0x530010 autorun_mutex
 static HANDLE gInterplayGenericAutorunMutex;
 #endif
 
 namespace fallout {
 
-// 0x4139C0
+// 0x4139C0 autorun_mutex_create
 bool autorunMutexCreate()
 {
 #ifdef _WIN32
     // Headless probes (golden gates, CI) must run alongside a real game instance
     // and alongside each other. The single-instance lock is a desktop
     // convenience, not a correctness guard, so it does not apply to them.
-    if (getenv("F2_HEADLESS_PROBE") != nullptr) {
+    // F2_ALLOW_SECOND_COPY=1 asks for the same (the client proofs run side by side).
+    if (getenv("F2_HEADLESS_PROBE") != nullptr || getenv("F2_ALLOW_SECOND_COPY") != nullptr) {
         return true;
     }
 
@@ -34,7 +35,7 @@ bool autorunMutexCreate()
     return true;
 }
 
-// 0x413A00
+// 0x413A00 autorun_mutex_destroy
 void autorunMutexClose()
 {
 #ifdef _WIN32

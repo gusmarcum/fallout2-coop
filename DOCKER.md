@@ -12,7 +12,8 @@ cp .env.example .env
 
 Edit `.env` and set `F2_GAME_PATH` to the absolute path of the Fallout 2
 installation. It must contain at least `master.dat`, `critter.dat`, `patch000.dat`,
-and `data`. On Linux, also set `F2_UID` and `F2_GID` to the output of `id -u` and
+`data`, and since 2.0 `ce.dat` (from the release zip, or the folder `files/ce.dat` of
+this repository). On Linux, also set `F2_UID` and `F2_GID` to the output of `id -u` and
 `id -g` so the server can write its saves.
 
 ```sh

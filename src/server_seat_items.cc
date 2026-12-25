@@ -84,14 +84,14 @@ int serverSeatItemsOnFirstMapLoad()
         }
 
         Object* container = nullptr;
-        for (Object* obj = objectFindFirstAtLocation(rule.elevation, rule.tile); obj != nullptr; obj = objectFindNextAtLocation()) {
+        for (Object* obj = objectFindFirstAtLocation(static_cast<MapElevation>(rule.elevation), rule.tile); obj != nullptr; obj = objectFindNextAtLocation()) {
             if (obj->pid == rule.containerPid) {
                 container = obj;
                 break;
             }
         }
 
-        const char* itemName = protoGetName(rule.itemPid);
+        const char* itemName = protoGetName(ProtoId(rule.itemPid));
         if (itemName == nullptr) {
             itemName = "?";
         }
@@ -111,7 +111,7 @@ int serverSeatItemsOnFirstMapLoad()
             // hand to the owner. A new object takes a netId at creation on the server
             // (object.cc), and the map-load tail renumbers the whole world anyway.
             Object* item = nullptr;
-            if (objectCreateWithPid(&item, rule.itemPid) != 0 || item == nullptr) {
+            if (objectCreateWithProtoId(&item, ProtoId(rule.itemPid)) != 0 || item == nullptr) {
                 break;
             }
             _obj_disconnect(item, nullptr);

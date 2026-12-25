@@ -23,7 +23,7 @@ struct Program;
 
 constexpr int kMaxPlayerActors = 8; // arbitrary sane cap; N is env-driven
 
-// The dude pid: critter type (PID_TYPE is value >> 24), list index 0.
+// The dude pid: critter type (objectTypeFromPid is value >> 24), list index 0.
 constexpr int kPlayerActorPidBase = 0x1000000;
 
 // Reserved pids for EXTRA player actors' character sheets

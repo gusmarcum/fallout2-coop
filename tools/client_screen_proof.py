@@ -151,7 +151,7 @@ of what it draws (F2_VIEWER_SHOT_EVERY) and what the server receives from it.
   corpsesync2  The same with the real client in the other seat.
 
   oldsave  Saves made by the released servers load on the one under test: each of
-         f2_server-v141/v140/v132/v131.exe found in the game folder makes a world (the
+         f2_server-v143/v142/v141/v140/v132/v131.exe found in the game folder makes a world (the
          host with experience and a pistol, the party in the Den, the clock run forward,
          somebody killed) and saves it; the server under test is started on that save and
          the real client joins as the saved host. The host must be where and what it was,
@@ -361,10 +361,24 @@ def unthrottle(proc):
     return proc
 
 
+def loaded_map():
+    """The map the server loaded last, by its own debug log (F2_SERVER_DEBUG_LOG)."""
+    try:
+        text = open(os.path.join(gamedir, "f2_server-debug.log"), encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+    names = re.findall(r"MAP LOAD: (\S+)", text)
+    return names[-1].lower() if names else ""
+
+
 def boot():
     global srv, log
     env = clean_env()
-    env.update({"F2_SERVER_MAP": "arvillag.map", "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
+    if what.startswith("mod"):
+        env["F2_SERVER_DEBUG_LOG"] = "1"
+    if what == "corpseloot":
+        env.setdefault("F2_SERVER_SEED", "7")  # dice with which the raider does not catch the thief
+    env.update({"F2_SERVER_MAP": os.environ.get("PROBE_START", "arvillag.map"), "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
                 "F2_SERVER_PACE_MS": "100", "F2_AUTOSAVE_SECS": "0", "F2_SERVER_KEEPALIVE": "1",
                 "F2_TRACE_EVENTS": "1"})
     log = open(logpath, "w")
@@ -376,7 +390,7 @@ def join(extra):
     """Start the real client as the second player. Returns the process."""
     env = clean_env()
     env.update({"F2_CLIENT_CONNECT": "127.0.0.1:%d" % port, "F2_PLAYER_NAME": "Brother",
-                "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy"})
+                "F2_ALLOW_SECOND_COPY": "1", "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy"})
     env.update(extra)
     # The client's stderr goes to a file: with F2_TRACE_EVENTS it carries the mirror's
     # inventory lines ([inv-apply]), which the npcloot proof reads.
@@ -399,10 +413,19 @@ def leave(proc):
     except Exception:
         pass
     time.sleep(2.0)
-    # The kill can land in the middle of a screenshot being written. Every screenshot of
-    # a run is the same size, so one that is not is the one cut short: it would not open.
+    # The kill can land in the middle of a screenshot being written, and that one would not
+    # open. The current engine base writes PNG, whose size changes with the picture: the
+    # newest is opened to see. Every BMP of a run is the same size, so one that is not is
+    # the one cut short.
     shots = screenshots()
-    if len(shots) >= 2:
+    if shots and shots[-1].endswith(".png"):
+        from PIL import Image
+        try:
+            with Image.open(shots[-1]) as im:
+                im.load()
+        except Exception:
+            os.remove(shots[-1])
+    elif len(shots) >= 2:
         sizes = [os.path.getsize(path) for path in shots]
         usual = max(set(sizes), key=sizes.count)
         for path, size in zip(shots, sizes):
@@ -412,7 +435,10 @@ def leave(proc):
 
 
 def screenshots():
-    return sorted(glob.glob(os.path.join(gamedir, "scr*.bmp")))
+    """The client's pictures, oldest first. By time, not by name: it takes the lowest free
+    number for each, so after some were deleted the newest is not the last by name."""
+    return sorted(glob.glob(os.path.join(gamedir, "scr*.bmp")) + glob.glob(os.path.join(gamedir, "scr*.png")),
+                  key=lambda path: (os.path.getmtime(path), path))
 
 
 def drop_screenshots():
@@ -677,13 +703,24 @@ def prove_invhp():
     drop_screenshots()
 
 
+def inventory_top(h):
+    """Where the inventory window (377 high) starts: the current engine base centres it in
+    the space above the 100 pixel interface bar, where the old one used the whole screen."""
+    return (h - 100 - 377) // 2
+
+
+def dialog_top(h):
+    """The same for the 480 high talk and trade screen."""
+    return (h - 100 - 480) // 2
+
+
 def summary_area(path):
     """The inventory's stats panel: the window is 499x377, centred on the screen, and the
     panel is at x 297..440, y 44..232 inside it."""
     from PIL import Image
     im = Image.open(path).convert("RGB")
     w, h = im.size
-    left, top = (w - 499) // 2, (h - 377) // 2
+    left, top = (w - 499) // 2, inventory_top(h)
     return im.crop((left + 297, top + 44, left + 440, top + 232)).tobytes()
 
 
@@ -1188,7 +1225,7 @@ def trade_list_area(path):
     im = Image.open(path).convert("RGB")
     w, h = im.size
     left = (w - 640) // 2 + 80
-    top = (h - 480) // 2 + 290
+    top = dialog_top(h) + 290
     return im.crop((left + 29, top + 30, left + 93, top + 30 + 144)).tobytes()
 
 
@@ -1246,7 +1283,7 @@ def boot_as_start_server(load_slot=None):
     env.update({"F2_SERVER_NET": str(port), "F2_SERVER_PACE_MS": "100", "F2_AUTOSAVE_SECS": "300",
                 "F2_SERVER_KEEPALIVE": "1", "F2_SERVER_NAME": "Fallout 2 Co-op"})
     if load_slot is None:
-        env["F2_SERVER_MAP"] = "artemple.map"
+        env["F2_SERVER_MAP"] = "new"
     else:
         env["F2_SERVER_LOAD"] = str(load_slot)
     log = open(logpath, "a")
@@ -1357,6 +1394,7 @@ def prove_corpseloot():
     during = re.findall(r"\[inv-full\] net=%d items=(\d+) " % raider, client_stderr())
     check("a raider stood by the host and was given a stick of dynamite, which the observer's game mirrored",
           raider > 0 and opened and planted and len(during) >= 1 and int(during[-1]) >= 1,
+          ("THE RAIDER CAUGHT THE THIEF, which is only dice: try another F2_SERVER_SEED; " if " caught=1 " in logtext() else "") +
           "raider net %d; session opened %s; planted %s; observer's copy of its pack, items: %s"
           % (raider, opened, planted, during[-3:]))
 
@@ -1510,7 +1548,7 @@ def prove_reloads():
     # (154, 286) to (244, 347). The cursor starts in the middle of the screen and every
     # move is relative.
     slot_x, slot_y = 320 + 267 + 94, 620 + 26 + 33
-    win_x, win_y = (1280 - 499) // 2, (720 - 377) // 2
+    win_x, win_y = (1280 - 499) // 2, inventory_top(720)
     row_x, row_y = win_x + 44 + 32, win_y + 35 + 24
     hand_x, hand_y = win_x + 199, win_y + 316
     write_keys([(1500, KEY_N), (1530, KEY_N), (1900, KEY_ENTER), (3300, KEY_I), (3560, KEY_ESCAPE)])
@@ -1577,6 +1615,8 @@ def prove_firstjoin():
     # join.cmd starts it, three times: a new name on a new game (through the creation
     # screen), the same name again on the now empty server, and once more after the server
     # was restarted from the quicksave the player made with F6.
+    # A mod may start in the dark: Et Tu's cave has a light share of 0.07, a black screen 0.
+    drawn = float(os.environ.get("PROBE_LIT", "0.3"))
     boot_as_start_server()
     alive, debug, text, lit = join_as_join_cmd("Sister", creation_keys(600), 55)
     made = "created character -> create" in debug
@@ -1587,7 +1627,7 @@ def prove_firstjoin():
           joined, "snapshot loaded %s, login seen by the server %s"
           % ("snapshot loaded" in debug, "control claimed by session" in text))
     fixed("the game was drawn, not a black screen",
-          len(lit) >= 3 and min(lit) > 0.3,
+          len(lit) >= 3 and min(lit) > drawn,
           "%d late screenshots, lit share of the world view %s" % (len(lit), ["%.2f" % v for v in lit[:4]]))
     if not joined:
         return  # nothing below can happen on a build with the defect
@@ -1599,7 +1639,7 @@ def prove_firstjoin():
     check("the empty, frozen server still answered that it knows the name, so no creation screen opened",
           alive and known == ["known"] and "created character" not in debug, "account answer %s" % known)
     check("the returning player was sent the world and logged in again",
-          "snapshot loaded" in debug and "control claimed by session" in text and len(lit) >= 3 and min(lit) > 0.3,
+          "snapshot loaded" in debug and "control claimed by session" in text and len(lit) >= 3 and min(lit) > drawn,
           "snapshot loaded %s, login %s, %d late screenshots" % ("snapshot loaded" in debug,
                                                                  "control claimed by session" in text, len(lit)))
     saved = "quicksave -> slot 16 ok" in text and os.path.exists(os.path.join(gamedir, "data", "SAVEGAME", "SLOT16", "SAVE.DAT"))
@@ -1613,7 +1653,7 @@ def prove_firstjoin():
     known = re.findall(r"client-viewer: account 'Sister' is (\w+)", debug)
     check("after a restart from the save the server knows the name and the player gets in, world drawn",
           alive and known == ["known"] and "snapshot loaded" in debug and "control claimed by session" in text
-          and len(lit) >= 3 and min(lit) > 0.3,
+          and len(lit) >= 3 and min(lit) > drawn,
           "account answer %s, snapshot loaded %s, login %s, %d late screenshots"
           % (known, "snapshot loaded" in debug, "control claimed by session" in text, len(lit)))
 
@@ -1970,7 +2010,7 @@ def prove_armorview():
     # list's first row is at (46, 35), 64 by 48; the armor slot at (154, 183), 90 by 61;
     # the body at (176, 37), 60 by 100. The cursor starts in the middle of the screen
     # and every move is relative.
-    win_x, win_y = (1280 - 499) // 2, (720 - 377) // 2
+    win_x, win_y = (1280 - 499) // 2, inventory_top(720)
     row_x, row_y = win_x + 46 + 32, win_y + 35 + 24
     slot_x, slot_y = win_x + 154 + 45, win_y + 183 + 30
     write_keys([(1500, KEY_I)])
@@ -1981,8 +2021,8 @@ def prove_armorview():
             (2500, 0, 0, 1), (2520, row_x - slot_x, row_y - slot_y, 1), (2550, 0, 0, 0)]))
     drop_screenshots()
     game = join({"F2_INPUT_REPLAY": tracepath, "F2_VIEWER_SHOT_EVERY": "10", "F2_TRACE_EVENTS": "1"})
-    watcher = ShotWatcher(lambda w, h: [((w - 499) // 2 + 176, (h - 377) // 2 + 37,
-                                         (w - 499) // 2 + 236, (h - 377) // 2 + 137)])
+    watcher = ShotWatcher(lambda w, h: [((w - 499) // 2 + 176, inventory_top(h) + 37,
+                                         (w - 499) // 2 + 236, inventory_top(h) + 137)])
     time.sleep(14)
     joined = "control claimed by session" in logtext()
     admin("give %d" % LEATHER_ARMOR, 0.5)
@@ -2048,12 +2088,13 @@ def prove_tradeunload():
     # of its own list (look), a held click with the cursor drawn 14 pixels down (the
     # menu's second line: Unload), and a click on the first thing in Tubby's list (look).
     #
-    # Screen geometry, 1280x720: the dialog frame (640 by 480) is centred; its lower
+    # Screen geometry, 1280x720: the dialog frame (640 by 480) is centred
+    # above the interface bar; its lower
     # panel starts 290 down and the Barter button is at (593, 41) in it, 14 by 14; the
     # trade window is at (80, 290) in the frame and its lists' first rows are at
     # (29, 35) and (388, 35), 64 by 48. The cursor starts in the middle of the screen and
     # every move is relative.
-    frame_x, frame_y = (1280 - 640) // 2, (720 - 480) // 2
+    frame_x, frame_y = (1280 - 640) // 2, dialog_top(720)
     barter_x, barter_y = frame_x + 593 + 7, frame_y + 290 + 41 + 7
     mine_x, mine_y = frame_x + 80 + 29 + 32, frame_y + 290 + 35 + 24
     his_x, his_y = frame_x + 80 + 388 + 32, frame_y + 290 + 35 + 24
@@ -2378,6 +2419,410 @@ def prove_syncwalk(seat=1):
     check("the client ran through all of it without stopping", alive)
 
 
+def prove_modwalk():
+    global game
+    # Not one fix: a mod's maps, walked by a party of two. PROBE_MAPS is "name:index,..." (the
+    # index is the map's section in maps.txt). The real client joins a session a wire client
+    # hosts, the operator takes the party to each map in turn, and after each the client's
+    # copy of the world must match the server's, object for object. A map where a fight
+    # starts by itself is named as such: the client shows each blow in turn and is behind
+    # the server by design. --keep saves the last picture of every map under its name.
+    host, seated = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "60"})
+    check("the real client joined a session another player hosts", seated)
+    clean = []
+    for item in os.environ["PROBE_MAPS"].split(","):
+        name, index = item.split(":")
+        drop = screenshots()
+        arrived = time.time()
+        mark, dmark = len(logtext()), len(client_debug_log())
+        loaded_before = loaded_map()
+        try:
+            out = admin("entermap %s" % index, 5.0)
+            admin("movdone", 0.3)
+            if index == "0":
+                # Map 0 in a transition is the world map. The map numbered 0 is the open
+                # desert: walk off the town's circle and go in where nothing is. Which
+                # places are desert is the mod's own affair: PROBE_DESERT is "x y,x y,...".
+                for place in os.environ.get("PROBE_DESERT", "473 330").split(","):
+                    host.send("wmmove %s" % place, 6.0)
+                    host.send("wmenter", 6.0)
+                    if loaded_map() == name.lower() + ".map":
+                        break
+                    admin("entermap 0", 5.0)
+            where = loaded_map()
+        except OSError as error:
+            check("%s: the server still answers" % name, False, "%s; exit code %s; %s" % (error, srv.poll(), logtext()[-300:]))
+            break
+        # A conversation a map opens by itself holds the party there, and a trader's goods sit
+        # in a hidden box until the talk is over (the script's own doing), so it is ended
+        # before anything is compared. Somebody who starts again when hung up on is answered.
+        talked = "[dialog] ENTER" in logtext()[mark:]
+        for word in ["dend", "dend"] + ["dsay 0"] * 8:
+            if logtext()[mark:].count("[dialog] ENTER") <= logtext()[mark:].count("[dialog] LEAVE"):
+                break
+            admin(word, 1.0)
+        if talked:
+            time.sleep(1.5)
+        count, lines, objects, aside = audit_client(name)
+        if count:
+            time.sleep(3.0)
+            first = lines
+            count, lines, objects, aside = audit_client(name)
+            lines = [line for line in lines if line in first]
+            count = None if count is None else len(lines)
+        fight = "COMBAT ENTER" in client_debug_log()[dmark:]
+        said = [l for l in logtext()[mark:].splitlines() if re.search("WIPE|INVARIANT|answered headless|refus|failed", l)]
+        # By time, not by name: the client takes the lowest free number for each picture.
+        shots = screenshots()
+        if keep is not None and len(shots) >= 2 and os.path.getmtime(shots[-2]) > arrived + 3.0:
+            os.makedirs(keep, exist_ok=True)
+            shutil.copy2(shots[-2], os.path.join(keep, name + os.path.splitext(shots[-2])[1]))
+        for path in drop:
+            if path in shots[:-2]:
+                os.remove(path)
+        there = where == name.lower() + ".map"
+        if not there and where == loaded_before and len(clean) > 0:
+            # Nobody plays the fight the party is in, so it never ends and holds them there.
+            # mod_walk.py goes on from here with a new server.
+            print("HELD on %s before %s" % (where, name))
+            break
+        alive = game.poll() is None and srv.poll() is None
+        ok = alive and there and count == 0 and objects > 0
+        clean.append(ok)
+        check("%s: both players arrived and the client's world matches the server's" % name, ok,
+              "%s objects, %s differences%s%s%s%s" % (objects, "no verdict," if count is None else count,
+              ("; a fight was on" if fight else "") + ("; a conversation opened" if talked else "")
+              + ("" if there else "; THE PARTY IS NOT THERE, IT IS ON " + (where or "?")), "" if alive else "; client exit %s, server exit %s" % (game.poll(), srv.poll()),
+              "; server said: " + " / ".join(l[:140] for l in said[:3]) if said else "",
+              ": " + " | ".join(lines[:4]) if lines else ""))
+        if not alive:
+            break
+    leave(game)
+    game = None
+
+
+def prove_scriptperk():
+    global game
+    # A perk a mod's script gives (sfall's set_fake_perk) belongs to the player it was given
+    # to and shows on that player's own character sheet. The Restoration Project's one is
+    # the EPA's talking toaster: repaired, it thanks whoever talks to it with a perk. The
+    # wire host repairs it, the real client (the second player) has the conversation. The
+    # client must hold the perk at once, still hold it after leaving and joining again, and
+    # after the world was saved and loaded; the host must not have it. Needs a game folder
+    # with the Restoration Project in it. PROBE_TOASTER is "map index:floor:tile:pid".
+    index, floor, tile, pid = os.environ.get("PROBE_TOASTER", "171:2:20945:0x02000768").split(":")
+    keys = [(start + offset, KEY_C) for start in range(420, 20000, 600) for offset in (0, 300)]
+
+    def held(text):
+        return [(int(slot), int(count)) for slot, count in re.findall(r"\[psht\] scripted perks slot=(\d+) count=(\d+)", text)]
+
+    host, seated = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "60"})
+    check("the real client joined a session another player hosts", seated)
+    admin("entermap %s" % index, 6.0)
+    admin("movdone", 0.5)
+    for slot in (0, 1):
+        admin("elevate %d %s" % (slot, floor), 0.3)
+    for slot, step in ((0, -1), (1, 1)):
+        admin("place %d %d" % (slot, int(tile) + step), 0.3)
+    time.sleep(1.0)
+    rows = [row for row in host.objects() if row[1] == int(pid, 16) and row[2] == int(tile)]
+    check("the toaster is on the map", bool(rows), str(rows[-1:]))
+    net = rows[-1][0] if rows else 0
+    repaired = False
+    admin("sp 0 90", 0.3)
+    admin(NL.join(["skillup 0 13"] * 60), 1.0)
+    for tries in range(1, 41):
+        mark = len(logtext())
+        host.send("skill %d 13" % net, 0.7)
+        if re.search(r"\[xp\].* 450 ", logtext()[mark:]):
+            repaired = True
+            break
+    check("the host repaired it", repaired, "%d tries" % tries)
+    mark = len(client_stderr())
+    for _ in range(3):
+        admin("dsay 0", 0.1)
+    admin("useobj %d 1" % net, 4.0)
+    got = held(client_stderr()[mark:])
+    check("the second player's client was sent the perk after the conversation", (1, 1) in got, str(got[-4:]))
+    check("the host was not given it", not any(slot == 0 and count for slot, count in got), str(got[-4:]))
+    leave(game)
+    game = None
+
+    write_keys(keys)
+    game = join({"F2_TRACE_EVENTS": "1", "F2_INPUT_REPLAY": tracepath, "F2_VIEWER_SHOT_EVERY": "60"})
+    time.sleep(22)
+    got = held(client_stderr())
+    check("joining again, the player still has it", (1, 1) in got and (0, 1) not in got, str(got[-4:]))
+    out = admin("save 3", 3.0)
+    alive = leave(game)
+    game = None
+    check("the client was still running", alive)
+    shots = screenshots()
+    if keep is not None:
+        os.makedirs(keep, exist_ok=True)
+        for path in shots[-14:]:
+            shutil.copy2(path, keep)
+    out += " / " + admin("load 3", 8.0)
+    game = join({"F2_TRACE_EVENTS": "1"})
+    time.sleep(16)
+    got = held(client_stderr())
+    check("the world saved and loaded, the player still has it", (1, 1) in got and (0, 1) not in got, str(got[-4:]) + " " + out[-160:].replace(NL, " "))
+    leave(game)
+    game = None
+
+
+def prove_modrules():
+    global game
+    # The rules and labels a mod's scripts set (script_settings.h) are set on the server and
+    # must reach every player's own screens. Needs a game folder with Fallout Et Tu in it: it
+    # sets the skill limit, power armor's weight, the hour a night's rest ends and more. The
+    # real client, the second player, opens the Pip-Boy's alarm clock for the picture.
+    # PROBE_MAPS is three of its maps ("name:index,...").
+    line = re.compile(r"\[setting\] (sent|got) kind=(\d+) a=(-?\d+) b=(-?\d+) value=(-?\d+) ?(.*)")
+
+    def rules(text):
+        held = {}
+        for what, kind, a, b, value, words in line.findall(text):
+            held[int(kind), int(a), int(b)] = (int(value), words.strip())
+        return held
+
+    def hour():
+        return int(re.findall(r"gametime=(\d+)", admin("timeskip 1", 0.6))[-1]) // 36000 % 24
+
+    host = Host()
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    write_keys([(900, KEY_P)])
+    with open(tracepath, "a") as trace:
+        trace.write("M 1020 -5000 -5000 0%sM 1030 %d %d 0%sM 1040 0 0 1%sM 1046 0 0 0%s"
+                    % (NL, (1280 - 640) // 2 + 124 + 8, (720 - 480) // 2 + 13 + 6, NL, NL, NL))
+    drop_screenshots()
+    game = join({"F2_TRACE_EVENTS": "1", "F2_INPUT_REPLAY": tracepath, "F2_VIEWER_SHOT_EVERY": "60"})
+    time.sleep(24)
+    shots = screenshots()
+    if keep is not None and len(shots) >= 2:
+        os.makedirs(keep, exist_ok=True)
+        shutil.copy2(shots[-2], os.path.join(keep, "alarmclock" + os.path.splitext(shots[-2])[1]))
+    sent, got = rules(logtext()), rules(client_stderr())
+    check("the mod's scripts set rules on the server", len(sent) >= 5, "%d of them: kinds %s" % (len(sent), sorted({k[0] for k in sent})))
+    check("the second player's game holds the same ones", bool(sent) and sent == got,
+          "%d of %d; %s" % (len(got), len(sent), [k for k in sent if sent[k] != got.get(k)][:5]))
+    check("the skill limit is among them", (2, 0, 0) in got, str(got.get((2, 0, 0))))
+
+    # A night's rest ends at the mod's hour, on the server's clock.
+    hours = {k[1]: v[0] for k, v in sent.items() if k[0] == 13}
+    host.send("restopt 8", 4.0)
+    check("a rest until morning ends at the mod's hour", 8 in hours and hour() == hours[8], "mod's hours %s, now %d o'clock" % (hours, hour()))
+
+    # Maps come and go: what a script does to an item on every map must not pile up.
+    weights = []
+    for item in os.environ["PROBE_MAPS"].split(","):
+        admin("entermap %s" % item.split(":")[1], 6.0)
+        admin("movdone", 0.3)
+        for _ in range(3):
+            admin("dend", 0.3)
+        now = rules(logtext())
+        weights.append({k[1:]: v[0] for k, v in now.items() if k[0] == 1})
+    moved = [k for k in weights[0] if k[0] >> 24 == 0 and any(w.get(k) != weights[0][k] for w in weights)]
+    check("no item's numbers grow from map to map", len(weights) >= 3 and not moved,
+          "%d numbers; changed: %s" % (len(weights[0]), [(k, [w.get(k) for w in weights]) for k in moved][:4]))
+    sent, got = rules(logtext()), rules(client_stderr())
+    check("after those maps the player's game still holds what the server has", sent == got,
+          str([(k, sent[k], got.get(k)) for k in sent if sent[k] != got.get(k)][:5]))
+
+    alive = leave(game)
+    game = None
+    check("the client was still running", alive)
+
+
+def prove_modtrait():
+    # Fallout Et Tu's Night Person: 2 Perception and 2 Intelligence more at night, and 2 more
+    # skill points a level. Its script keeps one switch for the whole game (PROBE_NIGHTVAR is
+    # the number of GVAR_NIGHT_PERSON_ACTIVE). The first player has the trait, the second
+    # does not. A talk by either one runs the script; the second player's numbers must never
+    # move, and the skill points of a level are each player's own. Two wire players.
+    def sheet(slot):
+        out = admin("sheet %d" % slot, 0.6)
+        return int(re.findall(r"unspent (\d+)", out)[-1]), [int(v) for v in re.findall(r"traits (-?\d+)/(-?\d+)", out)[-1]]
+
+    def special(slot):
+        """[Perception, Intelligence] as they stand"""
+        out = admin("stat %d" % slot, 0.6).lower()
+        return [int(re.findall(r"\b%s\s+base \d+, current (\d+)" % name, out)[-1]) for name in ("pe", "in")]
+
+    def hour():
+        return int(re.findall(r"gametime=(\d+)", admin("timeskip 1", 0.6))[-1]) // 36000 % 24
+
+    host = Host()
+    time.sleep(1.5)
+    host.send("create 5 6 5 7 6 6 5 -1 -1 -1 13 -1", 0.5)  # 13: Sex Appeal's place in Fallout 2
+    host.send("login Tester", 2.0)
+    second = Host()
+    time.sleep(1.0)
+    second.send("create 5 5 5 7 5 8 5 -1 -1 -1 -1 -1", 0.5)
+    second.send("login Brother", 3.0)
+    check("only the first has the trait", 13 in sheet(0)[1] and 13 not in sheet(1)[1], "%s %s" % (sheet(0)[1], sheet(1)[1]))
+    var = os.environ["PROBE_NIGHTVAR"]
+    # A joiner is sent the world twice: before the login, and again with the new player in it
+    # and everybody renumbered. The later row for the same body on the same tile is the good one.
+    people = list({(row[1], row[2]): row for row in second.objects()
+                   if row[1] >> 24 == 1 and row[2] > 0 and row[1] not in (0x1000000, 0x1FFFF01)}.values())
+
+    def talk(who, slot):
+        """That player has a talk with somebody. True if one opened."""
+        for row in talk.known or people:
+            mark = len(logtext())
+            admin("place %d %d" % (slot, row[2] + 1), 0.2)
+            who.send("talk %d" % row[0], 1.6)
+            if "[dialog] ENTER" in logtext()[mark:]:
+                talk.known = [row]
+                for _ in range(3):
+                    admin("dend", 0.4)
+                return True
+        return False
+
+    talk.known = None
+    base, seen, talks = [special(0), special(1)], [], []
+    for skip, turns in ((0, "01"), (16 * 60, "01"), (12 * 60, "1"), (12 * 60, "1")):
+        if skip:
+            admin("timeskip %d" % skip, 1.5)
+        for turn in turns:
+            talks.append(talk(host if turn == "0" else second, int(turn)))
+        seen.append((hour(), int(admin("gvar %s" % var, 0.4).split("=")[-1].split()[0]), special(0), special(1)))
+    check("both players could talk to somebody", all(talks), "%s, %d people here" % (talks, len(people)))
+    more = [value + 2 for value in base[0]]
+    check("the trait's points come at night and go by day, whoever talks", [s[2] for s in seen] == [base[0], more, base[0], more],
+          "(hour, switch, first player's PE and IN, second's): %s" % seen)
+    check("the other player's numbers never move", all(s[3] == base[1] for s in seen), str(base[1]))
+    before = [sheet(0), sheet(1)]
+    for slot in (0, 1):
+        admin("xp %d 1000" % slot, 0.8)
+    usual = [5 + 2 * base[slot][1] for slot in (0, 1)]  # by day: the points of the night do not count
+    gained = [sheet(slot)[0] - before[slot][0] for slot in (0, 1)]
+    check("a level gives each player their own skill points", gained == [usual[0] + 2, usual[1]],
+          "gained %s, the usual is %s, the trait gives 2 more" % (gained, usual))
+
+
+def prove_modstory():
+    global game
+    # Fallout Et Tu's way to its ending, by a party of two. The Cathedral and the Military Base
+    # blow up when the party reaches the travel map afterwards (a script that waits for that
+    # change of screen), each with its film, and once both are gone the trip ends at Vault 13's
+    # door, where the Overseer waits. The switches are set by hand; the numbers are those of
+    # the mod's vault13.gam.
+    MASTER, VATS, WATER, MASTER_FILM, VATS_FILM = 1018, 1017, 1101, 1316, 1180
+
+    def switch(number, value=None):
+        out = admin("gvar %d%s" % (number, "" if value is None else " %d" % value), 0.5)
+        return int(re.findall(r"= (-?\d+)", out)[-1])
+
+    host, seated = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "60"})
+    check("the real client joined a session another player hosts", seated)
+    admin("entermap 0", 5.0)
+    check("nothing blows up before its time", switch(MASTER_FILM) == 0 and switch(VATS_FILM) == 0)
+    host.send("wmenter", 5.0)
+    admin("movdone", 0.3)
+    switch(MASTER, 1)
+    mark = len(logtext())
+    admin("entermap 0", 5.0)
+    first = logtext()[mark:]
+    check("the Cathedral goes when the party reaches the travel map", switch(MASTER_FILM) == 1 and switch(VATS_FILM) == 0,
+          " / ".join(line[:90] for line in first.splitlines() if re.search("movie|MOVIE", line))[:300])
+    for _ in range(2):
+        host.send("movdone", 0.3)
+        admin("movdone", 0.3)
+    host.send("wmmove 1150 60", 5.0)
+    host.send("wmenter", 5.0)
+    admin("movdone", 0.3)
+    between = loaded_map()
+    switch(VATS, 1)
+    switch(WATER, 2)
+    admin("entermap 0", 5.0)
+    check("the Military Base goes the same way", switch(VATS_FILM) == 1, "from %s" % between)
+    for _ in range(2):
+        host.send("movdone", 0.3)
+        admin("movdone", 0.3)
+    host.send("wmmove 1250 160", 1.0)  # the meeting comes with the next steps of the trip
+    until = time.time() + 30
+    while time.time() < until and "entered map=35 " not in logtext()[mark:]:
+        time.sleep(1.0)
+        admin("movdone", 0.3)
+    check("with both gone the trip ends at Vault 13's door", "entered map=35 " in logtext()[mark:],
+          str(re.findall(r"entered map=\d+", logtext()[mark:])))
+    alive = leave(game)
+    game = None
+    check("the client was still running", alive)
+    if keep is not None:
+        os.makedirs(keep, exist_ok=True)
+        shots = screenshots()
+        for path in shots[::max(1, len(shots) // 10)]:
+            shutil.copy2(path, keep)
+
+
+def prove_modending():
+    global game
+    # Fallout Et Tu's ending itself, by a party of two at Vault 13's door: the slides, then the
+    # Overseer comes out and talks, then the credits, then the party stands in the desert and
+    # the game goes on. The world waits for whoever is still watching.
+    MASTER_FILM, VATS_FILM, MASTER, VATS, WATER = 1316, 1180, 1018, 1017, 1101
+
+    def happened(text, since, seconds):
+        until = time.time() + seconds
+        while time.time() < until:
+            if text in logtext()[since:]:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def shown(text, seconds):
+        until = time.time() + seconds
+        while time.time() < until:
+            for at, line in list(client.lines):
+                if text in line:
+                    return at
+            time.sleep(0.5)
+        return None
+
+    host, seated = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "60"})
+    check("the real client joined a session another player hosts", seated)
+    admin("entermap 35", 6.0)  # every game starts here, and the scene is not for the first visit
+    admin("entermap %s" % os.environ.get("PROBE_AWAY", "2"), 6.0)
+    for number, value in ((MASTER, 1), (VATS, 1), (WATER, 2), (MASTER_FILM, 1), (VATS_FILM, 1)):
+        admin("gvar %d %d" % (number, value), 0.2)
+    client = LogFollower(os.path.join(gamedir, "debug.log"))
+    server = LogFollower()
+    mark = len(logtext())
+    admin("entermap 35", 1.0)
+    check("the slides go out to every player", happened("SEND endgame parts=1", mark, 20))
+    host.send("movdone", 0.2)  # the host has seen enough; the other player has not
+    done = shown("endgame — done", 150)
+    check("the other player sees them through", done is not None)
+    opened = happened("[dialog] ENTER", mark, 60)
+    at = [when for when, line in server.lines if "[dialog] ENTER" in line]
+    check("the Overseer comes out and talks once everybody is done", opened and done is not None and at and at[-1] >= done,
+          "%.0f s after" % (at[-1] - done) if at and done else "")
+    for _ in range(12):
+        if "SEND endgame parts=2" in logtext()[mark:]:
+            break
+        admin("dsay 0", 1.0)
+        host.send("dsay 0", 0.5)
+    check("the credits come after his last words", happened("SEND endgame parts=2", mark, 15))
+    time.sleep(5.0)
+    entered = len(re.findall(r"entered map=|MAP LOAD", logtext()[mark:]))
+    admin("movdone", 6.0)
+    print("maps after the credits:", loaded_map(), entered)
+    check("the game goes on in the desert", loaded_map() == "rnddeser.map", loaded_map())
+    client.stop = server.stop = True
+    alive = leave(game)
+    game = None
+    check("the client was still running", alive)
+    shots = screenshots()
+    if keep is not None:
+        os.makedirs(keep, exist_ok=True)
+        for path in shots[::max(1, len(shots) // 14)]:
+            shutil.copy2(path, keep)
+
+
 def prove_syncwalk2():
     prove_syncwalk(2)
 
@@ -2616,11 +3061,11 @@ def prove_oldsave():
     # the map has) is what the new server must hold after loading it, and the real
     # client's copy must match the new server's field for field.
     olds = [(label, os.path.join(gamedir, name)) for label, name in
-            (("v1.4.2", "f2_server-v142.exe"), ("v1.4.1", "f2_server-v141.exe"), ("v1.4.0", "f2_server-v140.exe"),
+            (("v1.4.3", "f2_server-v143.exe"), ("v1.4.2", "f2_server-v142.exe"), ("v1.4.1", "f2_server-v141.exe"), ("v1.4.0", "f2_server-v140.exe"),
              ("v1.3.2", "f2_server-v132.exe"), ("v1.3.1", "f2_server-v131.exe"))
             if os.path.exists(os.path.join(gamedir, name))]
     check("released servers to make the saves with are in the sandbox", len(olds) >= 1,
-          ", ".join(label for label, _path in olds) or "none of f2_server-v141/v140/v132/v131.exe found")
+          ", ".join(label for label, _path in olds) or "none of f2_server-v143/v142/v141/v140/v132/v131.exe found")
     slot = os.path.join(gamedir, "data", "SAVEGAME", "SLOT16")
     for label, old_exe in olds:
         shutil.rmtree(slot, ignore_errors=True)
@@ -2988,6 +3433,18 @@ try:
         prove_acturn()
     elif what == "syncwalk":
         prove_syncwalk()
+    elif what == "modrules":
+        prove_modrules()
+    elif what == "modstory":
+        prove_modstory()
+    elif what == "modending":
+        prove_modending()
+    elif what == "modtrait":
+        prove_modtrait()
+    elif what == "scriptperk":
+        prove_scriptperk()
+    elif what == "modwalk":
+        prove_modwalk()
     elif what == "auditwatch":
         prove_auditwatch()
     elif what == "syncwalk2":
