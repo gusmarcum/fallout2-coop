@@ -3013,6 +3013,14 @@ void serverControlLine(int sessionId, const char* line)
             // opened it still runs; dropped here, the offer leaked and that panel never
             // showed again (bugs/028). The ride checks its own offer and destination.
             || strcmp(verb, "elev") == 0
+            // The answers in a talk the server itself has open. The player's screen waits
+            // for the next page after a click, so an answer dropped here (the figure was
+            // still in a gesture the script gave it) froze the talk for good (bugs/131).
+            // Nothing is acted out, and the talk's own checks follow below.
+            || strcmp(verb, "dsay") == 0
+            || strcmp(verb, "dend") == 0
+            || strcmp(verb, "dbarter") == 0
+            || strcmp(verb, "dparty") == 0
             // A read-only diagnostic must never be refused for being busy — busy is
             // exactly when you want to ask (state_audit.h).
             || strcmp(verb, "audit") == 0;

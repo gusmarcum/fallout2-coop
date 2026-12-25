@@ -91,6 +91,8 @@ Everybody has to update. Saves from 1.4.2 and later load.
 
 ### Fixed: quests and conversations
 
+- An answer clicked in a conversation while your character was still finishing a gesture was thrown
+  away, and the conversation then stood still until you pressed Escape. It counts now.
 - **Quest items work for every player after a trip.** An item with a script of its own, such as
   Dr. Henry's serum, went dead in the pack of anybody but the first player on the next map ("That
   does nothing.") and the job was stuck. It could also act as some other item of that map.
