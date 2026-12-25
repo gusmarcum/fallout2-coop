@@ -544,6 +544,7 @@ public:
     // never "drop" — the server's event is always applied, only late. Sibling of the
     // move-replay cap in client_present.cc.
     static constexpr unsigned int kDeferredEventCapMs = 4000;
+    static constexpr unsigned int kWalkedOnMs = 1000; // gate 1d: how long a gesture waits for a walker
 
     // A server holodisk is meant to be a page or two of text. Bounds an untrusted
     // wire line count before anything is allocated for it.
@@ -1126,10 +1127,38 @@ public:
             //      outcome fired server-side on arrival, so the stream sits behind the
             //      approach MOVE events — play it at the destination, not mid-stride.
             //      Draining that glide IS the authority snap (walkSnapToAuthority).
+            //      That wait has an end out of combat. Somebody who opens a door and keeps
+            //      walking never stands still for it: their hand motion waited for them,
+            //      and the door behind it stayed shut on screen for as long as they walked.
+            //      Once they have walked on, the motion is let go and the door opens.
+            bool walkedOn = false;
             if (front.kind == PresKind::kRecordedSeq
                 && front.seqActorNetId != 0
                 && clientAnimPlayableActiveFor(lookup(front.seqActorNetId))) {
-                break;
+                int actorNetId = front.seqActorNetId;
+                bool movesActor = std::find(front.seqReserved.begin(), front.seqReserved.end(), actorNetId) != front.seqReserved.end();
+                bool actorOnly = movesActor && front.seqReserved.size() == 1 && front.seqAdopts.empty() && front.seqPickupTargets.empty();
+                if (_inCombat || front.seqWaitForNetId != 0 || (movesActor && !actorOnly)) {
+                    break;
+                }
+                if (_presQueue.front().defCapAt == 0) {
+                    _presQueue.front().defCapAt = getTicks();
+                }
+                unsigned int since = front.defCapAt;
+                if (getTicksSince(since) < kWalkedOnMs) {
+                    break;
+                }
+                if (actorOnly) {
+                    _presQueue.pop_front(); // `front` is gone from here on
+                    clientAnimNotePresentationProgress();
+                    clientCombatAnimNotePlayed(lookup(actorNetId));
+                    if (!_presQueue.empty() && _presQueue.front().kind == PresKind::kRecordedSeq
+                        && _presQueue.front().seqActorNetId == actorNetId) {
+                        _presQueue.front().defCapAt = since; // the door has waited as long
+                    }
+                    continue;
+                }
+                walkedOn = true;
             }
             // (1e) SERIALIZE consecutive recorded seqs of ONE actor by its real animation
             //      state: a move right after a throw (or draw→attack) must wait for the prior
@@ -1137,7 +1166,7 @@ public:
             //      later one teleports. Keyed on animationIsBusy (not a shared Active mark)
             //      so the prior seq's completion doesn't prematurely resolve THIS actor's
             //      held move deltas (the throw→move snap). COMBAT_MOVE_RECORD_DESIGN.md.
-            if (front.kind == PresKind::kRecordedSeq && front.seqActorNetId != 0) {
+            if (front.kind == PresKind::kRecordedSeq && front.seqActorNetId != 0 && !walkedOn) {
                 Object* seqActor = lookup(front.seqActorNetId);
                 if (seqActor != nullptr && animationIsBusy(seqActor) != 0) {
                     break;
@@ -1205,6 +1234,15 @@ public:
                 releasePickupSequence(ev);
                 for (int ref : ev.seqReserved) {
                     clientCombatAnimNotePlayed(lookup(ref));
+                }
+                // The hand motion was shown at the door: the door behind it has no approach
+                // left to wait for, and slides even when the walker is already off again.
+                if (!_inCombat && ev.seqActorNetId != 0 && !_presQueue.empty()) {
+                    PresEvent& next = _presQueue.front();
+                    if (next.kind == PresKind::kRecordedSeq && next.seqActorNetId == ev.seqActorNetId
+                        && std::find(next.seqReserved.begin(), next.seqReserved.end(), next.seqActorNetId) == next.seqReserved.end()) {
+                        next.defCapAt = getTicks() - kWalkedOnMs;
+                    }
                 }
                 // Uniform Active marking (Fable review A5/C.2): a throw/attack/wield seq's
                 // ops don't self-promote to Active (only MOVE/TAKE_OUT do), so combatAnim
