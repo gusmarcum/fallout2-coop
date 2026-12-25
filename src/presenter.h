@@ -544,6 +544,14 @@ public:
         const char* audioFileName = nullptr, int headFid = -1,
         const int* optionReactions = nullptr, bool speakerIsPartyMember = false) {}
 
+    // The driver picked answer `optionIndex` of the page last sent. The others keep it for
+    // their Review list, which held the NPC's lines only (GitHub issue 97).
+    virtual void dialogPick(Object* driver, int optionIndex) {}
+
+    // The light level of each floor of the map (GitHub issue 37); the presenter reads the
+    // three itself, as worldDelta does.
+    virtual void floorLight() {}
+
     // The conversation ended (every _gdProcess exit: normal end, ESC/dend, or a bail
     // on disconnect/combat/quit). Every viewer tears down its dialog window —
     // spectators cannot dismiss early. `driver` is the talking actor. No-op here.
@@ -620,9 +628,8 @@ public:
 
     // -- STEAL / PICKPOCKET / PLANT ----------------------------------------
     // A steal session opened: `thief` has their hands in `target`'s pockets.
-    // Both are real world objects, so both are addressable by netId, and every
-    // viewer opens the SAME screen anchored on the thief — the party watches the
-    // crime. Only the thief's own client may send stake/splant/sdone.
+    // Both are real world objects, so both are addressable by netId. The thief's own
+    // client opens the screen, and only it may send stake/splant/sdone.
     virtual void stealBegin(Object* thief, Object* target) {}
 
     // ►► A BARE NUDGE, DELIBERATELY CARRYING NOTHING — the one place steal is
@@ -630,14 +637,12 @@ public:
     // cannot address (pid -1, no netId), so its state had to be snapshotted into
     // the event. A steal moves items between two REAL objects every viewer
     // already mirrors, so the truth rides the ordinary OBJECT_DELTA_INVENTORY
-    // reconcile. The only thing missing is a HEARTBEAT: the tick is parked in
-    // the steal barrier, so the once-per-beat scan never runs and the frame
-    // those deltas were written into is never flushed. The session runs the scan
-    // itself and then emits this, whose serializer flushes. Payload would be
+    // reconcile. The session runs the scan with the click that changed something, and
+    // then emits this, whose serializer flushes. Payload would be
     // duplicated truth, and duplicated truth is how mirrors disagree.
     virtual void stealState() {}
 
-    // The session ended (closed, caught, or a bail). Every viewer closes.
+    // The session ended (closed, caught, or a bail). The thief's screen closes.
     virtual void stealEnd() {}
 
     // -- PLAYER-TO-PLAYER TRADE (co-op, server_trade.cc) ----------------------

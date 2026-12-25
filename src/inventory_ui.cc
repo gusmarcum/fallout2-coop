@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -1882,7 +1883,7 @@ static int inventoryMessageListInit()
     char path[COMPAT_MAX_PATH];
 
     // Already loaded (the server preloaded it for a steal session; see
-    // stealSessionRun). messageListInit on a live list would strand its entries.
+    // stealSessionOpen). messageListInit on a live list would strand its entries.
     if (gInventoryMessageListLoaded) {
         return 0;
     }
@@ -4552,17 +4553,6 @@ void inventoryWindowOpenContextMenu(int keyCode, int inventoryWindowType)
     _adjust_fid();
 }
 
-// True when this loot screen is somebody ELSE's steal session. Every player gets
-// the same window so the party can WATCH the theft (the owner's spec), which
-// means most of them are witnesses: their clicks must move nothing and send
-// nothing. The server refuses a non-thief's steal verb anyway ("You're only
-// watching"), so this keeps a pointless round trip off the wire and stops the
-// local drag from pretending it worked.
-static bool inventoryStealWatcherOnly()
-{
-    return clientViewerActive() && clientStealActive() && !clientStealIsDriver();
-}
-
 // 0x473904
 int inventoryOpenLooting(Object* looter, Object* target)
 {
@@ -4733,8 +4723,8 @@ int inventoryOpenLooting(Object* looter, Object* target)
         }
 
         // Wire viewer, STEAL: the SESSION is the server's, so its end is the
-        // screen's end — caught, closed, or bailed, everyone's window comes down
-        // together. (A viewer never sets isCaughtStealing itself: it runs no roll.)
+        // screen's end, whether caught, closed or bailed. (A viewer never sets
+        // isCaughtStealing itself: it runs no roll.)
         if (clientViewerActive() && clientStealEndPending()) {
             break;
         }
@@ -4784,10 +4774,8 @@ int inventoryOpenLooting(Object* looter, Object* target)
         // reconciled — consume BOTH (bitwise | so neither is short-circuited away), else
         // an async transfer would not show until the next user event. Clamp both scroll
         // offsets in case items were removed out from under them.
-        // (Steal adds a third source: on a SPECTATOR neither of those two fires —
-        // the thief is not their dude and the victim is the loot target only for
-        // whoever set it — so the session's own STATE heartbeat is what tells
-        // their screen to repaint. Consumed with the others, never short-circuited.)
+        // (Steal adds a third source, the session's own STATE. Consumed with the others,
+        // never short-circuited.)
         if (clientViewerActive()
             && (static_cast<int>(clientViewerConsumeDudeInvDirty())
                     | static_cast<int>(clientViewerConsumeLootTargetInvDirty())
@@ -4904,15 +4892,10 @@ int inventoryOpenLooting(Object* looter, Object* target)
             } else if ((mouseEvent & MouseButtonEvent::LeftButtonDown) != MouseButtonEvent::None) {
                 if (keyCode >= 1000 && keyCode < 1000 + gInventorySlotsCount) {
                     if (gInventoryCursor == INVENTORY_WINDOW_CURSOR_ARROW) {
-                        // A witness to someone else's steal gets no item actions
-                        // either — Drop/Use here would act through THEIR own dude.
-                        if (!inventoryStealWatcherOnly()) {
-                            inventoryWindowOpenContextMenu(keyCode, INVENTORY_WINDOW_TYPE_LOOT);
-                        }
+                        inventoryWindowOpenContextMenu(keyCode, INVENTORY_WINDOW_TYPE_LOOT);
                     } else {
                         int slotIndex = keyCode - 1000;
-                        if (slotIndex + _stack_offset[_curr_stack] < _pud->length
-                            && !inventoryStealWatcherOnly()) {
+                        if (slotIndex + _stack_offset[_curr_stack] < _pud->length) {
                             _gStealCount += 1;
                             _gStealSize += itemGetSize(_stack[_curr_stack]);
 
@@ -4939,15 +4922,10 @@ int inventoryOpenLooting(Object* looter, Object* target)
                     }
                 } else if (keyCode >= 2000 && keyCode < 2000 + gInventorySlotsCount) {
                     if (gInventoryCursor == INVENTORY_WINDOW_CURSOR_ARROW) {
-                        // A witness to someone else's steal gets no item actions
-                        // either — Drop/Use here would act through THEIR own dude.
-                        if (!inventoryStealWatcherOnly()) {
-                            inventoryWindowOpenContextMenu(keyCode, INVENTORY_WINDOW_TYPE_LOOT);
-                        }
+                        inventoryWindowOpenContextMenu(keyCode, INVENTORY_WINDOW_TYPE_LOOT);
                     } else {
                         int slotIndex = keyCode - 2000;
-                        if (slotIndex + _target_stack_offset[_target_curr_stack] < _target_pud->length
-                            && !inventoryStealWatcherOnly()) {
+                        if (slotIndex + _target_stack_offset[_target_curr_stack] < _target_pud->length) {
                             _gStealCount += 1;
                             _gStealSize += itemGetSize(_stack[_curr_stack]);
 
@@ -4981,12 +4959,8 @@ int inventoryOpenLooting(Object* looter, Object* target)
 
         if (keyCode == KEY_ESCAPE) {
             // ►► IN A STEAL SESSION, LEAVING IS A REQUEST. The session is the
-            // server's: it holds the victim's detached gear and owes everyone a
-            // close, so a viewer that tore its own window down would be watching a
-            // theft it could no longer see (and a WITNESS could dismiss someone
-            // else's crime). The thief asks with `sdone` and the window closes on
-            // EVENT_STEAL_END; a witness's ESC is consumed and does nothing. Same
-            // ruling as the spectator's ESC in a streamed dialog.
+            // server's, and the experience is paid when it ends: the thief asks with
+            // `sdone` and the window closes on EVENT_STEAL_END.
             if (clientViewerActive() && clientStealActive()) {
                 // ONCE. The window closes on EVENT_STEAL_END, not on the keypress,
                 // so a second ESC during the round trip only sends an `sdone` that
@@ -5071,33 +5045,57 @@ int inventoryOpenStealing(Object* thief, Object* target)
 }
 
 // -- SERVER-AUTHORITATIVE STEAL SESSION (co-op) -----------------------------
-// Installed by f2_server (inventory.h). Null everywhere else.
-static std::function<bool()> gStealServerPump;
+// The rules are vanilla's own steal loop (inventoryOpenLooting with _gIsSteal set) with
+// the window taken out: the same entry gates, gear that is worn or held stays where it is,
+// every attempt makes the next one harder, 10/20/30 experience, caught ends it. The rolls
+// happen here, never on the thief's machine.
+//
+// The world does NOT stop for it (GitHub issue 17). It used to: the tick was parked for as
+// long as the screen was open, and everybody was shown it. Only the thief has the screen
+// now, the others get a line and go on playing, and stealSessionTick does what the parked
+// loop did, one beat at a time. Whoever is being robbed does stand still meanwhile
+// (scripts.cc), as in the original, where the whole world does.
+struct StealSession {
+    Object* thief = nullptr;
+    Object* target = nullptr;
+    int targetNetId = 0;
+    unsigned int mapGeneration = 0;
+    int reach = 0; // how far apart the two were when it began
+    bool isSteal = false; // false: the target is out cold, and there is nobody to notice
+    int count = 0; // attempts and their size so far: vanilla's _gStealCount, _gStealSize
+    int size = 0;
+    int experience = 0;
+    int experienceBonus = 10;
+    std::chrono::steady_clock::time_point idleSince;
+};
 
-// The live session, or nullptrs. Read by the stake/splant/sdone trust boundary
-// in server_control.cc: a steal verb only means anything inside a session, and
-// only from the actor whose hands are in the pockets.
-static Object* gStealSessionThief = nullptr;
-static Object* gStealSessionTarget = nullptr;
+static StealSession gStealSession;
 
-void stealSetServerPump(std::function<bool()> pump)
-{
-    gStealServerPump = std::move(pump);
-}
+// A thief who has left the keyboard keeps somebody standing still, and keeps the game from
+// being saved.
+static const std::chrono::seconds kStealIdleLimit(180);
 
 bool stealSessionActive()
 {
-    return gStealSessionThief != nullptr;
+    return gStealSession.thief != nullptr;
 }
 
 Object* stealSessionThief()
 {
-    return gStealSessionThief;
+    return gStealSession.thief;
 }
 
 Object* stealSessionTarget()
 {
-    return gStealSessionTarget;
+    return gStealSession.target;
+}
+
+// What cannot be lifted, or slipped to somebody: worn and held gear, and what the original
+// keeps out of the list altogether. Vanilla takes these off the victim for as long as the
+// screen is open (lootTargetDetach); here other players are looking at them.
+static bool stealItemOffLimits(Object* item)
+{
+    return (gStealSession.isSteal && (item->flags & OBJECT_EQUIPPED) != OBJECT_NONE) || itemIsHidden(item);
 }
 
 // Find a top-level stack by proto id, as the barter drain does and for the same
@@ -5105,133 +5103,92 @@ Object* stealSessionTarget()
 // nothing here, so the wire names items by pid.
 static Object* _steal_find_item_by_pid(Object* owner, int pid)
 {
-    if (owner == nullptr) {
-        return nullptr;
-    }
     Inventory* inventory = &(owner->data.inventory);
     for (int index = 0; index < inventory->length; index++) {
-        if (inventory->items[index].item != nullptr
-            && inventory->items[index].item->pid == pid) {
-            return inventory->items[index].item;
+        Object* item = inventory->items[index].item;
+        if (item != nullptr && item->pid == pid && !stealItemOffLimits(item)) {
+            return item;
         }
     }
     return nullptr;
 }
 
-// Ship what the two pockets look like right now.
-//
-// ►► WHY A SCAN AND NOT A SNAPSHOT (this is the one place steal is CHEAPER than
-// barter): barter had to invent an event carrying both tables because a barter
-// table is created with pid -1 and never reaches the wire at all. A steal
-// session moves items between two REAL world objects that every viewer already
-// mirrors by netId, so the existing OBJECT_DELTA_INVENTORY reconcile is exactly
-// the right channel — it already does add/remove/qty against a mirror, and the
-// loot screen already repaints off it. What is missing is only the TRIGGER: the
-// tick is parked inside this session, so the scan that normally runs once per
-// beat never fires. Run it here, then emit the (empty) state event, whose
-// serializer flushes the frame the deltas were just written into.
+// Ship what the two pockets look like right now, with the click that changed them and not
+// at the end of the beat: the items are real world objects, so an ordinary scan does it,
+// and the (empty) state event sends the frame off.
 static void stealEmitState()
 {
     objectDeltaScan();
     presenter()->stealState();
 }
 
-// Run a steal / pickpocket / plant session on the dedicated server.
-//
-// ►► THE SHAPE, AND WHY IT IS BARTER'S AND NOT LOOT'S. Looting in co-op is
-// viewer-local: the client opens the vanilla screen and every transfer is a
-// take/put verb, with the sim still running behind it. Stealing cannot be, for
-// two reasons the owner named directly. (1) The transfer is a SKILL ROLL —
-// whose skill, against whose Perception, with vanilla's per-item difficulty
-// ramp — and a client may not roll its own dice. (2) It is theatre the whole
-// party should see: the world stops and everyone watches the thief's screen, so
-// a steal that goes wrong goes wrong in front of witnesses. So this parks the
-// tick in a block-and-pump barrier exactly like a trade, and every viewer opens
-// the same screen (thief drives, the rest watch).
-//
-// Everything below the announce is vanilla's own steal loop
-// (inventoryOpenLooting with _gIsSteal set) with the UI amputated: the same
-// entry gates, the same detach of the target's equipped gear so it cannot be
-// lifted, the same _gStealCount difficulty ramp, the same 10/20/30 XP ladder,
-// the same caught-ends-it rule, the same PICKUP react on the way out. The parts
-// that are ours are the barrier, the addressing, and the fact that the roll
-// happens here instead of on the thief's machine.
-void stealSessionRun(Object* thief, Object* target)
+static void stealTell(Object* actor, const char* text)
+{
+    presenter()->consoleMessageFor(actor->netId, text);
+}
+
+static void stealTellFromList(Object* actor, int num, int value)
+{
+    MessageListItem messageListItem;
+    messageListItem.num = num;
+    if (messageListGetItem(&gInventoryMessageList, &messageListItem)) {
+        char text[200];
+        snprintf(text, sizeof(text), messageListItem.text, value);
+        stealTell(actor, text);
+    }
+}
+
+void stealSessionOpen(Object* thief, Object* target)
 {
     if (thief == nullptr || target == nullptr || thief == target) {
         return;
     }
-    if (gStealSessionThief != nullptr) {
-        // No nesting. A script cannot open a steal inside a steal, but a racing
-        // verb could try; refuse rather than corrupt the detach bookkeeping.
+
+    if (stealSessionActive()) {
         fprintf(stderr, "f2_server: steal session already open, ignoring net=%d -> net=%d\n",
             thief->netId, target->netId);
+        if (thief != gStealSession.thief) {
+            char line[256];
+            snprintf(line, sizeof(line), "%s is stealing from someone already. One thief at a time.",
+                critterGetName(gStealSession.thief));
+            stealTell(thief, line);
+        }
         return;
     }
 
-    // ►► gDude := the THIEF for the whole session. skillsPerformStealing gates
-    // the Pickpocket perk and the steal-from-a-party-member auto-success on
-    // `thief == gDude`, skillGetValue reads the actor's own sheet, and
-    // lootStealExperience awards to the actor — every one of those is correct
-    // only inside this scope. This is the same conversation-long scope the
-    // dialog barrier holds, for the same reason.
+    // The scripts and rules below mean the acting player when they say the player.
     ServerActorScope scope(thief);
 
-    // ►► THE SERVER HAS TO LOAD THE STRINGS ITSELF. inventry.msg is loaded by
-    // inventoryCommonInit — i.e. by OPENING A WINDOW — and a dedicated server never
-    // opens one, so every messageListGetItem below quietly returned false and the
-    // line was dropped. Two of them matter and both looked like missing FEATURES: the
-    // XP award ("You gain %d experience points for successfully using your Steal
-    // skill.", msg 29) went unannounced, so a successful theft read as paying nothing
-    // — the owner reasonably asked whether stealing granted XP at all; it always did,
-    // silently. And msg 50 ("You can't find anything to take from that.") meant a
-    // refused session opened and shut with no word at all.
+    // inventry.msg is loaded by opening a window, and a dedicated server never opens one.
     inventoryMessageListInit();
 
-    _gIsSteal = objectTypeFromPid(thief->pid) == OBJ_TYPE_CRITTER && critterIsActive(target);
-    _gStealCount = 0;
-    _gStealSize = 0;
-
-    MessageListItem messageListItem;
-
-    switch (lootOpenCheck(thief, target, _gIsSteal)) {
+    bool isSteal = objectTypeFromPid(thief->pid) == OBJ_TYPE_CRITTER && critterIsActive(target);
+    switch (lootOpenCheck(thief, target, isSteal)) {
     case LOOT_OPEN_NO_STEAL:
-        // You can't find anything to take from that. (Addressed: it answers ONE
-        // player's click and means nothing to the others.)
-        messageListItem.num = 50;
-        if (messageListGetItem(&gInventoryMessageList, &messageListItem)) {
-            presenter()->consoleMessageFor(thief->netId, messageListItem.text);
-        }
-        _gIsSteal = 0;
+        // You can't find anything to take from that.
+        stealTellFromList(thief, 50, 0);
         return;
     case LOOT_OPEN_BLOCKED:
-        _gIsSteal = 0;
         return;
     default:
         break;
     }
 
-    Object* item1 = nullptr;
-    Object* item2 = nullptr;
-    Object* armor = nullptr;
-    Object* hiddenBox = lootTargetDetach(target, _gIsSteal, &item1, &item2, &armor);
-    if (hiddenBox == nullptr) {
-        _gIsSteal = 0;
-        return;
-    }
-
-    gStealSessionThief = thief;
-    gStealSessionTarget = target;
-    // A verb that raced the previous session's teardown must not be spent on
-    // this target's pockets.
+    gStealSession = StealSession();
+    gStealSession.thief = thief;
+    gStealSession.target = target;
+    gStealSession.targetNetId = target->netId;
+    gStealSession.mapGeneration = mapGetLoadGeneration();
+    gStealSession.reach = objectGetDistanceBetween(thief, target);
+    gStealSession.isSteal = isSteal;
+    gStealSession.idleSince = std::chrono::steady_clock::now();
+    // A verb that raced the previous session's end must not be spent on this target.
     stealIntentClear();
 
-    // ►► TELL EVERYONE, BY NAME. Two things need saying and they are the same
-    // line: the world just stopped (the tick is parked in this barrier, and an
-    // unexplained freeze reads as a crash — bugs-list U), and somebody is
-    // committing a crime in front of you. The owner asked for this one
-    // explicitly. Emitted BEFORE stealBegin because consoleMessageStyled only
-    // BUFFERS — stealBegin force-flushes and carries it out.
+    // Mid-step is no way to have your pocket picked.
+    reg_anim_clear(target);
+
+    // Somebody is committing a crime in front of the others: they are told, by name.
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* other = playerActorAt(slot);
         if (other == nullptr || other == thief) {
@@ -5244,150 +5201,188 @@ void stealSessionRun(Object* thief, Object* target)
     }
 
     fprintf(stderr, "f2_server: steal session OPEN thief=net%d target=net%d isSteal=%d\n",
-        thief->netId, target->netId, _gIsSteal);
+        thief->netId, target->netId, isSteal ? 1 : 0);
 
     presenter()->stealBegin(thief, target);
+    // The victim's pockets in full. A client keeps only the worn gear of a critter up to
+    // date, and what the scan knows of may be old news it was sent before it cared.
+    presenter()->objectDelta(target, OBJECT_DELTA_INVENTORY);
     stealEmitState();
+}
 
-    bool caught = false;
-    int stealingXp = 0;
-    int stealingXpBonus = 10;
+// The end of it, for whatever reason (`why`, told to the thief; null when they closed the
+// screen or were caught).
+static void stealSessionClose(bool caught, const char* why)
+{
+    StealSession session = gStealSession;
+    gStealSession = StealSession();
+    stealIntentClear();
 
-    for (;;) {
-        StealIntent intent;
-        bool haveIntent = stealIntentPeek(&intent);
-        if (gStealServerPump != nullptr) {
-            // Block-and-pump, the steal twin of the barter barrier: park the tick
-            // inside the open screen and service the control channel until the
-            // thief's next move lands, or the pump bails (thief gone / quit).
-            while (!haveIntent) {
-                if (!gStealServerPump()) {
-                    break;
-                }
-                haveIntent = stealIntentPeek(&intent);
-            }
-        }
-        if (!haveIntent) {
-            // No pump installed (nothing but f2_server installs one) or the pump
-            // bailed. Either way the session is over; the teardown below returns
-            // the target's own gear, so a dropped thief costs the victim nothing.
-            break;
-        }
-        stealIntentPop();
+    // After a map change neither pointer means anything any more.
+    bool sameMap = session.mapGeneration == mapGetLoadGeneration();
+    bool targetThere = sameMap && objectFindByNetId(session.targetNetId) == session.target;
 
-        if (intent.kind == STEAL_INTENT_DONE) {
-            break;
-        }
+    presenter()->stealEnd();
 
-        bool planting = intent.kind == STEAL_INTENT_PLANT;
-        Object* from = planting ? thief : target;
-        Object* item = _steal_find_item_by_pid(from, intent.pid);
-        if (item == nullptr) {
-            // Another player emptied that pocket, or the viewer's mirror is
-            // stale. Same wording as the loot path's identical case.
-            presenter()->consoleMessageFor(thief->netId, "That item is gone.");
-            stealEmitState();
-            continue;
-        }
+    fprintf(stderr, "f2_server: steal session CLOSE thief=net%d caught=%d xp=%d%s%s\n",
+        sameMap ? session.thief->netId : 0, caught ? 1 : 0, session.experience,
+        why != nullptr ? " why=" : "", why != nullptr ? why : "");
 
-        int available = itemGetQuantity(from, item);
-        int quantity = intent.quantity;
-        if (quantity <= 0 || quantity > available) {
-            quantity = available;
-        }
-
-        // Vanilla's per-move difficulty ramp: every attempt in one session makes
-        // the next harder (stealModifier = -_gStealCount + 1). Counted for the
-        // ATTEMPT, before the roll, exactly as the screen's loop counts it.
-        _gStealCount += 1;
-        _gStealSize += itemGetSize(item);
-
-        // A script's steal hook may set the experience for this one item, exactly as on
-        // the single-player screen (below: -1 keeps the 10/20/30 ladder).
-        int stealXpOverride = -1;
-        LootTransferResult rc = lootTransferItem(thief, target, item, quantity, planting, _gIsSteal != 0, &stealXpOverride);
-        fprintf(stderr, "f2_server: steal %s pid=%d qty=%d rc=%d count=%d\n",
-            planting ? "plant" : "take", intent.pid, quantity, (int)rc, _gStealCount);
-
-        if (rc == LOOT_TRANSFER_CAUGHT_STEALING) {
-            caught = true;
-            stealEmitState();
-            break;
-        }
-        if (rc == LOOT_TRANSFER_NO_ROOM) {
-            presenter()->consoleMessageFor(thief->netId,
-                planting ? "There is no space left for that item."
-                         : "You cannot pick that up. You are at your maximum weight capacity.");
-        } else if (rc == LOOT_TRANSFER_OK) { // a script's hook can refuse the move: nothing for that
-            stealingXp += stealXpOverride >= 0 ? stealXpOverride : stealingXpBonus;
-            stealingXpBonus += 10;
-        }
-
-        stealEmitState();
+    if (!targetThere) {
+        return;
     }
 
-    lootTargetReattach(target, hiddenBox, item1, item2, armor);
-    // ►► FLUSH THE RESTORE WHILE THE VIEWERS STILL KNOW WHO THE VICTIM IS. A viewer
-    // reconciles the victim's pockets in full only for the duration of the session
-    // (client_net.cc gViewerStealTargetNetId, set by BEGIN and cleared by END), which
-    // is what makes the detached weapon/armor vanish from the right panel. The
-    // reattach that puts them back is the mirror image and needs the same window:
-    // emitted after END it would arrive with the gate already shut, and the victim's
-    // mirror would stay stripped of its own gun until the next rebaseline.
-    stealEmitState();
+    ServerActorScope scope(session.thief);
 
-    if (_gIsSteal && !caught && stealingXp > 0) {
+    if (why != nullptr) {
+        char line[256];
+        snprintf(line, sizeof(line), "You stop stealing: %s.", why);
+        stealTell(session.thief, line);
+    }
+
+    if (session.isSteal && !caught && session.experience > 0 && !critterIsDead(session.thief)) {
         int xpGained;
-        if (lootStealExperience(thief, target, stealingXp, &xpGained)) {
+        if (lootStealExperience(session.thief, session.target, session.experience, &xpGained)) {
             // You gain %d experience points for successfully using your Steal skill.
-            messageListItem.num = 29;
-            if (messageListGetItem(&gInventoryMessageList, &messageListItem)) {
-                char formattedText[200];
-                snprintf(formattedText, sizeof(formattedText), messageListItem.text, xpGained);
-                presenter()->consoleMessageFor(thief->netId, formattedText);
-            }
+            stealTellFromList(session.thief, 29, xpGained);
         }
     }
 
-    bool reactNeeded = _gIsSteal && caught && _gStealCount > 0;
+    // The target's PICKUP proc is script: it can start a fight, talk, or move the world.
+    // Last, with the screen already on its way out.
+    if (session.isSteal && caught && session.count > 0) {
+        lootCaughtStealingReact(session.thief, session.target);
+    }
+}
 
-    gStealSessionThief = nullptr;
-    gStealSessionTarget = nullptr;
+void stealSessionCancel(const char* why)
+{
+    if (stealSessionActive()) {
+        stealSessionClose(false, why);
+    }
+}
+
+// One thing taken or slipped in. False when they were caught at it.
+static bool stealSessionMove(const StealIntent& intent)
+{
+    Object* thief = gStealSession.thief;
+    Object* target = gStealSession.target;
+    bool planting = intent.kind == STEAL_INTENT_PLANT;
+    Object* from = planting ? thief : target;
+    Object* item = _steal_find_item_by_pid(from, intent.pid);
+    if (item == nullptr) {
+        // The viewer's mirror is stale. Same wording as the loot path's identical case.
+        stealTell(thief, "That item is gone.");
+        stealEmitState();
+        return true;
+    }
+
+    int available = itemGetQuantity(from, item);
+    int quantity = intent.quantity;
+    if (quantity <= 0 || quantity > available) {
+        quantity = available;
+    }
+
+    // Vanilla's per-move difficulty ramp: every attempt in one session makes the next one
+    // harder. Counted for the ATTEMPT, before the roll, exactly as the screen's loop does.
+    gStealSession.count += 1;
+    gStealSession.size += itemGetSize(item);
+
+    // These three are the screen's own state, and the roll reads them (skill.cc). They hold
+    // for the roll and not for the session: the rest of the game goes on in between.
+    _gIsSteal = gStealSession.isSteal ? 1 : 0;
+    _gStealCount = gStealSession.count;
+    _gStealSize = gStealSession.size;
+
+    // A script's steal hook may set the experience for this one item, exactly as on
+    // the single-player screen (-1 keeps the 10/20/30 ladder).
+    int stealXpOverride = -1;
+    LootTransferResult rc = lootTransferItem(thief, target, item, quantity, planting, gStealSession.isSteal, &stealXpOverride);
+
     _gIsSteal = 0;
     _gStealCount = 0;
     _gStealSize = 0;
-    stealIntentClear();
 
-    // Close every viewer's screen, THEN run the react. The react executes the
-    // target's PICKUP proc, which is script that can start a fight, talk, or
-    // move the world — none of which should happen with a modal held open on
-    // five machines.
-    presenter()->stealEnd();
+    fprintf(stderr, "f2_server: steal %s pid=%d qty=%d rc=%d count=%d\n",
+        planting ? "plant" : "take", intent.pid, quantity, (int)rc, gStealSession.count);
+
+    if (rc == LOOT_TRANSFER_CAUGHT_STEALING) {
+        stealEmitState();
+        return false;
+    }
+    if (rc == LOOT_TRANSFER_NO_ROOM) {
+        stealTell(thief, planting ? "There is no space left for that item."
+                                  : "You cannot pick that up. You are at your maximum weight capacity.");
+    } else if (rc == LOOT_TRANSFER_OK) { // a script's hook can refuse the move: nothing for that
+        gStealSession.experience += stealXpOverride >= 0 ? stealXpOverride : gStealSession.experienceBonus;
+        gStealSession.experienceBonus += 10;
+    }
+
     stealEmitState();
+    return true;
+}
 
-    fprintf(stderr, "f2_server: steal session CLOSE thief=net%d caught=%d xp=%d\n",
-        thief->netId, caught ? 1 : 0, stealingXp);
+void stealSessionTick()
+{
+    if (!stealSessionActive()) {
+        return;
+    }
 
-    if (reactNeeded) {
-        lootCaughtStealingReact(thief, target);
+    if (gStealSession.mapGeneration != mapGetLoadGeneration()) {
+        stealSessionClose(false, "the map changed");
+        return;
+    }
+
+    Object* thief = gStealSession.thief;
+    Object* target = gStealSession.target;
+    int slot = playerActorSlotOf(thief);
+
+    const char* why = nullptr;
+    if (objectFindByNetId(gStealSession.targetNetId) != target) {
+        why = "they are gone";
+    } else if (critterIsDead(thief)) {
+        why = "you are dead";
+    } else if (playerActorCount() > 0 && slot >= 0 && !playerActorOnline(slot)) {
+        why = "you left the game";
+    } else if (isInCombat()) {
+        why = "a fight started";
+    } else if (critterIsDead(target)) {
+        why = "they are dead";
+    } else if (gameDialogServerNodeActive()
+        || GameMode::isInGameMode(GameMode::kDialog | GameMode::kBarter | GameMode::kWorldmap)) {
+        why = "something else took the screen";
+    } else if (objectGetDistanceBetween(thief, target) > gStealSession.reach + 1) {
+        why = "you are too far apart";
+    } else if (std::chrono::steady_clock::now() - gStealSession.idleSince > kStealIdleLimit) {
+        why = "your hands have been in their pockets for too long";
+    }
+    if (why != nullptr) {
+        stealSessionClose(false, why);
+        return;
+    }
+
+    // The skills, the perks and the experience are the thief's (skill.cc asks for gDude).
+    ServerActorScope scope(thief);
+
+    StealIntent intent;
+    while (stealSessionActive() && stealIntentPeek(&intent)) {
+        stealIntentPop();
+        gStealSession.idleSince = std::chrono::steady_clock::now();
+        if (intent.kind == STEAL_INTENT_DONE) {
+            stealSessionClose(false, nullptr);
+        } else if (!stealSessionMove(intent)) {
+            stealSessionClose(true, nullptr);
+        }
     }
 }
 
 // VIEWER-side steal screen. The server is running the session; this is what it
 // looks like from a seat.
 //
-// ►► ANCHORED ON THE THIEF, ON EVERY MACHINE. The left panel is the thief's pack
-// and the right is the victim's, for spectators too — that is the owner's spec
-// ("show the stealing player's view") and it is also the only rendering that
-// makes sense: an item leaving the victim has to arrive somewhere visible.
-// vanilla's `looter != _inven_dude` gate at the top of inventoryOpenLooting is
-// exactly the anchor test, so pointing _inven_dude at the thief is both what
-// opens the screen and what fills it.
-//
-// ►► AND THE ANCHOR MUST BE PUT BACK. _inven_dude / _stack[0] are the PERSISTENT
-// anchor the ordinary inventory screen reads; barter shipped the bug where a
-// spectator who watched someone else's trade found their own pack rendering
-// empty forever after. Same save/restore, same reason.
+// Only the thief's seat has it (client_net.cc onStealBegin), so the left panel is this
+// player's own pack. vanilla's `looter != _inven_dude` gate at the top of
+// inventoryOpenLooting is the anchor test; _inven_dude / _stack[0] are the persistent
+// anchor the ordinary inventory screen reads as well, so they are put back.
 void inventoryOpenStealingViewer(Object* thief, Object* target)
 {
     if (thief == nullptr || target == nullptr || thief == target) {

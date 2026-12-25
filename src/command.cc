@@ -769,7 +769,7 @@ void commandDispatch(const Command& command)
         // dude's elevation — the headless entry to a steal session. Goes through
         // actionUseSkill exactly as a viewer's click does, so it exercises the
         // real chain: skillUse -> scriptsRequestStealing -> the request drain ->
-        // the server's stealing() handler -> stealSessionRun.
+        // the server's stealing() handler -> stealSessionOpen.
         Object* best = nullptr;
         int bestDistance = INT_MAX;
         Object* candidate = objectFindFirst();

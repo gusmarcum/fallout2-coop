@@ -29,6 +29,7 @@
 #include "game_sound.h"
 #include "game_vars.h"
 #include "input.h"
+#include "inventory.h" // stealSessionTarget
 #include "map.h"
 #include "map_defs.h"
 #include "memory.h"
@@ -40,6 +41,7 @@
 #include "platform_compat.h"
 #include "presenter.h"
 #include "proto.h"
+#include "server_script_rules.h" // serverMatchFighterFor
 #include "server_players.h" // playerActorIs / playerActorMayTransit
 #include "proto_instance.h"
 #include "queue.h"
@@ -1068,6 +1070,8 @@ static void _doBkProcesses()
 }
 
 // 0x4A3CA0
+void (*gScriptsAfterCritterHeartbeat)(int sid) = nullptr;
+
 static void _script_chk_critters()
 {
     // F2_TRACE_AGGRO: out-of-combat aggro cadence. This is a ROUND-ROBIN — one
@@ -1117,7 +1121,15 @@ static void _script_chk_critters()
                     fprintf(stderr, "[aggro] heartbeat tick: firing sid=%d (%d/%d critters this cycle)\n",
                         script->sid, gCritterProcessingIndex, scriptsCount);
                 }
-                scriptExecProc(script->sid, proc);
+                int sid = script->sid;
+                // Whoever is having their pockets picked stands still for it, on a server
+                // that goes on for everybody else (inventory.h, stealSessionOpen).
+                if (script->owner == nullptr || script->owner != stealSessionTarget()) {
+                    scriptExecProc(sid, proc);
+                    if (gScriptsAfterCritterHeartbeat != nullptr) {
+                        gScriptsAfterCritterHeartbeat(sid);
+                    }
+                }
             }
         }
     }
@@ -1296,7 +1308,12 @@ int scriptEventProcess(Object* obj, void* data)
 
     script->fixedParam = scriptEvent->fixedParam;
 
+    // A boxing match runs on timers, and all of them mean the player in the ring.
+    Program* program = script->program;
+    ServerActorScope scope(serverMatchFighterFor(program));
+
     scriptExecProc(scriptEvent->sid, SCRIPT_PROC_TIMED);
+    serverMatchTimerRan(program, scriptEvent->fixedParam);
 
     return 0;
 }
@@ -3197,6 +3214,38 @@ void scriptsExecMapUpdateProc()
     scriptsExecMapUpdateScripts(SCRIPT_PROC_MAP_UPDATE);
 }
 
+// The light of the floors the others are on (GitHub issue 37). A map's script sets the light
+// for the floor of the one player it knows, going by the hour or not as the floor needs, so
+// it is asked again as each player on another floor. Asked only: the rest of what a map
+// update does (New Reno's shows and hides the companions by floor) must not run for a
+// player it was not called for, so the script is stopped right after its light and put
+// back as it was.
+static void scriptsLightOtherFloors()
+{
+    constexpr int kSetLightLevel = 0x80E9;
+
+    Script* script;
+    if (!serverDedicatedActive() || playerActorCount() < 2 || gMapSid == -1 || gDude == nullptr
+        || scriptGetScript(gMapSid, &script) == -1 || script->program == nullptr
+        || script->procs[SCRIPT_PROC_MAP_UPDATE] <= 0) {
+        return;
+    }
+
+    bool lit[ELEVATION_COUNT] = {};
+    if (elevationIsValid(gDude->elevation)) {
+        lit[gDude->elevation] = true;
+    }
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* player = playerActorAt(slot);
+        if (player == nullptr || !playerActorOnline(slot) || !elevationIsValid(player->elevation) || lit[player->elevation]) {
+            continue;
+        }
+        lit[player->elevation] = true;
+        ServerActorScope scope(player);
+        programPeekProcedure(script->program, script->procs[SCRIPT_PROC_MAP_UPDATE], kSetLightLevel);
+    }
+}
+
 // scr_exec_map_update_scripts
 // 0x4A67EC
 void scriptsExecMapUpdateScripts(ScriptProc proc)
@@ -3211,6 +3260,9 @@ void scriptsExecMapUpdateScripts(ScriptProc proc)
         fixedParam = (gMapHeader.flags & MAP_HEADER_SAVED) == MAP_HEADER_NONE;
     } else {
         scriptExecProc(gMapSid, proc);
+        if (proc == SCRIPT_PROC_MAP_UPDATE) {
+            scriptsLightOtherFloors();
+        }
     }
 
     int sidListCapacity = 0;

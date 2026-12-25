@@ -102,6 +102,9 @@ void _combat_ai_begin(int a1, void* a2);
 void _combat_ai_over();
 int _cai_perform_distance_prefs(Object* a1, Object* a2);
 void _combat_ai(Object* a1, Object* a2);
+// Co-op: `critter`'s own script has just set it on `target`. When that is a player, its
+// team is one that goes for players here, on every floor (aiHostilePackPrey).
+void aiNoteHostilePack(Object* critter, Object* target);
 bool _combatai_want_to_join(Object* a1);
 bool _combatai_want_to_stop(Object* a1);
 int critterSetTeam(Object* obj, int team);

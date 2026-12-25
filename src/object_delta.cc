@@ -116,6 +116,7 @@ static unsigned int gLastMapGeneration = 0;
 static unsigned int gLastGameTime = 0;
 // worldDelta baseline: last emitted global ambient light level (-1 = uninitialized).
 static int gLastAmbient = -1;
+static int gLastFloorLevel[ELEVATION_COUNT] = { LIGHT_INTENSITY_MAX, LIGHT_INTENSITY_MAX, LIGHT_INTENSITY_MAX };
 
 static bool objectIsCritter(Object* obj)
 {
@@ -207,6 +208,9 @@ void objectDeltaReset()
     }
     gLastMapGeneration = mapGetLoadGeneration();
     gLastGameTime = gameTimeGetTime();
+    for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+        gLastFloorLevel[elevation] = lightGetFloorLevel(elevation);
+    }
     gLastAmbient = lightGetAmbientIntensity();
 }
 
@@ -350,8 +354,20 @@ void objectDeltaScan()
         gLastAmbient = ambient;
         worldMask |= WORLD_DELTA_LIGHT;
     }
+    bool floorsChanged = false;
+    for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+        int level = lightGetFloorLevel(elevation);
+        if (level != gLastFloorLevel[elevation]) {
+            gLastFloorLevel[elevation] = level;
+            floorsChanged = true;
+        }
+    }
     if (worldMask != 0) {
         presenter()->worldDelta(worldMask);
+    }
+    // Behind the world delta, whose one level is for viewers that know no other.
+    if (serverDedicatedActive() && (floorsChanged || (worldMask & WORLD_DELTA_LIGHT) != 0)) {
+        presenter()->floorLight();
     }
 }
 

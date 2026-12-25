@@ -2992,6 +2992,114 @@ void programExecuteProcedure(Program* program, int procedureIndex)
     }
 }
 
+// See interpreter.h.
+static bool programPeekMayRun(opcode_t opcode)
+{
+    switch (opcode) {
+    case OPCODE_NOOP:
+    case OPCODE_PUSH:
+    case OPCODE_JUMP:
+    case OPCODE_A_TO_D:
+    case OPCODE_D_TO_A:
+    case OPCODE_FETCH_GLOBAL:
+    case OPCODE_SWAP:
+    case OPCODE_SWAPA:
+    case OPCODE_POP:
+    case OPCODE_DUP:
+    case OPCODE_POP_BASE:
+    case OPCODE_POP_TO_BASE:
+    case OPCODE_PUSH_BASE:
+    case OPCODE_IF:
+    case OPCODE_WHILE:
+    case OPCODE_STORE: // a local of this call, which goes with it
+    case OPCODE_FETCH:
+        return true;
+    // The engine's own questions.
+    case 0x80BC: // self_obj
+    case 0x80BF: // dude_obj
+    case 0x80C1: // local_var
+    case 0x80C3: // map_var
+    case 0x80C5: // global_var
+    case 0x80EA: // game_time
+    case 0x80EB: // game_time_in_seconds
+    case 0x80EC: // elevation
+    case 0x80F2: // game_ticks
+    case 0x80F6: // game_time_hour
+    case 0x8101: // cur_map_index
+    case 0x8118: // get_month
+    case 0x8119: // get_day
+        return true;
+    default:
+        // Constants, and everything from == to unary minus.
+        return (opcode & 0xF000) != 0x8000 || (opcode >= OPCODE_EQUAL && opcode <= OPCODE_NEGATE);
+    }
+}
+
+bool programPeekProcedure(Program* program, int procedureIndex, int wanted)
+{
+    if (!interpreterEnabled || interpreterBusy || program->exited || procedureIndex < 0
+        || (program->flags & (PROGRAM_FLAG_EXITED | PROGRAM_FLAG_FATAL_ERROR | PROGRAM_FLAG_STOPPED | PROGRAM_FLAG_CHILD_CALL | PROGRAM_FLAG_CHILD_SPAWN | PROGRAM_IS_WAITING | PROGRAM_FLAG_CRITICAL_SECTION)) != 0) {
+        return false;
+    }
+
+    unsigned char* procedurePtr = program->procedures + 4 + sizeof(Procedure) * procedureIndex;
+    if ((stackReadInt32(procedurePtr, offsetof(Procedure, flags)) & (PROCEDURE_FLAG_IMPORTED | PROCEDURE_FLAG_CRITICAL)) != 0) {
+        return false;
+    }
+
+    Program* const oldCurrentProgram = gInterpreterCurrentProgram;
+    const int savedFlags = program->flags;
+    const int savedInstructionPointer = program->instructionPointer;
+    const int savedFramePointer = program->framePointer;
+    const int savedBasePointer = program->basePointer;
+    const int savedWindowId = program->windowId;
+    InterpretCheckWaitFunc* const savedCheckWaitFunc = program->checkWaitFunc;
+    const size_t stackSize = program->stackValues->size();
+    const size_t returnStackSize = program->returnStackValues->size();
+    jmp_buf env;
+    memcpy(env, program->env, sizeof(env));
+
+    volatile bool found = false;
+    gInterpreterCurrentProgram = program;
+    if (setjmp(program->env) == 0) {
+        programSetupCall(program, stackReadInt32(procedurePtr, offsetof(Procedure, bodyOffset)), 24);
+        for (int count = 0; count < 5000; count++) {
+            opcode_t opcode = programGetNextOpcode(program);
+            OpcodeHandler* handler = gInterpreterOpcodeHandlers[opcode & 0x3FF];
+            if (((opcode >> 8) & 0x80) == 0 || handler == nullptr || (opcode != wanted && !programPeekMayRun(opcode))) {
+                break;
+            }
+            program->flags &= 0xFFFF;
+            program->flags |= (opcode << 16);
+            handler(program);
+            if (opcode == wanted) {
+                found = true;
+                break;
+            }
+            // What was there before the call is not this call's to take.
+            if (program->stackValues->size() < stackSize || program->returnStackValues->size() < returnStackSize) {
+                break;
+            }
+        }
+    }
+
+    memcpy(program->env, env, sizeof(env));
+    while (program->stackValues->size() > stackSize) {
+        programStackPopValue(program);
+    }
+    while (program->returnStackValues->size() > returnStackSize) {
+        programReturnStackPopValue(program);
+    }
+    program->flags = savedFlags;
+    program->instructionPointer = savedInstructionPointer;
+    program->framePointer = savedFramePointer;
+    program->basePointer = savedBasePointer;
+    program->windowId = savedWindowId;
+    program->checkWaitFunc = savedCheckWaitFunc;
+    gInterpreterCurrentProgram = oldCurrentProgram;
+    return found;
+}
+
 // 0x46DEE4
 static void doEvents()
 {

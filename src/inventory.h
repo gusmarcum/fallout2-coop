@@ -107,20 +107,20 @@ void inventoryOpenTradeViewer(Object* merchant, Object* playerTable, Object* mer
 void inventoryTradeViewerSetHooks(void (*repaint)(), bool (*canTake)());
 
 // -- STEAL / PICKPOCKET / PLANT, server-authoritative (co-op) ---------------
-// The dedicated server owns the steal screen the way it owns a trade: it runs
-// the session, rolls the Steal skill for every transfer, and parks the tick
-// while the thief works. See stealSessionRun's definition for the whole shape.
+// The dedicated server owns the steal screen: it runs the session and rolls the Steal
+// skill for every transfer. One session at a time, and the world goes on around it; see
+// the definition in inventory_ui.cc for the whole shape.
 
-// Run a steal session on the server. Called from the dedicated server's
-// SCRIPT_REQUEST_STEALING handler; blocks (pumping the control channel) until
-// the thief closes the screen, is caught, or the pump bails.
-void stealSessionRun(Object* thief, Object* target);
+// Open one, from the dedicated server's SCRIPT_REQUEST_STEALING handler. Refused, with a
+// word to the thief, while somebody else is at it.
+void stealSessionOpen(Object* thief, Object* target);
 
-// Park the server tick inside an OPEN steal screen and service the control
-// channel until the thief's next intent lands (the steal twin of
-// barterSetServerPump). Returning false bails the session. Installed by
-// f2_server only; nullptr everywhere else.
-void stealSetServerPump(std::function<bool()> pump);
+// Once a beat: spend the thief's clicks (steal_intent.h), and end a session that has lost
+// its footing (thief gone, a fight, a map change, the two too far apart).
+void stealSessionTick();
+
+// End it now, for a reason the thief is told. No-op without one.
+void stealSessionCancel(const char* why);
 
 // Is a steal session live right now, and who is in it? The trust boundary for
 // the stake/splant/sdone verbs: a steal verb is meaningless (and must be

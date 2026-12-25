@@ -221,6 +221,12 @@ void serverServe(const std::function<void(int)>& intentsDrain,
 // unlock comes would credit the host and leave whoever actually stepped on it locked.
 void serverUiLockSet(bool locked, int actorNetId);
 
+// A scene the whole party watches: everybody's controls are locked, and the server
+// refuses orders until the scene's script gives the controls back, the map changes, or
+// two minutes have passed.
+void serverPartySceneBegin();
+bool serverPartySceneActive();
+
 // True while a scripted input lock is outstanding (vanilla's gameUiIsDisabled).
 bool serverUiLockActive();
 

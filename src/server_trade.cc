@@ -687,7 +687,7 @@ void serverTradeTick()
         why = "a fight started";
     } else if (gState != TradeState::kInvited && mapGetLoadGeneration() != gGeneration) {
         why = "the map changed";
-    } else if (gameDialogServerNodeActive() || stealSessionActive()
+    } else if (gameDialogServerNodeActive()
         || GameMode::isInGameMode(GameMode::kDialog | GameMode::kBarter | GameMode::kWorldmap)) {
         why = "something else took the screen";
     } else if (std::chrono::steady_clock::now() > gDeadline) {

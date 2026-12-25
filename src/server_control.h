@@ -202,6 +202,8 @@ void serverControlDropPendingFor(int sessionId);
 // Consumed by the dialog entry point in the same tick (scriptsHandleRequests
 // drains the request the tick it is made), so this is a handoff, not state.
 void serverControlSetPendingDialogRequester(int slot);
+// Has a player asked for the conversation that is about to start?
+bool serverControlDialogRequested();
 
 // Take the latched requester and make it the live conversation's DRIVER, or -1
 // when nobody asked — an NPC-initiated conversation has no initiator, so it stays

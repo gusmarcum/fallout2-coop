@@ -3,6 +3,8 @@
 
 namespace fallout {
 
+struct Object;
+
 // Called from the EVENT_DIALOG_NODE handler on the viewer. LATCHES the node payload
 // (speaker/driver netIds, reaction, reply + option texts, audio, headFid) and marks
 // the conversation live — it does NOT touch windows (see clientModalWindowsSync).
@@ -16,6 +18,12 @@ void clientDialogOnNode(int speakerNetId, int driverNetId, int reaction,
     const int* optionReactions = nullptr, bool speakerIsPartyMember = false);
 // True while the streamed conversation's speaker is a party member (from the node).
 bool clientDialogSpeakerIsPartyMember();
+
+// EVENT_DIALOG_PICK: the driver's answer, for the Review list of those who only watch.
+void clientDialogOnPick(int driverNetId, int optionIndex);
+
+// Whoever is doing the talking: the player the server named, or our own character.
+Object* clientDialogDriver();
 
 // Called from the EVENT_DIALOG_END handler (and the local ESC bail). LATCHES the
 // conversation as over — clientModalWindowsSync() tears the windows down.

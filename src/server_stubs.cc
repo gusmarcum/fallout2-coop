@@ -385,6 +385,7 @@ int gameMoviePlay(GameMovie movie, GameMovieFlags flags)
     // (server_trade.h). The trade tick cannot see a movie — gameMovieIsPlaying is
     // false headless — so the cancel has to be explicit here.
     serverTradeCancel("a cutscene started");
+    stealSessionCancel("a cutscene started");
 
     presenter()->moviePlay(movie, static_cast<int>(flags));
     gameMovieServerBarrier();
@@ -810,7 +811,7 @@ int clientBarterOfferValue() { serverStubAbort("clientBarterOfferValue"); }
 int clientBarterAskingValue() { serverStubAbort("clientBarterAskingValue"); }
 void clientViewerBarterVerb(const char* verb, int pid, int quantity) { serverStubAbort("clientViewerBarterVerb"); }
 // The viewer steal screen's deps, same rule as the trade window's: the server
-// RUNS the steal session (stealSessionRun), it never watches one. Every call
+// RUNS the steal session (stealSessionTick), it never watches one. Every call
 // site in inventory_ui.cc sits behind clientViewerActive(), which is false here,
 // so reaching one of these means a gate was lost — say so loudly.
 bool clientStealActive() { serverStubAbort("clientStealActive"); }
@@ -823,6 +824,7 @@ void clientModalWindowsSync() { serverStubAbort("clientModalWindowsSync"); }
 void clientDialogRenderPendingNode() { serverStubAbort("clientDialogRenderPendingNode"); }
 void clientViewerDialogParty() { serverStubAbort("clientViewerDialogParty"); }
 bool clientDialogSpeakerIsPartyMember() { return false; } // never reached: gated on clientViewerActive()
+Object* clientDialogDriver() { return gDude; } // the same
 
 // Owed perk picks are per player in perk.cc; sfall's opcodes mean the acting player.
 int characterEditorGetPerkOwed() { return perkOwedPickCount(gDude); }

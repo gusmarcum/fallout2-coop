@@ -970,7 +970,7 @@ Roll skillRoll(Object* critter, Skill skill, int modifier, int* howMuch)
     int skillValue = skillGetValue(critter, skill);
 
     // The sneaking-thief bonus belongs to the thief — and now that stealing is a
-    // real server-side session (inventory_ui.cc stealSessionRun), an EXTRA sneaking
+    // real server-side session (inventory_ui.cc stealSessionOpen), an EXTRA sneaking
     // up on a mark actually collects it.
     if (playerActorIs(critter) && skill == SKILL_STEAL) {
         if (dudeHasState(DUDE_STATE_SNEAKING, critter)) {

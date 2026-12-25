@@ -245,6 +245,10 @@ void _interpretClose();
 void programInterpret(Program* program, int numInstructions);
 void programExecuteProcedureAsync(Program* program, int procedureIndex);
 int programFindProcedure(Program* prg, const char* name);
+// Runs a procedure as far as the instruction `wanted`, runs that one, and puts the program
+// back exactly as it was. Only instructions that read are let through: anything that would
+// change the world, or a variable of the script, ends it there. True if `wanted` was run.
+bool programPeekProcedure(Program* program, int procedureIndex, int wanted);
 void programExecuteProcedure(Program* program, int procedureIndex);
 void programProcessProcedureEvents(Program* program);
 void programListNodeCreate(Program* program);

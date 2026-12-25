@@ -106,30 +106,19 @@ static bool gPlayerSheetDeltaDirty = false;
 static int gViewerLootTargetNetId = 0;
 static bool gLootTargetInvDirty = false;
 
-// Steal slice — the THIEF of the open steal session (0 = none). Same job as the
-// loot target above, for the other panel: on a spectator's screen the left-hand
-// panel is another player's pack, and without this it would take the generic
-// equip-flags-only path and sit frozen while items visibly left the victim.
-// Set from EVENT_STEAL_BEGIN, cleared on END.
+// Steal slice — the THIEF of the open steal session (0 = none), and below the VICTIM.
+// Both packs are reconciled in full while it lasts, on every client: things are changing
+// hands, and the generic critter path only keeps the worn gear up to date. Set from
+// EVENT_STEAL_BEGIN, cleared on END.
 //
 // ►► SAFE FOR THE SAME REASON THE LOOT TARGET IS, and only for that reason: the
 // hazard that keeps the generic critter path equip-flags-only is an in-flight
 // attack replay holding a pointer to an item being freed, and stealing is
-// out-of-combat by construction (actions.cc refuses SKILL_STEAL in combat, and
-// the verbs are refused there too). Removed items are deferred-freed while a
+// out-of-combat by construction (actions.cc refuses SKILL_STEAL in combat, and a fight
+// ends the session). Removed items are deferred-freed while a
 // modal is open, exactly like the loot target's.
 static int gViewerStealThiefNetId = 0;
 
-// ►► AND THE VICTIM, WHICH IS THE PANEL YOU ACTUALLY STEAL FROM. The thief above
-// got this treatment and the target was overlooked, which is exactly the bug the
-// owner hit: the server DETACHES the victim's equipped weapon/armor and moves its
-// ITEM_HIDDEN gear into a hidden box before the session opens (lootTargetDetach —
-// vanilla: you cannot lift what someone is holding), but a critter that is neither
-// the dude nor a plain container takes the equip-flags-only path, so the viewer went
-// on drawing the pre-detach mirror. Every click on that phantom 10mm Pistol sent a
-// `stake` for a pid the server no longer had, and the honest answer came back as
-// "That item is gone." Reconciling the victim in full makes the right-hand panel
-// show exactly what is stealable — the same list the server is willing to move.
 static int gViewerStealTargetNetId = 0;
 
 // ── Per-client actor binding (MP_PROPOSAL.md Ch 5.6) ────────────────────────
@@ -240,6 +229,8 @@ enum : unsigned char {
     EVENT_PARTY_WIPE = 68, // everyone is dead: death screen, then the server's reload
     EVENT_ENDGAME = 69, // the game is won: ending slides + credits, no reload follows
     EVENT_SCRIPT_SETTINGS = 71, // rules and labels set by a mod's scripts (script_settings.h)
+    EVENT_DIALOG_PICK = 72, // the answer the driver of a conversation picked: (driver, option index)
+    EVENT_FLOOR_LIGHT = 73, // the light level of each of the map's three floors
     EVENT_ACCOUNT_STATE = 70, // reply to our pre-join account query: (sessionId, known)
 };
 
@@ -704,7 +695,10 @@ public:
     // because a real cutscene legitimately holds the controls longer than a fade.
     bool uiLockWatchdogExpired(unsigned int nowMs, unsigned int maxLockedMs) const
     {
-        return _uiLockSinceMs != 0 && getTicksBetween(nowMs, _uiLockSinceMs) > maxLockedMs;
+        // A scene the whole party watches runs longer than the bound for one player's
+        // lock, and the server ends it by itself if its script does not (issue 48).
+        unsigned int bound = _uiLockForParty ? maxLockedMs * 9 : maxLockedMs;
+        return _uiLockSinceMs != 0 && getTicksBetween(nowMs, _uiLockSinceMs) > bound;
     }
 
     void clearUiLock() { _uiLockSinceMs = 0; }
@@ -1300,6 +1294,8 @@ public:
         case EVENT_STEAL_STATE: onStealState(r); break;
         case EVENT_STEAL_END: onStealEnd(r); break;
         case EVENT_DIALOG_NODE: onDialogNode(r); break;
+        case EVENT_DIALOG_PICK: onDialogPick(r); break;
+        case EVENT_FLOOR_LIGHT: onFloorLight(r); break;
         case EVENT_DIALOG_END: onDialogEnd(r); break;
         case EVENT_WORLDMAP_BEGIN: onWorldmapBegin(r); break;
         case EVENT_WORLDMAP_END: onWorldmapEnd(r); break;
@@ -2918,6 +2914,12 @@ private:
             // equipped gear by those flags (equipmentDetach), and the mirror had none.
             // Containers and corpses carry no equipped gear, so nothing changes there.
             const ObjectFlags kEquip = OBJECT_IN_ANY_HAND | OBJECT_WORN;
+            // While this player has their hands in somebody's pockets, what that critter
+            // wears, holds and hides is not in the mirror's list: the screen has put it
+            // aside (lootTargetDetach) and puts it back when it closes. The server leaves it
+            // where it is and goes on listing it, so it would come back as loose items.
+            bool putAside = (GameMode::getCurrentGameMode() & GameMode::kLoot) != 0
+                && clientStealIsDriver() && obj->netId == gViewerStealTargetNetId;
             for (int i = 0; i < origLen; i++) {
                 if (inv->items[i].item != nullptr) {
                     inv->items[i].item->flags &= ~kEquip;
@@ -2925,6 +2927,11 @@ private:
             }
             for (const WireItem& wi : invItems) {
                 if (wi.pid < 0) continue;
+                if (putAside
+                    && ((_gIsSteal != 0 && (static_cast<ObjectFlags>(wi.flags) & kEquip) != OBJECT_NONE)
+                        || itemIsHiddenByPid(wi.pid))) {
+                    continue;
+                }
                 int qty = wi.quantity > 0 ? wi.quantity : 1;
                 ObjectFlags equip = static_cast<ObjectFlags>(wi.flags) & kEquip;
                 int m = -1;
@@ -3111,20 +3118,8 @@ private:
                 gInventoryArmor = nullptr;
             }
             int origLen = inv->length;
-            // The VICTIM of an open steal session: the server has detached our worn armor
-            // and held weapons into its hidden box for the session (vanilla's own steal
-            // rule, so the thief cannot lift them), and this delta lists our pockets
-            // without them. Removing them here is what made "equipped items disappear
-            // immediately" on the victim's screen (owner-reported): the interface bar
-            // emptied, the paperdoll stripped. Keep them, flags and all, until the
-            // session closes; the reattach re-lists them under the same net ids, so they
-            // are claimed back below and nothing is duplicated.
-            bool stealVictim = clientViewerActive() && gViewerStealTargetNetId != 0
-                && obj->netId == gViewerStealTargetNetId;
-            std::vector<ObjectFlags> wasEquipped(origLen, OBJECT_NONE);
             for (int i = 0; i < origLen; i++) {
                 if (inv->items[i].item != nullptr) {
-                    wasEquipped[i] = inv->items[i].item->flags & (OBJECT_IN_ANY_HAND | OBJECT_WORN);
                     inv->items[i].item->flags &= ~(OBJECT_IN_ANY_HAND | OBJECT_WORN);
                 }
             }
@@ -3195,13 +3190,6 @@ private:
                 std::vector<int> toRemoveQty;
                 for (int i = 0; i < origLen; i++) {
                     if (!claimed[i] && inv->items[i].item != nullptr) {
-                        if (stealVictim && wasEquipped[i] != 0) {
-                            // Our own gear, parked server-side for the theft: keep it on us.
-                            inv->items[i].item->flags |= wasEquipped[i];
-                            debugPrint("client_net: steal victim keeps equipped pid=0x%X for the session\n",
-                                inv->items[i].item->pid);
-                            continue;
-                        }
                         toRemove.push_back(inv->items[i].item);
                         toRemoveQty.push_back(inv->items[i].quantity);
                     }
@@ -4615,6 +4603,7 @@ private:
     {
         Object* owner = lookup(netId);
         if (owner == nullptr) return; // may have died/left since the event was queued
+        if (owner->elevation != gElevation) return; // said on another floor, to somebody there
         // font/color are client-local styling, dropped by the wire (§3.e); use the
         // vanilla combat-float convention (font 101, yellow on a black outline —
         // actions.cc). AI taunt colors aren't reconstructable without the AI packet.
@@ -5049,6 +5038,7 @@ private:
         if (locked) {
             _uiLockSinceMs = getTicks();
             if (_uiLockSinceMs == 0) _uiLockSinceMs = 1; // 0 = "not locked"
+            _uiLockForParty = actorNetId == 0;
             gameUiDisable(0);
         } else {
             _uiLockSinceMs = 0;
@@ -5309,21 +5299,22 @@ private:
         int thiefNetId = r.i32();
         int targetNetId = r.i32();
         if (!clientViewerActive() || r.overflow()) return;
-        // The thief's pack is the LEFT panel on every screen, including the
-        // spectators' — so their mirror of it must be reconciled in full, not
-        // left on the equip-flags-only path every other critter takes. See the
-        // gate in the inventory delta below.
+        // See the gate in the inventory delta above.
         gViewerStealThiefNetId = thiefNetId;
         gViewerStealTargetNetId = targetNetId;
-        clientStealOnBegin(thiefNetId, targetNetId);
+        // The screen is the thief's own. Everybody used to be shown it, and could do
+        // nothing until it closed (GitHub issue 17).
+        if (gDude != nullptr && gDude->netId == thiefNetId) {
+            clientStealOnBegin(thiefNetId, targetNetId);
+        }
     }
 
     void onStealState(Reader&)
     {
         // Payload-free by design: the item movement arrived as ordinary inventory
         // deltas in this very frame (the server scans and then emits this to
-        // flush them out of a parked tick). Just repaint.
-        if (!clientViewerActive()) return;
+        // flush them out). Just repaint.
+        if (!clientViewerActive() || !clientStealIsDriver()) return;
         clientStealOnState();
     }
 
@@ -5332,7 +5323,9 @@ private:
         if (!clientViewerActive()) return;
         gViewerStealThiefNetId = 0;
         gViewerStealTargetNetId = 0;
-        clientStealOnEnd();
+        if (clientStealIsDriver()) {
+            clientStealOnEnd();
+        }
     }
 
     void onDialogNode(Reader& r)
@@ -5358,6 +5351,28 @@ private:
         clientDialogOnNode(speakerNetId, driverNetId, reaction,
             reply.c_str(), optionPtrs, optionCount, audioFileName.c_str(), headFid,
             optionReactions, speakerIsPartyMember);
+    }
+
+    void onFloorLight(Reader& r)
+    {
+        int levels[ELEVATION_COUNT];
+        for (int& level : levels) {
+            level = r.i32();
+        }
+        if (r.overflow()) {
+            return;
+        }
+        for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+            lightSetAmbientIntensityForFloor(elevation, levels[elevation], true);
+        }
+    }
+
+    void onDialogPick(Reader& r)
+    {
+        int driverNetId = r.i32();
+        int optionIndex = r.i32();
+        if (!clientViewerActive() || r.overflow()) return;
+        clientDialogOnPick(driverNetId, optionIndex);
     }
 
     void onDialogEnd(Reader& r)
@@ -5608,6 +5623,7 @@ private:
     // is only the watchdog's clock.
     unsigned int _fadeBlackSinceMs = 0;
     unsigned int _uiLockSinceMs = 0; // scripted input lock held since (0 = not locked)
+    bool _uiLockForParty = false; // ...and it is everybody's, for a scene
     // Audit chunks accumulated so far (cleared after each completed comparison).
     std::vector<StateAuditRecord> _auditRecords;
     // Container netId the server opened for this actor (0 = none pending).

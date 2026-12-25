@@ -16,6 +16,7 @@ constexpr int kInvenSlotInvCount = -2;
 
 int correctFidForRemovedItem(Object* critter, Object* item, ObjectFlags flags);
 
+void scriptMoveInventory(Object* object1, Object* object2);
 void _intExtraClose_();
 void _initIntExtra();
 void intExtraUpdate();

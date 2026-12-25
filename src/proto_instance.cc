@@ -2192,7 +2192,10 @@ int objectUseContainer(Object* critter, Object* item)
             frameCount = artGetFrameCount(frameArt);
             artUnlock(frameArtHandle);
         }
-        item->frame = (opening && frameCount > 1) ? 1 : 0;
+        // The LAST frame, where vanilla's animation leaves it, and not frame 1: what a
+        // click on an open container does depends on it (server_control.cc kInteractLoot),
+        // and somebody who joins later sees the lid where everybody else does.
+        item->frame = opening ? frameCount - 1 : 0;
 
         presRecordSectionBegin();
         reg_anim_begin(ANIMATION_REQUEST_RESERVED);
@@ -2211,7 +2214,7 @@ int objectUseContainer(Object* critter, Object* item)
 
         if (critter == gDude) {
             MessageListItem messageListItem;
-            messageListItem.num = opening ? 486 : 485;
+            messageListItem.num = opening ? 485 : 486; // "You search the ...", "You close the ..."
             if (messageListGetItem(&gProtoMessageList, &messageListItem)) {
                 char formattedText[260];
                 snprintf(formattedText, sizeof(formattedText), messageListItem.text, objectGetName(item));

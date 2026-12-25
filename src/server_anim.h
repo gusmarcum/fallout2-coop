@@ -18,6 +18,9 @@ void serverAnimAdvanceWalks();
 struct Object;
 bool serverAnimWalkInFlightFor(Object* owner);
 
+// A pack told to charge charges together (GitHub issue 102); see server_anim.cc.
+void serverAnimPackRuleInstall();
+
 } // namespace fallout
 
 #endif /* FALLOUT_SERVER_ANIM_H_ */

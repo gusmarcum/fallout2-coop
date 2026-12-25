@@ -4,7 +4,7 @@
 #include "critter.h"
 #include "endgame.h"
 #include "elevator.h" // elevatorResolveStartLevel — where the rider's gauge starts
-#include "inventory.h" // stealSessionRun — the server-owned steal screen
+#include "inventory.h" // stealSessionOpen — the server-owned steal screen
 #include "scripts.h" // scriptsRequestedElevatorRider — WHO pressed the button
 #include "msg_channel.h"
 #include "object.h"
@@ -14,6 +14,7 @@
 #include "script_request_handler.h"
 #include "server_control.h" // dialog DRIVE ownership — who started this conversation
 #include "server_players.h" // ServerActorScope / playerActorAt
+#include "server_script_rules.h" // serverMatchTalk — who the talk after a boxing match is for
 #include "server_trade.h" // serverTradeCancel — a parked modal ends an open player trade
 #include "server_worldmap.h"
 
@@ -74,6 +75,7 @@ public:
         // is open would sit frozen behind it with goods on the tables. Sweep it
         // home first (the tick would catch it inside the pump, this is prompter).
         serverTradeCancel("a conversation started");
+        stealSessionCancel("a conversation started");
         // ►► THE ONE PLACE A SERVER-SIDE CONVERSATION IS ENTERED, and gameDialogEnter
         // BLOCKS here for its whole life (the barrier pumps inside it). So a single
         // scope covers the entire conversation — every node proc, every `dude_obj`
@@ -92,6 +94,11 @@ public:
         // itself) leaves the scope DISENGAGED, so gDude keeps whatever the enclosing
         // context set. That is today's behavior verbatim, which is what keeps every
         // golden and the single-actor case byte-identical.
+        // Stuart Little's talk after a boxing match opens by itself, for the one who boxed.
+        Object* boxer = serverMatchTalk(speaker);
+        if (boxer != nullptr && !serverControlDialogRequested()) {
+            serverControlSetPendingDialogRequester(playerActorSlotOf(boxer));
+        }
         int driverSlot = serverControlBeginDialogDrive();
 
         // Tell the OTHER players why the world just stopped. A conversation parks
@@ -162,13 +169,14 @@ public:
     // must answer itself rather than delegate to a screen: every transfer is a
     // Steal roll against the victim, and a client cannot be trusted to roll its
     // own dice (nor could it — the skill, the perk and the difficulty ramp all
-    // live here). So the session runs on the server and the viewers render it.
-    // stealSessionRun blocks in its own block-and-pump barrier, exactly like a
-    // trade; see its definition in inventory_ui.cc for why the world stops.
+    // live here). So the session runs on the server, beside the world, and the
+    // thief's client renders it.
     void stealing(Object* thief, Object* target) override
     {
-        serverTradeCancel("a steal session started"); // same reason as dialogEnter
-        stealSessionRun(thief, target);
+        if (serverTradeInvolves(thief)) {
+            serverTradeCancel("somebody went stealing");
+        }
+        stealSessionOpen(thief, target);
     }
 
     // ELEVATORS. The server owns no screen, so it does not answer this request at

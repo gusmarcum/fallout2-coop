@@ -2,16 +2,31 @@
 
 #include <algorithm>
 
+#include "map.h"
 #include "map_defs.h"
 #include "object.h"
 #include "perk.h"
 #include "presenter.h"
+#include "server_loop.h"
 #include "tile.h"
 
 namespace fallout {
 
 // 0x51923C ambient_light
-static int gAmbientIntensity = LIGHT_INTENSITY_MAX;
+//
+// Per floor, and as the script set it: Night Vision belongs to whoever looks, so it is
+// added when the level is read.
+static int gFloorLevel[ELEVATION_COUNT] = { LIGHT_INTENSITY_MAX, LIGHT_INTENSITY_MAX, LIGHT_INTENSITY_MAX };
+
+// The levels with this player's Night Vision in them. Read for every tile drawn, so kept.
+// Not used by the server, where the player asking changes from one call to the next.
+static int gAmbientIntensity[ELEVATION_COUNT] = { LIGHT_INTENSITY_MAX, LIGHT_INTENSITY_MAX, LIGHT_INTENSITY_MAX };
+
+static int lightWithNightVision(int intensity)
+{
+    int adjustedIntensity = intensity + perkGetRank(gDude, PERK_NIGHT_VISION) * ((LIGHT_INTENSITY_MAX * perkGetNightVisionBonus()) / 100);
+    return std::clamp(adjustedIntensity, LIGHT_INTENSITY_MIN, LIGHT_INTENSITY_MAX);
+}
 
 // light intensity per elevation per tile
 // 0x59E994 tile_intensity
@@ -39,19 +54,45 @@ void lightExit()
 // 0x47A8F8 light_get_ambient
 int lightGetAmbientIntensity()
 {
-    return gAmbientIntensity;
+    return lightGetAmbientIntensity(gElevation);
+}
+
+int lightGetAmbientIntensity(MapElevation elevation)
+{
+    if (!elevationIsValid(elevation)) {
+        elevation = ELEVATION_FIRST;
+    }
+    if (serverDedicatedActive()) {
+        return lightWithNightVision(gFloorLevel[elevation]);
+    }
+    return gAmbientIntensity[elevation];
+}
+
+int lightGetFloorLevel(MapElevation elevation)
+{
+    return elevationIsValid(elevation) ? gFloorLevel[elevation] : LIGHT_INTENSITY_MAX;
 }
 
 // 0x47A908 light_set_ambient
 void lightSetAmbientIntensity(int intensity, bool shouldUpdateScreen)
 {
-    int adjustedIntensity = intensity + perkGetRank(gDude, PERK_NIGHT_VISION) * ((LIGHT_INTENSITY_MAX * perkGetNightVisionBonus()) / 100);
-    int normalizedIntensity = std::clamp(adjustedIntensity, LIGHT_INTENSITY_MIN, LIGHT_INTENSITY_MAX);
+    for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+        lightSetAmbientIntensityForFloor(elevation, intensity, shouldUpdateScreen);
+    }
+}
 
-    int oldAmbientIntensity = gAmbientIntensity;
-    gAmbientIntensity = normalizedIntensity;
+void lightSetAmbientIntensityForFloor(MapElevation elevation, int intensity, bool shouldUpdateScreen)
+{
+    if (!elevationIsValid(elevation)) {
+        return;
+    }
 
-    if (shouldUpdateScreen) {
+    int normalizedIntensity = lightWithNightVision(intensity);
+    int oldAmbientIntensity = gAmbientIntensity[elevation];
+    gFloorLevel[elevation] = std::clamp(intensity, LIGHT_INTENSITY_MIN, LIGHT_INTENSITY_MAX);
+    gAmbientIntensity[elevation] = normalizedIntensity;
+
+    if (shouldUpdateScreen && elevation == gElevation) {
         if (oldAmbientIntensity != normalizedIntensity) {
             presenter()->worldInvalidate();
         }
@@ -140,12 +181,12 @@ void lightResetTileIntensity()
 
 void lightDecreaseAmbient(int val)
 {
-    lightSetAmbientIntensity(gAmbientIntensity - val, true);
+    lightSetAmbientIntensity(lightGetFloorLevel(gElevation) - val, true);
 }
 
 void lightIncreaseAmbient(int val)
 {
-    lightSetAmbientIntensity(gAmbientIntensity + val, true);
+    lightSetAmbientIntensity(lightGetFloorLevel(gElevation) + val, true);
 }
 
 } // namespace fallout

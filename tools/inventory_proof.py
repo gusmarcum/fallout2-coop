@@ -1,6 +1,6 @@
 """Sandbox checks for the inventory reports of 2026-09-05: (1) a stimpak peeled off a stack
-into a hand slot and put back must merge into one stack again; (2) a steal session against
-another PLAYER must hand the victim's equipped gear back, flags and all, when it closes.
+into a hand slot and put back must merge into one stack again; (2) stealing from another
+PLAYER is refused, and leaves what they wear and hold alone.
 Two fake clients (bare `claim` -> slot 0 = A the host, slot 1 = B). Inventories are read
 with the server's own miss dump (an item verb with id 0 prints "[net= pid= qty= f=]").
 usage: python f2dev-invtest.py <f2_server.exe> <game dir> <slot> <net port> <cmd port>"""
@@ -108,27 +108,21 @@ after = entries(dump(a), STIMPAK)
 print("stimpaks after unwield:", after)
 check("stack merged back into one", len(after) == 1 and after[0][1] == before[0][1], str(after))
 
-# ---- 2. steal from a player: victim keeps equipped gear ----
+# ---- 2. nobody steals from a player, and trying does not touch what they wear ----
 admin("give %d 1" % POWER_ARMOR)
 pa = entries(dump(a), POWER_ARMOR)
 check("host holds the T-51b", len(pa) == 1, str(pa))
-a.send("invwield %d 0" % pa[0][0], 3)
+a.send("invwield %d 0" % (pa[0][0] if pa else 0), 3)
 gear_before = [(p, q, f) for (n, p, q, f) in dump(a) if f & (IN_HAND | WORN)]
-print("host equipped before the steal:", gear_before)
+print("host equipped before the attempt:", gear_before)
 check("host wears the T-51b", any(p == POWER_ARMOR and f & WORN for (p, q, f) in gear_before), str(gear_before))
-# B stands next to A already (reattached beside the host); open the steal screen on A (net 1)
+# B stands next to A already (reattached beside the host)
 mark = len(logtext())
 b.send("skill 1 %s" % os.environ.get("F2_STEAL_SKILL", "10"), 6)
-opened = "steal session OPEN" in logtext()[mark:]
-check("steal session opened on the host", opened)
-if opened:
-    b.send("sdone", 4)
-check("steal session closed", "steal session CLOSE" in logtext()[mark:])
+check("no steal session on a player", "steal session OPEN" not in logtext()[mark:])
 gear_after = [(p, q, f) for (n, p, q, f) in dump(a) if f & (IN_HAND | WORN)]
-print("host equipped after the steal:", gear_after)
-check("victim's equipped gear is back with its flags", sorted(gear_after) == sorted(gear_before), "before=%s after=%s" % (gear_before, gear_after))
-total_before = sum(q for (_, _, q) in gear_before)
-check("victim lost nothing", len(dump(a)) >= 1 and sorted(gear_after) == sorted(gear_before))
+print("host equipped after the attempt:", gear_after)
+check("the host still wears and holds the same", sorted(gear_after) == sorted(gear_before), "before=%s after=%s" % (gear_before, gear_after))
 
 admin("quit", 1)
 try:

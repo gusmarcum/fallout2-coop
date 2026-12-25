@@ -1482,7 +1482,12 @@ Object* itemReplace(Object* owner, Object* itemToReplace, ObjectFlags flags)
 // 0x478244
 bool itemIsHidden(Object* item)
 {
-    const ProtoId protoId = item;
+    return itemIsHiddenByPid(item->pid);
+}
+
+bool itemIsHiddenByPid(int pid)
+{
+    const ProtoId protoId(pid);
     if (protoId.objectType() != OBJ_TYPE_ITEM) {
         return false;
     }
@@ -1887,7 +1892,7 @@ static bool weaponCanBeReloadedWithInternal(Object* weapon, Object* ammo, bool a
 
     if (ProtoId(weapon) == ItemProtoTypeId::SolarScorcher) {
         // Check light level to recharge solar scorcher.
-        if (lightGetAmbientIntensity() > LIGHT_INTENSITY_MAX * 0.95) {
+        if (lightGetAmbientIntensity(gDude != nullptr ? gDude->elevation : gElevation) > LIGHT_INTENSITY_MAX * 0.95) {
             return true;
         }
 

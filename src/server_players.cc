@@ -6,11 +6,13 @@
 #include <cstring> // strcmp
 
 #include "critter.h"
+#include "game_dialog.h" // _gdialogActive
 #include "debug.h"
 #include "input.h" // getTicks / getTicksBetween — wall-clock busy window (feature A)
 #include "inventory.h" // HAND_LEFT / HAND_RIGHT — the active-hand default
 #include "object.h"
 #include "scripts.h" // scriptGetSelf — the O3 nearest-player anchor
+#include "server_script_rules.h" // serverMatchFighterFor
 #include "server_loop.h" // serverDedicatedActive — O3 is server-only
 #include "tile.h" // tileGetTileInDirection — placement helper
 
@@ -297,6 +299,18 @@ bool playerActorAnyAlive()
     return false;
 }
 
+bool playerActorOnFloor(int elevation)
+{
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor != nullptr && playerActorOnline(slot) && actor->elevation == elevation && !critterIsDead(actor)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool playerActorMayTransit(Object* actor)
 {
     // ANY player actor may transit: whoever crosses an exit grid leads the whole
@@ -376,6 +390,15 @@ ServerActorScope::~ServerActorScope()
 
 Object* scriptContextDude(Program* program)
 {
+    // (0) A boxing match is between one player and the other boxer, whoever acts or stands
+    // closest while its scripts run (server_script_rules.h). A conversation has its own player.
+    if (program != nullptr && !_gdialogActive()) {
+        Object* fighter = serverMatchFighterFor(program);
+        if (fighter != nullptr) {
+            return fighter;
+        }
+    }
+
     // (1) O2 — an acting player is known for certain.
     if (gContextActor != nullptr) {
         return gContextActor;

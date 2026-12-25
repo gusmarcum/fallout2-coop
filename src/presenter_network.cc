@@ -253,6 +253,8 @@ enum WireEventType : unsigned char {
     EVENT_PARTY_WIPE = 68, // everyone is dead: play the death screen, a reload follows
     EVENT_ENDGAME = 69, // the game is won: play the ending slides + credits, no reload
     EVENT_SCRIPT_SETTINGS = 71, // rules and labels set by a mod's scripts (script_settings.h)
+    EVENT_DIALOG_PICK = 72, // the answer the driver of a conversation picked: (driver, option index)
+    EVENT_FLOOR_LIGHT = 73, // the light level of each of the map's three floors
     EVENT_ACCOUNT_STATE = 70, // reply to `account <name>`: (sessionId, known), read by that session only
 };
 
@@ -703,15 +705,20 @@ public:
         putI32(netIdOf(initiator)); // may legitimately be absent (scripted start)
         // Combat-entry position fence. Free-roam glides are presentation and may lag
         // the authoritative server tile when somebody else/NPC/script starts combat.
-        // Snapshot EVERY replicated critter on the elevation, not `_combat_list`:
+        // Snapshot EVERY replicated critter on the players' floors, not `_combat_list`:
         // pressing A with no target legitimately enters combat with zero combatants,
         // yet the next melee target still needs the same range geometry on both ends.
         std::vector<Object*> critters;
-        for (Object* obj = objectFindFirstAtElevation(gElevation);
-             obj != nullptr;
-             obj = objectFindNextAtElevation()) {
-            if (obj->netId > 0 && objectTypeFromFid(obj->fid) == OBJ_TYPE_CRITTER) {
-                critters.push_back(obj);
+        for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+            if (elevation != gElevation && !combatCoversFloor(elevation)) {
+                continue;
+            }
+            for (Object* obj = objectFindFirstAtElevation(elevation);
+                 obj != nullptr;
+                 obj = objectFindNextAtElevation()) {
+                if (obj->netId > 0 && objectTypeFromFid(obj->fid) == OBJ_TYPE_CRITTER) {
+                    critters.push_back(obj);
+                }
             }
         }
         putU16((unsigned short)critters.size());
@@ -1066,6 +1073,27 @@ public:
         endEvent();
     }
 
+    void floorLight() override
+    {
+        if (presenterEmissionsSuppressed()) return;
+        beginEvent(EVENT_FLOOR_LIGHT, EVENT_FLAG_STATE);
+        for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+            putI32(lightGetFloorLevel(elevation));
+        }
+        endEvent();
+    }
+
+    void dialogPick(Object* driver, int optionIndex) override
+    {
+        if (presenterEmissionsSuppressed()) return;
+        if (eventTraceEnabled()) fprintf(stderr, "[dialog] SEND pick driver=%d option=%d\n", netIdOf(driver), optionIndex);
+        // No flush: the page or the end that the answer leads to follows at once, and does.
+        beginEvent(EVENT_DIALOG_PICK, 0);
+        putI32(netIdOf(driver));
+        putI32(optionIndex);
+        endEvent();
+    }
+
     void dialogEnd(Object* driver) override
     {
         if (presenterEmissionsSuppressed()) return;
@@ -1144,8 +1172,8 @@ public:
     }
 
     // ---- Steal / pickpocket / plant -----------------------------------------
-    // All three FLUSH for the barter reason: the server is BLOCKED in the steal
-    // barrier when it emits them. Unlike barter, STATE carries nothing — the item
+    // All three FLUSH, so the thief sees a click answered at once and not at the end of
+    // the beat. Unlike barter, STATE carries nothing — the item
     // movement rides OBJECT_DELTA_INVENTORY, which the session scans for
     // immediately before this call; the flush here is what ships those deltas.
     void stealBegin(Object* thief, Object* target) override

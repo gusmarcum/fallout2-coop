@@ -175,6 +175,18 @@ of what it draws (F2_VIEWER_SHOT_EVERY) and what the server receives from it.
          from twelve hexes away. In each of the player's turns two of the action point
          lights must be yellow (they never were).
 
+  deadlight  GitHub issue 85. At midnight in the Den the second player dies and is
+         revived: the light around them must go out, and come back.
+
+  bonuswalk  GitHub issue 58, the last part. The host walks nine hexes in a fight, two of
+         them on Bonus Move points: the watching player's screen must show the whole walk.
+
+  reviewbox  GitHub issue 97. The host answers in a conversation; the second player opens
+         the Review window, and the answer must be in the list under the host's name.
+
+  mapview  GitHub issue 47. The world map comes up with the party in the middle, and stays
+         where the player scrolled it during a trip until Home is pressed.
+
   combatheal  GitHub issue 54. The player is hurt and in a fight, opens the inventory on
          its own turn and leaves it open; its character then takes a stimpak. The hit
          point counter must move while the inventory is still open (in v1.4.2 the new
@@ -187,7 +199,7 @@ folder's save slots and working maps before it starts. Needs Pillow for hp, invh
 
 usage: python -u client_screen_proof.py <firstjoin|heldturn|hp|chat|sheet|invhp|clock|hands|fidget|cancelui|
                                          createui|npcloot|corpseloot|lvlup|dialogdots|stealgear|musicline|lookclick|earlyspace|reloads|hpcount|armorview|nightmap|
-                                         tradeunload|acturn|syncwalk|auditwatch|syncwalk2|doorsync|doorsync2|fightprobe|corpsesync|corpsesync2|oldsave|nightmap2|hpcount2|combatheal|bonusdots|invitebox|tradescroll>
+                                         tradeunload|acturn|syncwalk|auditwatch|syncwalk2|doorsync|doorsync2|fightprobe|corpsesync|corpsesync2|oldsave|nightmap2|hpcount2|combatheal|bonusdots|invitebox|deadlight|bonuswalk|reviewbox|mapview|tradescroll>
                                         <f2_server.exe> <fallout2-ce.exe> <game dir> <net port>
                                         <cmd port> [--expect-defect] [--keep <dir>]
 """
@@ -447,11 +459,14 @@ def screenshots():
 
 def drop_screenshots():
     for path in screenshots():
-        if keep is not None:
-            os.makedirs(keep, exist_ok=True)
-            shutil.move(path, os.path.join(keep, os.path.basename(path)))
-        else:
-            os.remove(path)
+        try:
+            if keep is not None:
+                os.makedirs(keep, exist_ok=True)
+                shutil.move(path, os.path.join(keep, os.path.basename(path)))
+            else:
+                os.remove(path)
+        except PermissionError:
+            pass  # the client is still writing this one
 
 
 def counter_is_red(path):
@@ -1116,14 +1131,18 @@ def prove_dialogdots():
           "%d of %d single, %d double; first %r" % (len(single), len(options), len(double), options[:1]))
 
 
+WEAK_PEASANT, CAPS = 0x01000040, 41
+
+
 def prove_stealgear():
     global game
     # Issue 27: on an observer's screen, the thief's worn armor and held weapon were plain
     # items in the steal screen's left list. A viewer rebuilds its mirror of the thief's
     # whole pack from each inventory delta of the session, and that rebuild dropped the
     # in-hand and worn flags the screens hide equipped gear by. Here the host holds a
-    # spear, has its Steal skill raised, walks up to Mynoc and takes his spear; the second
-    # player's real client (event trace on) logs its rebuilt mirror of the thief's pack.
+    # spear, has its Steal skill raised, and slips a few caps into a weak peasant's pocket
+    # from behind (they notice about one time in eight); the second player's real client
+    # (event trace on) logs its rebuilt mirror of the thief's pack.
     host = Host()
     time.sleep(2.5)
     host.send("login Tester", 3.0)
@@ -1136,27 +1155,29 @@ def prove_stealgear():
     for _ in range(99):
         host.send("skillup 10", 0.02)
     host.send("sheetclose", 1.0)
-    admin("give 51", 0.5)  # a stick of dynamite to plant: the thief's pack changes mid-session
+    admin("give %d" % CAPS, 0.5)  # something to plant: the thief's pack changes mid-session
     text = logtext()
     host_net = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=(\d+) ", text)[-1])
     mark = len(text)
-    out = admin("spawn %s 1 %d" % (RAIDER, host_tile(text) + 2), 1.5)
-    spawned = re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=16777454", logtext()[mark:])
-    raider = int(spawned[-1]) if spawned else -1
+    admin("spawn %d 1 %d" % (WEAK_PEASANT, host_tile(text) + 3), 1.5)
+    spawned = re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=%d" % WEAK_PEASANT, logtext()[mark:])
+    victim = int(spawned[-1]) if spawned else -1
+    at = int((re.findall(r"\[evt\] MOVE +net=%d -1->(\d+)" % victim, logtext()[mark:]) or [0])[-1])
+    admin("place 0 %d" % (at + (1 if at % 2 else 201)), 1.0)  # right behind their back
     steal = re.findall(r"control skillup slot=0 skill=10 rc=0 value=(\d+)", logtext())
-    host.send("skill %d 10" % raider, 6.0)  # Steal, walk-then-act
+    host.send("skill %d 10" % victim, 3.0)  # Steal, walk-then-act
     opened = "steal session OPEN thief=net%d" % host_net in logtext()
-    host.send("splant 51 1", 3.0)  # the thief's pack changes: the observer rebuilds its mirror of it
+    host.send("splant %d 1" % CAPS, 3.0)  # the thief's pack changes: the observer rebuilds its mirror of it
     host.send("sdone", 2.0)
     alive = leave(game)
     game = None
     server = logtext()
-    planted = "control splant pid=51" in server
+    planted = "control splant pid=%d" % CAPS in server
     caught = re.findall(r"steal session CLOSE thief=net%d caught=(\d)" % host_net, server)
     rows = re.findall(r"\[inv-full\] net=%d items=(\d+) worn=(\d+) held=(\d+)" % host_net, client_stderr())
-    check("the host held a spear, a raider stood beside it, and a steal session opened for everyone",
-          alive and raider > 0 and opened, "raider net %d; Steal skill %s; session opened %s" % (raider, steal[-1:], opened))
-    check("the thief planted the dynamite without being caught, so the session stayed open for it",
+    check("the host held a spear, a peasant stood in front of it, and a steal session opened",
+          alive and victim > 0 and opened, "peasant net %d; Steal skill %s; session opened %s" % (victim, steal[-1:], opened))
+    check("the thief planted the caps without being caught, so the session stayed open for it",
           planted and caught and caught[0] == "0", "plant sent %s; caught %s" % (planted, caught[:1]))
     fixed("the observer's rebuilt mirror of the thief's pack keeps the in-hand flag of the held spear",
           len(rows) >= 1 and int(rows[-1][2]) >= 1,
@@ -2875,6 +2896,21 @@ def prove_doorsync(seat=1):
         later, lines, objects, aside = audit_client("door " + word + ", again")
         still = [line for line in lines if line.startswith("net %s " % door)]
         heard = count is not None and later is not None
+        # Somebody of the Den walks a round through this very door, and what they do is
+        # shown when their walk has got there, a second or two behind the server. With
+        # them at it too, the two copies have to agree once it is quiet.
+        slides = re.findall(r"netId=%s .*\n(?:\[presref\].*\n)*\[presseq\] SEND ops=\d+ bytes=\d+ actor=(\d+)" % door, logtext()[mark:])
+        others = sorted(set(slides) - set(slides[:1]))
+        if wrong and others:
+            tries = 0
+            while still and tries < 6:
+                tries += 1
+                time.sleep(1.5)
+                later, lines, objects, aside = audit_client("door %s, settled %d" % (word, tries))
+                still = [line for line in lines if line.startswith("net %s " % door)]
+            if not still:
+                print("     net %s used the same door in between; it agrees again after %d more looks" % (others[0], tries))
+                wrong = []
         return (shipped >= times and heard and game.poll() is None, wrong,
                 "door net %s; slides the server sent: %d; three seconds on %s; six seconds on %s"
                 % (door, shipped,
@@ -3373,6 +3409,224 @@ def prove_bonusdots():
           "lights (g green, y yellow, r red, . dark): %s" % " ".join(settled))
 
 
+def middle_brightness(path):
+    """Mean brightness (0..255) around the middle of the world view, where the player is."""
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    x, y = w // 2, (h - 100) // 2
+    data = list(im.crop((x - 160, y - 100, x + 160, y + 100)).resize((64, 40)).getdata())
+    return sum(max(r, g, b) for r, g, b in data) / float(len(data))
+
+
+def middle_now():
+    drop_screenshots()
+    time.sleep(2.5)
+    shots = screenshots()
+    return middle_brightness(shots[-2]) if len(shots) >= 2 else -1.0
+
+
+def prove_deadlight():
+    global game
+    # GitHub issue 85: "Dead player's light doesn't turn off immediately. ... After a revive,
+    # it wasn't obvious that light had returned to the player, since the area stays dark and
+    # forces darkness on anyone approaching."
+    #
+    # Midnight in the Den. The real client is the second player and stands by itself; how
+    # bright the ground around it is drawn is read off the screenshots: alive, dead, revived,
+    # and revived and gone to another spot and back.
+    host, joined = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "20"})
+    admin("entermap %d" % DENBUS1, 8.0)
+    admin("timeskip 940", 5.0)
+    at = slot_tile(1)
+    admin("place 0 %d" % (at + 40), 2.0)
+    alive = middle_now()
+    admin("kill 1", 5.0)
+    dead = middle_now()
+    admin("revive 1", 5.0)
+    revived = middle_now()
+    admin("place 1 %d" % (at + 4000), 2.0)
+    away = middle_now()
+    admin("place 1 %d" % at, 2.0)
+    back = middle_now()
+    running = leave(game)
+    game = None
+    check("the player stood in their own light at midnight, was killed and revived",
+          running and joined and alive > 0 and "died" in logtext(), "around the player: %.1f" % alive)
+    fixed("the light goes out with the player", 0 < dead < 0.85 * alive, "%.1f alive, %.1f dead" % (alive, dead))
+    check("and comes back with the player", revived > 0.93 * alive and back > 0.93 * alive,
+          "%.1f alive, %.1f revived, %.1f on another spot, %.1f back on the first" % (alive, revived, away, back))
+
+
+def slot_tile(slot):
+    found = re.findall(r"\[actors\] srv slot=%d obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)" % slot, logtext())
+    net = slot_net(slot)
+    moved = re.findall(r"\[evt\] MOVE +net=%d -?\d+->(\d+)" % net, logtext())
+    return int(moved[-1] if moved else found[-1])
+
+
+def prove_bonuswalk():
+    global game
+    # GitHub issue 58, the last part of it: a walk in a fight that was paid with Bonus Move
+    # points stopped, on the screen, where the regular points ran out, and the walker jumped
+    # the rest of the way. The other players are not told of the bonus at all.
+    #
+    # The host has the perk and seven action points, starts a fight and walks nine hexes. The
+    # real client watches, and logs where a walk it has shown ended when that is not where
+    # the server's walk ended.
+    host, joined = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "20"})
+    admin("xp 0 30000", 1.0)  # the perk asks for a level
+    admin("stat 0 ag 5", 0.3)
+    admin("perk %d" % PERK_BONUS_MOVE, 0.5)
+    at = slot_tile(0)
+    admin("spawn %s 1 %d" % (RAIDER, at + 24), 1.0)
+    host.send("cstart", 6.0)
+    mark, seen = len(logtext()), len(client_stderr())
+    host.send("cmove %d" % (at - 18), 12.0)
+    net = slot_net(0)
+    steps = re.findall(r"\[evt\] MOVE +net=%d (\d+)->(\d+)" % net, logtext()[mark:])
+    drift = re.findall(r"\[cmove-drift\] net=%d walkedTo=(\d+) authTile=(\d+)" % net, client_stderr()[seen:])
+    reaped = re.findall(r"\[frame-reap\] net=%d mode=ONE" % net, client_stderr()[seen:])
+    alive = leave(game)
+    game = None
+    check("the host walked farther in one turn than seven action points go, with the other player watching",
+          alive and joined and len(steps) > 7 and len(reaped) > 0, "%d hexes, %d walks shown" % (len(steps), len(reaped)))
+    fixed("the watching player is shown the whole walk", not drift,
+          "the walk shown ended on, the walk really ended on: %s" % drift)
+
+
+SPEAKER_PID = "0x01000059"  # any speaking body; the script makes it who it is
+SMILEY_SCRIPT, GVAR_SMILEY, GRISHAM_SCRIPT = 83, 197, 101
+
+
+def speaker_beside(slot, script):
+    """Put somebody with this script beside a player. Returns its net id."""
+    mark = len(logtext())
+    admin("spawn %s 1 %d %d" % (SPEAKER_PID, slot_tile(slot) + 2, script), 1.0)
+    found = re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=%d" % int(SPEAKER_PID, 16), logtext()[mark:])
+    return int(found[-1]) if found else -1
+
+
+def review_speakers(path):
+    """Who speaks in the Review window's list, from the top: 'g' for a name in the other
+    side's green, 'w' for one in the player's light grey. The window is 640x480 in the
+    middle of the screen, the names start at its x 88 and the lines under them at x 113."""
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    x, y = (w - 640) // 2, (h - 480) // 2
+    names, lit = "", False
+    for row in range(76, 410):
+        line = [im.getpixel((x + column, y + row)) for column in range(88, 111)]
+        green = sum(1 for r, g, b in line if g > 200 and r < 120 and b < 60)
+        white = sum(1 for r, g, b in line if r > 150 and abs(r - g) < 12 and abs(g - b) < 24)
+        now = green > 1 or white > 1
+        if now and not lit:
+            names += "g" if green > white else "w"
+        lit = now
+    return names
+
+
+def prove_reviewbox():
+    global game
+    # GitHub issue 97: "The dialog review feature does not display the response history of the
+    # player who is actively participating in the conversation to any observing players.
+    # Observer players only see the lines of the NPC."
+    #
+    # The host talks to Smiley and gives an answer. The real client, the second player,
+    # watches, and clicks the Review button once the second page is up.
+    x, y = REVIEW_BUTTON
+    with open(tracepath, "w") as trace:
+        trace.write(mouse_lines([(1500, x - 1280 // 2, y - 720 // 2, 0)]
+                                + [(at + step, 0, 0, down) for at in range(1960, 4000, 400) for step, down in ((0, 1), (6, 0))]))
+    drop_screenshots()
+    host, joined = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "20", "F2_INPUT_REPLAY": tracepath})
+    admin("gvar %d 3" % GVAR_SMILEY, 0.3)
+    net = speaker_beside(0, SMILEY_SCRIPT)
+    host.send("talk %d" % net, 3.0)
+    host.send("dsay 1", 1.0)
+    seen, until = "", time.time() + 45
+    while time.time() < until and seen not in ("gg", "gwg"):
+        time.sleep(1.0)
+        shots = screenshots()
+        seen = review_speakers(shots[-2]) if len(shots) > 1 else ""
+    alive = leave(game)
+    game = None
+    os.remove(tracepath)
+    drop_screenshots()
+    check("the second player watched a conversation of two pages and has the Review window open",
+          alive and joined and seen.count("g") == 2, "names in the list: %s" % seen)
+    fixed("the answer that was given stands between them, under the name of the one who gave it",
+          seen == "gwg", "names in the list, g the other side, w a player: %s" % seen)
+
+
+REVIEW_BUTTON = (360, 526)  # on a 1280x720 screen
+
+
+KEY_F12, KEY_HOME = 69, 74
+EXIT_GRID_PIDS = range(0x05000010, 0x05000018)
+
+
+def town_circle(path):
+    """Where the world map shows the town the party stands in: the middle of its green
+    circle, measured from the middle of the view, or None when no circle is in view. The
+    map's window is 640x480 in the middle of the screen, its view 450x443 at (22, 21)."""
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    x, y = (w - 640) // 2 + 22, (h - 480) // 2 + 21
+    view = im.crop((x, y, x + 450, y + 443))
+    lit = [(at % 450, at // 450) for at, (r, g, b) in enumerate(view.getdata()) if g > 200 and r < 80 and b < 60]
+    if len(lit) < 30:
+        return None
+    return (sum(c for c, _ in lit) // len(lit) - 225, sum(r for _, r in lit) // len(lit) - 221)
+
+
+def prove_mapview():
+    global game
+    # GitHub issue 47: "Leave the map with exit grid. Expected result: every player sees the
+    # world map centered on current location. Actual result: some players see the world map
+    # centered on Arroyo."
+    #
+    # The host walks out of the Den, the first town besides Arroyo on the map, and travels.
+    # The real client is the second player. The world map must come up with the Den in the
+    # middle. During the trip its recorded keyboard scrolls the map down until the party is
+    # out of view: the map must stay there (it was pulled back at once), until Home is
+    # pressed. The recording takes the pictures, too (F12): the map has no other hook.
+    scroll, home, last = 2300, 2900, 3140
+    write_keys([(at, KEY_F12) for at in range(1500, last, 60)]
+               + [(scroll + 8 * step + 5, KEY_DOWN) for step in range(15)] + [(home + 5, KEY_HOME)])
+    drop_screenshots()
+    host, joined = seat_join(2, env={"F2_INPUT_REPLAY": tracepath})
+    admin("entermap %d" % DENBUS1, 5.0)
+    grid = min(tile for _net, pid, tile, elev in host.objects() if pid in EXIT_GRID_PIDS and elev == 0)
+    admin("place 0 %d" % (grid + 3), 0.5)
+    host.send("mv %d 1" % grid, 4.0)
+    out = "[worldmap] SEND state" in logtext()
+    host.send("wmmove 900 900", 1.0)
+    taken = list(range(1500, last, 60))
+    until = time.time() + 60
+    while time.time() < until and len(screenshots()) < len(taken):
+        time.sleep(1.0)
+    time.sleep(1.0)
+    seen = dict(zip(taken, [town_circle(path) for path in screenshots()]))
+    alive = leave(game)
+    game = None
+    os.remove(tracepath)
+    drop_screenshots()
+    early = [seen[at] for at in seen if at < scroll and seen[at] is not None]
+    away = [seen[at] for at in seen if scroll + 130 < at < home]
+    after = [seen[at] for at in seen if at > home + 30]
+    check("the party left the Den for the world map and travelled, with the second player's game watching",
+          alive and joined and out and len(seen) == len(taken) and len(early) >= 5, "%d pictures" % len(seen))
+    # The game's own middle is 22 to the left and 21 up of the view's.
+    check("the map comes up on that player's screen with the party's town in the middle",
+          bool(early) and max(map(abs, early[0])) <= 30, "from the middle of the view: %s" % (early[:1],))
+    fixed("scrolled away by hand during the trip, it stays where that player put it",
+          len(away) >= 5 and all(at is None for at in away), "the town in view again: %s" % away)
+    check("and Home brings the party back into view", bool(after) and after[-1] is not None, str(after))
+
+
 def prove_invitebox():
     global game
     host = Host()
@@ -3493,10 +3747,18 @@ try:
         prove_invitebox()
     elif what == "bonusdots":
         prove_bonusdots()
+    elif what == "reviewbox":
+        prove_reviewbox()
+    elif what == "mapview":
+        prove_mapview()
+    elif what == "deadlight":
+        prove_deadlight()
+    elif what == "bonuswalk":
+        prove_bonuswalk()
     else:
         raise SystemExit("unknown proof '%s' (firstjoin, heldturn, hp, chat, sheet, invhp, clock, hands,"
                          " fidget, cancelui, createui, npcloot, corpseloot, lvlup, dialogdots, stealgear, lookclick, earlyspace, reloads, hpcount, armorview, nightmap, tradeunload, acturn, syncwalk, auditwatch, syncwalk2, doorsync, doorsync2, fightprobe, corpsesync, corpsesync2, oldsave, nightmap2, hpcount2, musicline or"
-                         " tradescroll)" % what)
+                         " tradescroll, deadlight, bonuswalk, reviewbox, mapview)" % what)
 finally:
     if game is not None and game.poll() is None:
         game.kill()

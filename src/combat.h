@@ -181,6 +181,14 @@ bool _combat_is_shot_blocked(Object* sourceObj, int from, int to, Object* target
 int _combat_player_knocked_out_by();
 int _combat_explode_scenery(Object* a1, Object* a2);
 void _combat_delete_critter(Object* obj);
+
+// ONE FIGHT, SEVERAL FLOORS (GitHub issue 98). A fight in the original is about the floor
+// the player is on. A party can be on several, and everything used to follow the one who
+// changed floors last: the others got no turns, and what lived on their floor left them
+// alone. With more than one player the fight takes in every floor a living player is on.
+bool combatSpansFloors(); // more than one player, on the dedicated server
+bool combatCoversFloor(MapElevation elevation); // the running fight has that floor's people
+bool combatFloorChangeEndsFight(); // a player just changed floors: is anybody left to fight?
 void _combatKillCritterOutsideCombat(Object* critter_obj, char* msg);
 
 int combatGetTargetHighlight();

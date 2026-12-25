@@ -32,6 +32,7 @@
 #include "script_request_handler_server.h"
 #include "scripts.h"
 #include "server_players.h"
+#include "server_anim.h" // serverAnimPackRuleInstall
 #include "server_script_rules.h"
 #include "settings.h"
 #include "sfall_arrays.h"
@@ -716,6 +717,7 @@ int serverBootFinish(bool spawnExtras)
     // only — policy never goes in the interpreter, and no other binary installs
     // these, so client/probe/golden script behavior is untouched.
     serverScriptRulesInstall();
+    serverAnimPackRuleInstall();
 
     // Player bodies other than the host start PARKED (offline). A persisted co-op
     // save reconstructs every extra body, and a fresh F2_SERVER_PLAYERS party

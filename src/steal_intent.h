@@ -6,7 +6,7 @@ namespace fallout {
 // Steal / pickpocket / plant intent queue — the steal analog of barter_intent.
 // A dedicated server owns the steal screen: the thief's viewer renders it and
 // sends what it wants moved, the server rolls the Steal skill and performs the
-// transfer. The blocking session (inventory_ui.cc stealSessionRun) drains these.
+// transfer. The session (inventory_ui.cc stealSessionTick) drains these.
 //
 // Items are referenced by PROTO id + quantity for the same reason barter does
 // it: the loot screen's slot math is reverse-indexing into a live window's

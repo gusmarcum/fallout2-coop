@@ -107,6 +107,10 @@ bool playerActorAnyAlive();
 // and every golden are byte-identical by construction. Slot 0 is always
 // online (the host body anchors the passive sim and never despawns).
 bool playerActorOnline(int slot);
+
+// Is a living player who is in the game on that floor of the map? A floor without one
+// is asleep: nobody there joins a fight, and a fight does not go on because of them.
+bool playerActorOnFloor(int elevation);
 void playerActorSetOnline(int slot, bool online);
 
 // POLICY: may this actor trigger a MAP TRANSITION? Owner ruling (MP_PROPOSAL

@@ -112,6 +112,11 @@ static bool wmFaded = false;
 static int wmWorldMapFunc(int a1);
 static void wmCheckGameEvents();
 static bool wmPartyWellInView();
+
+// A co-op player scrolled the world map by hand during this trip: leave it there. Back to
+// false when the next trip starts and on the Home key.
+static bool wmViewScrolledByHand = false;
+static bool wmWasWalking = false;
 static void wmInterfaceScrollTabsStart(int delta);
 static void wmInterfaceScrollTabsStop();
 static void wmInterfaceScrollTabsUpdate();
@@ -230,6 +235,8 @@ static int wmWorldMapFunc(int a1)
     int rc = 0;
     wmResetTerrainInfo();
     wmLastTravelTick = getTicks();
+    wmViewScrolledByHand = false;
+    wmWasWalking = false;
 
     while (true) {
         // Streaming mode: the server ended the worldmap session; exit.
@@ -290,8 +297,14 @@ static int wmWorldMapFunc(int a1)
                 // leave the view. Centring on every update (what this did until
                 // v1.4.2) takes the map out of the player's hands for the whole
                 // trip; never following (pull request 74) lets the party walk off
-                // the screen. Vanilla scrolls with it at the edge, as this does.
-                if (wmGenData.isWalking && !wmPartyWellInView()) {
+                // the screen. Vanilla scrolls with it at the edge, as this does. A player
+                // who scrolled away to look at something else is left alone, though: the
+                // party is out of view because they wanted it so (GitHub issue 47).
+                if (wmGenData.isWalking != wmWasWalking) {
+                    wmWasWalking = wmGenData.isWalking;
+                    wmViewScrolledByHand = false;
+                }
+                if (wmGenData.isWalking && !wmViewScrolledByHand && !wmPartyWellInView()) {
                     wmInterfaceCenterOnParty();
                 } else {
                     wmInterfaceRefresh();
@@ -456,6 +469,7 @@ static int wmWorldMapFunc(int a1)
                 }
             }
         } else if (keyCode == KEY_HOME) {
+            wmViewScrolledByHand = false;
             wmInterfaceCenterOnParty();
         } else if (keyCode == KEY_ARROW_UP) {
             // NOTE: Uninline.
@@ -998,6 +1012,7 @@ static int wmInterfaceExit()
 // 0x4C31E8
 static int wmInterfaceScroll(int dx, int dy, bool* successPtr)
 {
+    wmViewScrolledByHand = true;
     return wmInterfaceScrollPixel(20, 20, dx, dy, successPtr, 1);
 }
 

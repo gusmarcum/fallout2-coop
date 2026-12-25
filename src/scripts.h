@@ -323,6 +323,10 @@ int scriptsRequestLooting(Object* looter, Object* container);
 int scriptsRequestStealing(Object* thief, Object* target);
 void _script_make_path(char* path);
 int scriptExecProc(int sid, ScriptProc proc);
+
+// Called after a critter's own background turn (critter_p_proc). Null except on the
+// dedicated server (server_script_rules.cc).
+extern void (*gScriptsAfterCritterHeartbeat)(int sid);
 bool scriptHasProc(int sid, ScriptProc proc);
 int _scr_find_str_run_info(int scriptIndex, int* unused, int sid);
 int scriptsSetDudeScript();

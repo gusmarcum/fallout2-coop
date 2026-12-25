@@ -1279,8 +1279,8 @@ static GameMouseMode viewerSkillModeForSkilldexRc(int rc)
     case SKILLDEX_RC_LOCKPICK: return GAME_MOUSE_MODE_USE_LOCKPICK;
     // STEAL is live: the click sends `skill <netId> STEAL` like every other skill,
     // the server walks the thief over and answers SCRIPT_REQUEST_STEALING with a
-    // real session (inventory_ui.cc stealSessionRun) that rolls the skill and
-    // streams the screen to everyone. It was parked for as long as that request
+    // real session (inventory_ui.cc stealSessionOpen) that rolls the skill and
+    // streams the screen to the thief. It was parked for as long as that request
     // was a silent no-op.
     case SKILLDEX_RC_STEAL: return GAME_MOUSE_MODE_USE_STEAL;
     case SKILLDEX_RC_TRAPS: return GAME_MOUSE_MODE_USE_TRAPS;
@@ -1831,9 +1831,8 @@ static int mainClientViewer(const char* connectSpec)
         clientBarterFinalize();
         clientTradeFinalize(); // tears the trade's session windows down, prints its closing line
 
-        // Steal streaming: the server opened a steal session. EVERY viewer puts up
-        // the same screen — the thief drives it, the rest of the party watches
-        // someone's pockets being emptied — and it comes down on EVENT_STEAL_END.
+        // Steal streaming: the server opened a steal session for this player (nobody else
+        // gets the screen), and it comes down on EVENT_STEAL_END.
         // Entered here for the barter reason: a blocking modal must not be entered
         // from inside the wire decoder that would then run under it.
         if (clientStealActive() && (GameMode::getCurrentGameMode() & GameMode::kLoot) == 0) {

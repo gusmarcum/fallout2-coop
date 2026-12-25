@@ -35,7 +35,7 @@
 #include "debug.h" // TEMP DIAGNOSTIC (revert): _debug_register_env
 #include "game.h"
 #include "game_dialog.h" // gameDialogSetServerPump — A2 dialog block-and-pump seam
-#include "inventory.h" // barterSetServerPump / stealSetServerPump — modal block-and-pump seams
+#include "inventory.h" // barterSetServerPump — modal block-and-pump seam
 #include "server_players.h" // playerActorOnline — the steal barrier bails when its thief drops
 #include "server_worldmap.h" // worldmapSetServerPump — worldmap block-and-pump seam
 #include "worldmap.h" // worldmapEncounterSetServerPump — random-encounter prompt barrier
@@ -534,56 +534,6 @@ int main(int argc, char** argv)
                 return true;
             });
         }
-
-        // STEAL BARRIER (inventory.h). A steal session parks the tick the way a
-        // trade does, and for a stronger reason: the roll is authoritative, so
-        // the thief's every move has to come back here to be decided.
-        //
-        // ►► NOT gated on the dialog env like barter is. A trade is only
-        // reachable through a conversation; a steal is reachable from the
-        // skilldex on any critter, so gating it on the dialog feature would make
-        // a steal HANG on a server that had conversations turned off — the
-        // session would open with no pump and close on the first empty queue,
-        // before the thief could touch anything.
-        //
-        // ►► THE BAIL IS THE THIEF, not "anyone is connected". The session belongs
-        // to one player; if they drop, waiting for the rest of the party to press
-        // a key they cannot see would freeze the world forever. The teardown
-        // returns the victim's own gear, so a bail costs nobody anything.
-        stealSetServerPump([&]() -> bool {
-            if (gameTerminalQuitRequested()) {
-                fprintf(stderr, "f2_server: [steal] PUMP BAIL — terminal quit requested\n");
-                return false;
-            }
-            if (haveNet && netSink.clientCount() == 0) {
-                fprintf(stderr, "f2_server: [steal] PUMP BAIL — no wire clients left\n");
-                return false;
-            }
-
-            if (haveNet) {
-                serverControlBeginDrain([&](int sid) { return netSink.hasSession(sid); });
-                netSink.pollInbound([&](int sessionId, const char* line) {
-                    serverControlLine(sessionId, line);
-                });
-            }
-            if (haveCmd) {
-                cmdListener.pollCommands([&](const char* line, const CommandListener::ReplyFn& reply) { dispatchControlLine(0, line, reply); });
-            }
-
-            Object* thief = stealSessionThief();
-            bool thiefPresent = false;
-            if (thief != nullptr) {
-                int slot = playerActorSlotOf(thief);
-                thiefPresent = slot >= 0 && playerActorOnline(slot);
-            }
-            if (!(thiefPresent || haveCmd)) {
-                fprintf(stderr, "f2_server: [steal] PUMP BAIL — the thief is gone\n");
-                return false;
-            }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(paceMs > 0 ? paceMs : 10));
-            return true;
-        });
 
         // MOVIE BARRIER (game_movie.h). Unlike the two pumps around it this needs no
         // env gate, because its first bail condition makes it inert everywhere a gate

@@ -103,6 +103,7 @@
 #include "art.h" // artExists — "can this mover's walk be realized" (see serverAnimMoveArtAvailable)
 #include "combat.h"
 #include "critter.h" // critterGetMovementPointCostAdjustedForCrippledLegs — the dry run of a stashed walk
+#include "inventory.h" // stealSessionTarget
 #include "map.h"
 #include "movement.h"
 #include "obj_types.h"
@@ -313,6 +314,17 @@ static bool serverWalkOwnerAlive(Object* owner)
     return false;
 }
 
+// Whoever set off at a run last, by script number, until somebody asks (see the pack rule
+// below). Not the object: it may be gone by then.
+static int gLastRunStartedSid = -1;
+
+static int serverAnimTakeLastRunStarted()
+{
+    int sid = gLastRunStartedSid;
+    gLastRunStartedSid = -1;
+    return sid;
+}
+
 static void serverWalkEnqueue(Object* owner, const unsigned char* rotations, int steps,
     int destTile, int faceTile, bool run)
 {
@@ -332,6 +344,9 @@ static void serverWalkEnqueue(Object* owner, const unsigned char* rotations, int
             walk.run = run;
             walk.faceTile = faceTile;
             return;
+        }
+        if (run && !walk.run) {
+            gLastRunStartedSid = owner->sid;
         }
         // New destination (or stale entry): replace with the path the caller
         // just computed from the owner's current tile.
@@ -363,6 +378,9 @@ static void serverWalkEnqueue(Object* owner, const unsigned char* rotations, int
     walk.lastElevation = owner->elevation;
     walk.generation = mapGetLoadGeneration();
     gServerWalks.push_back(walk);
+    if (run) {
+        gLastRunStartedSid = owner->sid;
+    }
 }
 
 // Apply ONE tile step of a walk. Mirrors the per-step STATE mutations of
@@ -1198,9 +1216,21 @@ int animationIsBusy(Object* a1)
 // is what makes them keep up at a server's proc cadence. Told the truth, they would finish
 // each leg to where the leader WAS before looking again. Nothing was reported against how
 // they move, so they are left as they are.
+//
+// All but Laddie, the dog in Modoc who is in the party only to lead it to the well where
+// Jonny's gun lies (GitHub issue 101). His script does not follow anybody there: it runs
+// to a place, asks whether the run got under way, and if not tries a place one hex nearer
+// to itself. That is the idiom above, and always hearing "no" he took one step and stood.
+// Told the truth he runs, waits, and runs on, as in single player.
+static bool walksForItself(Object* companion)
+{
+    constexpr int kLaddiePid = 0x10000A5; // 16777381, as his script has it
+    return companion->pid == kLaddiePid;
+}
+
 int animationIsBusyForScript(Object* a1)
 {
-    if (a1 == nullptr || objectIsPartyMember(a1)) {
+    if (a1 == nullptr || (objectIsPartyMember(a1) && !walksForItself(a1))) {
         return 0;
     }
     return serverAnimWalkInFlightFor(a1) ? 1 : 0;
@@ -1472,6 +1502,78 @@ int animationRegisterCallbackForced(void* a1, void* a2, AnimationCallback* proc,
     }
     serverAnimRegisterStateCallback(a1, a2, (void*)proc);
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// RULE: A PACK SETS OFF TOGETHER (GitHub issue 102).
+//
+// The engine gives one critter on the map its turn to think per background pass. Drawing
+// sixty frames a second, a single player's machine gets round a crowded street in under a
+// second; the server makes ten passes a second and takes several. So Lara's gang, told to
+// charge, left one after the other, seconds apart, and whoever came first started the
+// fight without the rest.
+//
+// So when a critter's own turn ends with it setting off at a run, the others of its team
+// near it have their turn at once. What they do with it is their own script's business: it
+// is the turn they were waiting for, only not at the back of the queue.
+// ---------------------------------------------------------------------------
+
+static void serverPackSetsOffTogether(int sid)
+{
+    static bool running = false;
+    int runnerSid = serverAnimTakeLastRunStarted();
+    Script* script;
+    if (running || runnerSid == -1 || runnerSid != sid || scriptGetScript(sid, &script) == -1 || script->owner == nullptr) {
+        return;
+    }
+    Object* runner = script->owner;
+    if (FrmId(runner).objectType() != OBJ_TYPE_CRITTER || playerActorIs(runner) || objectIsPartyMember(runner)) {
+        return;
+    }
+
+    constexpr int kPackRadius = 25;
+    int team = runner->data.critter.combat.team;
+    if (team == 0) {
+        return; // the players' own side
+    }
+
+    // Script numbers, not objects: a turn may destroy one of the others.
+    std::vector<int> pack;
+    Object** critters;
+    int count = objectListCreate(-1, runner->elevation, OBJ_TYPE_CRITTER, &critters);
+    for (int index = 0; index < count; index++) {
+        Object* critter = critters[index];
+        if (critter != runner && critter->sid != -1 && critter->data.critter.combat.team == team
+            && !critterIsDead(critter) && (critter->flags & OBJECT_HIDDEN) == OBJECT_NONE
+            && !playerActorIs(critter) && !objectIsPartyMember(critter)
+            && critter != stealSessionTarget()
+            && !serverAnimWalkInFlightFor(critter)
+            && tileDistanceBetween(critter->tile, runner->tile) <= kPackRadius) {
+            pack.push_back(critter->sid);
+        }
+    }
+    if (count > 0) {
+        objectListFree(critters);
+    }
+
+    running = true;
+    for (int memberSid : pack) {
+        if (isInCombat()) {
+            break;
+        }
+        scriptExecProc(memberSid, SCRIPT_PROC_CRITTER);
+    }
+    running = false;
+    serverAnimTakeLastRunStarted(); // theirs are answered with this
+    if (!pack.empty() && getenv("F2_TRACE_EVENTS") != nullptr) {
+        fprintf(stderr, "[pack] net=%d team=%d set off, %d others had their turn\n",
+            runner->netId, team, (int)pack.size());
+    }
+}
+
+void serverAnimPackRuleInstall()
+{
+    gScriptsAfterCritterHeartbeat = serverPackSetsOffTogether;
 }
 
 } // namespace fallout

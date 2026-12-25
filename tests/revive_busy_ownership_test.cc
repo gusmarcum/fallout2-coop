@@ -27,6 +27,8 @@ int scriptGetSid(Program*) { std::abort(); }
 int scriptGetScript(int, Script**) { std::abort(); }
 bool objectIsPartyMember(Object*) { std::abort(); }
 Object* partyMemberLeader(Object*) { std::abort(); }
+bool _gdialogActive() { std::abort(); }
+Object* serverMatchFighterFor(Program*) { std::abort(); }
 Object* objectFindByNetId(int id)
 {
     return id >= 1 && id <= 3 ? &actors[id - 1] : nullptr;

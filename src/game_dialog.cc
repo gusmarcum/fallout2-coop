@@ -1903,7 +1903,7 @@ void gameDialogReviewWindowUpdate(int win, int origin)
         }
 
         if (dialogReviewEntry->optionMessageListId != -3) {
-            snprintf(name, sizeof(name), "%s:", objectGetName(gDude));
+            snprintf(name, sizeof(name), "%s:", objectGetName(clientViewerActive() ? clientDialogDriver() : gDude));
             windowDrawText(win, name, 180, 88, y, COLOR_LIGHT_GREY | DRAW_TEXT_FLAG_NO_BG);
             entriesRect.top += entrySpacing;
 
@@ -2410,6 +2410,7 @@ static void serverDialogPartyOrders()
         if (intent.kind != DIALOG_INTENT_SELECT) {
             break; // Combat Control / barter pressed again: treat as Done
         }
+        presenter()->dialogPick(gDude, intent.arg);
         if (!ordersPage) {
             if (intent.arg == 0) {
                 // Use best weapon: the window's 'w'.
@@ -2730,6 +2731,7 @@ int gameDialogProcessUI()
                     break;
                 }
 
+                presenter()->dialogPick(gDude, intent.arg);
                 choiceResult = _gdProcessChoice(intent.arg);
             }
 

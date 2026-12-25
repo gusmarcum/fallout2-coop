@@ -57,6 +57,7 @@
 #include "server_exit.h" // "are you ready?" before the party leaves a map
 #include "server_loop.h" // serverEmitPlayerRoster / serverSetSlotSessionQuery
 #include "server_players.h" // the player-actor registry + ServerActorScope
+#include "server_script_rules.h" // serverMatchPlayerLeft
 #include "server_trade.h" // player-to-player trade: TALK on a player proposes one
 #include "combat_ap.h" // kCombatApChargeEnabled — the in-combat revive costs AP
 #include "sheet_intent.h" // sheetEdit* — the character-sheet edit intents (§9)
@@ -221,6 +222,11 @@ static int gDialogDriverSlot = -1;
 void serverControlSetPendingDialogRequester(int slot)
 {
     gPendingDialogRequesterSlot = slot;
+}
+
+bool serverControlDialogRequested()
+{
+    return gPendingDialogRequesterSlot >= 0;
 }
 
 int serverControlBeginDialogDrive()
@@ -618,7 +624,26 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
         if (checkSceneryUseActionPointCost(actor, target) == -1) {
             break;
         }
-        objectUseContainer(actor, target);
+        // ►► A CLICK ON AN OPEN CONTAINER, AS VANILLA HAS IT (actionPickUp; GitHub issue 95).
+        // It asks which frame the container shows before anything moves: closed (0) opens
+        // it and shows what is inside; standing on frame 1, the open picture of the small
+        // two-picture ones, shows what is inside again and leaves the lid alone; anything
+        // past that is a lid that swung all the way open (chests, lockers, footlockers),
+        // and the click only shuts it. This used to toggle the lid and hand over the
+        // contents every time, so a chest was looted while it closed. A container that
+        // did not open (locked, or its script took over) shows nothing either.
+        // A body, or a grave with scenery art, has no lid: those only show what is inside.
+        if (FrmId(target).objectType() == OBJ_TYPE_ITEM && itemGetType(target) == ITEM_TYPE_CONTAINER) {
+            int frameBefore = target->frame;
+            if (frameBefore != 1 && objectUseContainer(actor, target) == -1) {
+                fprintf(stderr, "f2_server: interact FIRE loot netId=%d did not open\n", target->netId);
+                break;
+            }
+            if (frameBefore > 1) {
+                fprintf(stderr, "f2_server: interact FIRE loot netId=%d closed it\n", target->netId);
+                break;
+            }
+        }
         // ►► TELL THE CLIENT TO OPEN IT. This was the one interaction outcome with no
         // line in the log AND no word on the wire: the viewer re-judged adjacency for
         // itself and opened the screen when IT thought the dude had arrived. When the
@@ -1495,6 +1520,13 @@ void serverControlBeginDrain(const std::function<bool(int)>& liveSession)
                 const char* who = critterGetName(leaver);
                 snprintf(line, sizeof(line), "%s left the game.", who != nullptr ? who : "A player");
                 presenter()->consoleMessageStyled(0, kMsgChannelSystem, line);
+
+                // Whatever only they could finish. Asking whether they are online is not
+                // enough: the first player's body never counts as gone (bugs/084).
+                if (stealSessionThief() == leaver) {
+                    stealSessionCancel("you left the game");
+                }
+                serverMatchPlayerLeft(leaver);
             }
 
             gBindings[slot] = kNoSessionId;
@@ -1535,6 +1567,7 @@ void serverControlBeginDrain(const std::function<bool(int)>& liveSession)
     // main-phase beat AND inside every modal pump, so a conversation or a cutscene
     // that starts under an open trade ends it promptly (server_trade.h).
     serverTradeTick();
+    stealSessionTick();
     serverExitTick();
 
     // Sweep inventory sessions that are no longer legitimate, and tell the viewer
@@ -2047,6 +2080,7 @@ void serverControlPrepareForWorldReload()
     // Goods on a trade table would vanish with the old world; sweep them home and
     // close both screens before anything is replaced.
     serverTradeCancel("the game was reloaded");
+    stealSessionCancel("the game was reloaded");
 
     gReloadBindings.clear();
     for (int slot = 0; slot < playerActorCount() && slot < kMaxPlayerActors; slot++) {
@@ -2193,7 +2227,7 @@ static bool serverControlIsSheetVerb(const char* verb)
 
 // The steal-screen verbs, as one list for the same reason as the sheet verbs.
 // They are exempt from the BUSY gate: the screen is only open because the server
-// just opened it for this actor, the world is PARKED inside the session, and a
+// just opened it for this actor, and a
 // steal transfer plays no animation of its own — so the wall-clock busy window
 // left over from the approach walk would refuse the thief's first clicks into
 // their own open screen, which reads as the screen being broken.
@@ -2723,6 +2757,25 @@ void serverControlLine(int sessionId, const char* line)
         }
     }
 
+    // The party is watching a scene (Horrigan and the family, issue 48): the original
+    // takes the controls away for it, so nobody walks in, attacks or saves.
+    if (serverPartySceneActive()) {
+        bool allowed = strcmp(verb, "invopen") == 0
+            || strcmp(verb, "invclose") == 0
+            || strcmp(verb, "look") == 0
+            || strcmp(verb, "cancel") == 0
+            || strcmp(verb, "answer") == 0
+            || strcmp(verb, "wipeack") == 0
+            || strcmp(verb, "quickload") == 0
+            || strcmp(verb, "audit") == 0
+            || serverControlIsSheetVerb(verb);
+        if (!allowed) {
+            fprintf(stderr, "f2_server: control %s dropped (scene playing, session %d)\n",
+                verb, sessionId);
+            return;
+        }
+    }
+
     if (strcmp(verb, "selfrevive") == 0) {
         // ►► NO MORE SELF-REVIVE (owner spec 2026-09-05). Death has to cost
         // something: a downed player waits for a LIVING teammate to revive them
@@ -3108,9 +3161,8 @@ void serverControlLine(int sessionId, const char* line)
             return;
         }
         // OWNERSHIP IS THE THIEF, not the dialog driver and not the claimant: the
-        // session belongs to whoever put their hands in the pockets. Every other
-        // player has the same screen open and is a WITNESS, so their clicks must
-        // do nothing rather than move someone else's loot.
+        // session belongs to whoever put their hands in the pockets, and nobody else
+        // has the screen.
         int slot = serverControlSlotForSession(sessionId);
         Object* actor = slot >= 0 ? playerActorAt(slot) : nullptr;
         if (actor == nullptr) {
@@ -3120,7 +3172,7 @@ void serverControlLine(int sessionId, const char* line)
         }
         if (actor != stealSessionThief()) {
             fprintf(stderr, "f2_server: control %s dropped (not the thief)\n", verb);
-            serverControlRefuse(sessionId, "You're only watching.");
+            serverControlRefuse(sessionId, "You aren't stealing from anyone.");
             return;
         }
 

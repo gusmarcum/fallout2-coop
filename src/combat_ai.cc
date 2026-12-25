@@ -4,7 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <unordered_set>
+#include <vector>
 
 #include "actions.h"
 #include "animation.h"
@@ -1472,6 +1474,13 @@ static void _ai_sort_list_weakness(Object** critterList, int length)
 }
 
 // 0x428C3C
+// Everybody on the roster used to be on one floor. With the party on several (combat.h,
+// combatSpansFloors) nobody can hit, follow or flee from somebody on another one.
+static bool aiOnAnotherFloor(Object* a1, Object* a2)
+{
+    return a1 != nullptr && a2 != nullptr && a1->elevation != a2->elevation && combatSpansFloors();
+}
+
 static Object* _ai_find_nearest_team(Object* a1, Object* a2, int flags)
 {
     if (a2 == nullptr) {
@@ -1490,6 +1499,7 @@ static Object* _ai_find_nearest_team(Object* a1, Object* a2, int flags)
     for (int index = 0; index < _curr_crit_num; index++) {
         Object* obj = _curr_crit_list[index];
         if (a1 != obj
+            && !aiOnAnotherFloor(a1, obj)
             && (obj->data.critter.combat.results & DAM_DEAD) == DAM_NONE
             && (((flags & 0x02) && team != obj->data.critter.combat.team)
                 || ((flags & 0x01) && team == obj->data.critter.combat.team))) {
@@ -1519,6 +1529,7 @@ static Object* _ai_find_nearest_team_in_combat(Object* a1, Object* a2, int flags
     for (int index = 0; index < _curr_crit_num; index++) {
         Object* obj = _curr_crit_list[index];
         if (obj != a1
+            && !aiOnAnotherFloor(a1, obj)
             && (obj->data.critter.combat.results & DAM_DEAD) == DAM_NONE
             && (((flags & 0x02) != 0 && team != obj->data.critter.combat.team)
                 || ((flags & 0x01) != 0 && team == obj->data.critter.combat.team))) {
@@ -1529,6 +1540,53 @@ static Object* _ai_find_nearest_team_in_combat(Object* a1, Object* a2, int flags
     }
 
     return nullptr;
+}
+
+// The teams whose scripts have set them on a player since this map was loaded.
+static std::vector<int> gHostilePacks;
+static unsigned int gHostilePacksMap = 0;
+
+void aiNoteHostilePack(Object* critter, Object* target)
+{
+    if (!combatSpansFloors() || critter == nullptr || !playerActorIs(target)
+        || playerActorIs(critter) || objectIsPartyMember(critter)) {
+        return;
+    }
+
+    if (gHostilePacksMap != mapGetLoadGeneration()) {
+        gHostilePacksMap = mapGetLoadGeneration();
+        gHostilePacks.clear();
+    }
+
+    int team = critter->data.critter.combat.team;
+    if (std::find(gHostilePacks.begin(), gHostilePacks.end(), team) == gHostilePacks.end()) {
+        gHostilePacks.push_back(team);
+    }
+}
+
+// A fight on one floor puts the critters' own scripts to sleep on all of them, and it is a
+// script that sets a gecko on the player it sees. So while the others fight upstairs, the
+// pack downstairs would let a player walk right through it. Whoever has nobody to fight on
+// its own floor, and belongs to a pack that goes for players, picks the nearest one there;
+// noticing them is still up to _ai_danger_source.
+static Object* aiHostilePackPrey(Object* critter)
+{
+    if (!combatSpansFloors() || gHostilePacksMap != mapGetLoadGeneration()
+        || playerActorIs(critter) || objectIsPartyMember(critter)
+        || std::find(gHostilePacks.begin(), gHostilePacks.end(), critter->data.critter.combat.team) == gHostilePacks.end()) {
+        return nullptr;
+    }
+
+    Object* nearest = nullptr;
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* player = playerActorAt(slot);
+        if (player != nullptr && playerActorOnline(slot) && !critterIsDead(player)
+            && player->elevation == critter->elevation
+            && (nearest == nullptr || objectGetDistanceBetween(critter, player) < objectGetDistanceBetween(critter, nearest))) {
+            nearest = player;
+        }
+    }
+    return nearest;
 }
 
 // 0x428DB0
@@ -1562,7 +1620,7 @@ static int aiFindAttackers(Object* critter, Object* (&targets)[4])
     // later roster entries can still supply a distinct enemy.
     for (int index = 0; foundTargetCount < 3 && index < _curr_crit_num; index++) {
         Object* candidate = _curr_crit_list[index];
-        if (candidate != critter) {
+        if (candidate != critter && !aiOnAnotherFloor(critter, candidate)) {
             if (targets[1] == nullptr) {
                 if ((candidate->data.critter.combat.results & DAM_DEAD) == DAM_NONE
                     && candidate->data.critter.combat.whoHitMe == critter
@@ -1578,6 +1636,7 @@ static int aiFindAttackers(Object* critter, Object* (&targets)[4])
                     Object* whoHitCandidate = candidate->data.critter.combat.whoHitMe;
                     if (whoHitCandidate != nullptr
                         && whoHitCandidate != critter
+                        && !aiOnAnotherFloor(critter, whoHitCandidate)
                         && team != whoHitCandidate->data.critter.combat.team
                         && (whoHitCandidate->data.critter.combat.results & DAM_DEAD) == DAM_NONE
                         && !targetExists(whoHitCandidate)) {
@@ -1602,6 +1661,10 @@ static int aiFindAttackers(Object* critter, Object* (&targets)[4])
                 }
             }
         }
+    }
+
+    if (foundTargetCount == 0 && targets[0] == nullptr) {
+        targets[2] = aiHostilePackPrey(critter);
     }
 
     return 0;
@@ -1659,6 +1722,7 @@ static Object* _ai_danger_source(Object* a1)
                     // - still attacking dude
                     Object* critter = candidate;
                     if ((critter->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT)) != 0
+                        || aiOnAnotherFloor(a1, critter)
                         || a1->data.critter.combat.team == critter->data.critter.combat.team
                         || aiInfoGetLastTarget(critter) != gDude) {
                         candidate = nullptr;
@@ -1688,6 +1752,7 @@ static Object* _ai_danger_source(Object* a1)
                             // Check if it's valid target (same conditions as
                             // above).
                             if (deadOrKo
+                                || aiOnAnotherFloor(a1, critter)
                                 || sameTeam
                                 || !attacksDude) {
                                 continue;
@@ -1740,7 +1805,7 @@ static Object* _ai_danger_source(Object* a1)
 
     Object* whoHitMe = a1->data.critter.combat.whoHitMe;
     if (!preservedPartyTarget) {
-        if (whoHitMe == nullptr || a1 == whoHitMe) {
+        if (whoHitMe == nullptr || a1 == whoHitMe || aiOnAnotherFloor(a1, whoHitMe)) {
             targets[0] = nullptr;
         } else {
             if ((whoHitMe->data.critter.combat.results & DAM_DEAD) == DAM_NONE) {
@@ -1864,7 +1929,7 @@ static bool aiHaveAmmo(Object* critter, Object* weapon, Object** ammoPtr)
     }
 
     if (ProtoId(weapon) == ItemProtoTypeId::SolarScorcher) {
-        return lightGetAmbientIntensity() > LIGHT_INTENSITY_MAX * 0.95;
+        return lightGetAmbientIntensity(critter->elevation) > LIGHT_INTENSITY_MAX * 0.95;
     }
 
     int inventoryItemIndex = -1;
@@ -2379,7 +2444,8 @@ static Object* _ai_search_environ(Object* critter, ItemType itemType)
     }
 
     Object** objects;
-    int count = objectListCreate(-1, gElevation, OBJ_TYPE_ITEM, &objects);
+    // Its own floor. gElevation is the player's, the same thing while a fight had one.
+    int count = objectListCreate(-1, critter->elevation, OBJ_TYPE_ITEM, &objects);
     if (count == 0) {
         return nullptr;
     }
@@ -3241,7 +3307,7 @@ static int _ai_try_attack(Object* attacker, Object* defender)
 // 0x42AE90
 int _cAIPrepWeaponItem(Object* critter, Object* item)
 {
-    if (critterGetStat(critter, STAT_INTELLIGENCE) >= 3 && ProtoId(item) == ItemProtoTypeId::Flare && lightGetAmbientIntensity() < LIGHT_INTENSITY_MAX * 0.85) {
+    if (critterGetStat(critter, STAT_INTELLIGENCE) >= 3 && ProtoId(item) == ItemProtoTypeId::Flare && lightGetAmbientIntensity(critter->elevation) < LIGHT_INTENSITY_MAX * 0.85) {
         objectUseItem(critter, item);
     }
     return 0;
@@ -3328,7 +3394,7 @@ int _cai_perform_distance_prefs(Object* a1, Object* a2)
     switch (distance) {
     case DISTANCE_STAY_CLOSE: {
         Object* leader = objectIsPartyMember(a1) ? partyMemberLeader(a1) : gDude;
-        if (a1->data.critter.combat.whoHitMe != leader) {
+        if (a1->data.critter.combat.whoHitMe != leader && !aiOnAnotherFloor(a1, leader)) {
             int distance = objectGetDistanceBetween(a1, leader);
             if (distance > 5) {
                 _ai_move_steps_closer(a1, leader, distance - 5, false);
@@ -3515,6 +3581,10 @@ void _combat_ai(Object* a1, Object* a2)
         }
     }
 
+    if (aiOnAnotherFloor(a1, nearestTeammate)) {
+        nearestTeammate = nullptr;
+    }
+
     if (a2 == nullptr && nearestTeammate != nullptr && objectGetDistanceBetween(a1, nearestTeammate) > maxTeammateDistance) {
         int currentDistance = objectGetDistanceBetween(a1, nearestTeammate);
         _ai_move_steps_closer(a1, nearestTeammate, currentDistance - maxTeammateDistance, false);
@@ -3535,7 +3605,7 @@ bool _combatai_want_to_join(Object* a1)
         return false;
     }
 
-    if (a1->elevation != gDude->elevation) {
+    if (combatSpansFloors() ? !playerActorOnFloor(a1->elevation) : a1->elevation != gDude->elevation) {
         return false;
     }
 

@@ -9,7 +9,6 @@
 #include "object.h"
 #include "obj_types.h"
 #include "proto_types.h"
-#include "server_players.h"
 #include "stat.h"
 
 namespace fallout {
@@ -71,14 +70,16 @@ void invariantsCheck(int beat)
             // A mod's map can place a critter with more hit points than its proto
             // allows (the Restoration Project's merchant.map does), and the engine
             // plays that without complaint. It must not take a live server down with
-            // everybody on it, so there it is said once per critter. It stays fatal
-            // for a player's character and in the test probes.
-            if (playerActorSlotOf(obj) >= 0 || getenv("F2_HEADLESS_PROBE") != nullptr) {
+            // everybody on it, so there it is said once per critter. The same for a
+            // player's character: whatever lowers Strength or Endurance (the operator's
+            // `stat`, a mod's script) leaves the hit points as they were. It stays fatal
+            // in the test probes.
+            if (getenv("F2_HEADLESS_PROBE") != nullptr) {
                 fail(beat, obj, "critter current HP exceeds maximum");
             }
             static std::unordered_set<int> reported;
             if (reported.insert(obj->netId).second) {
-                fprintf(stderr, "f2_server: a critter on this map has more hit points than its maximum (%d of %d, pid=0x%08X); left as it is\n",
+                fprintf(stderr, "f2_server: a critter has more hit points than its maximum (%d of %d, pid=0x%08X); left as it is\n",
                     hp, maxHp, obj->pid);
             }
         }

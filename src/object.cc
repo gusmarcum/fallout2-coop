@@ -1629,12 +1629,16 @@ int objectSetLocation(Object* obj, int tile, MapElevation elevation, Rect* rect)
             // a wire-driven dude elevation change must not trip vanilla's "changed
             // level mid-combat -> quit", which would silently kill mainClientViewer
             // (COMBAT_CLIENT_DESIGN.md §5.1).
-            if (isInCombat() && !clientViewerActive()) {
+            // With a party it ends the fight only when that leaves nobody to fight: the
+            // others may still be in it, on the floor this player just left.
+            if (isInCombat() && !clientViewerActive() && combatFloorChangeEndsFight()) {
                 _game_user_wants_to_quit = GAME_QUIT_REQUEST_END_COMBAT;
             }
         }
     } else {
-        if (elevation != _obj_last_elev && ProtoId(obj).objectType() == OBJ_TYPE_CRITTER) {
+        // "Another floor than the last player's" was enough while the fight had one floor.
+        if (elevation != _obj_last_elev && ProtoId(obj).objectType() == OBJ_TYPE_CRITTER
+            && !combatCoversFloor(elevation)) {
             _combat_delete_critter(obj);
         }
     }
@@ -1987,7 +1991,7 @@ int objectSetLight(Object* obj, int lightDistance, int lightIntensity, Rect* rec
 // 0x48AD04 obj_get_visible_light
 int objectGetLightIntensity(Object* obj)
 {
-    int ambientIntensity = lightGetAmbientIntensity();
+    int ambientIntensity = lightGetAmbientIntensity(obj->elevation);
     int tileIntensity = lightGetTrueTileIntensity(obj->elevation, obj->tile);
 
     if (obj == gDude) {
@@ -2911,10 +2915,27 @@ Object* _obj_sight_blocking_at(Object* excludeObj, int tile, MapElevation elevat
 }
 
 // 0x48BBD4 obj_dist
+// Two people on different floors of one map are not near each other, wherever they stand
+// on it. In single player nobody has to say so, everything happens on the player's floor.
+// With the party split up, the hexes alone put a guard in the cellar right beside the
+// player on the street above (GitHub issue 98). The answer is the scripts' own
+// (tile_distance_objs): out of reach of everything.
+static bool objectsAreOnDifferentFloors(Object* object1, Object* object2)
+{
+    return object1->elevation != object2->elevation
+        && object1->tile != -1
+        && object2->tile != -1
+        && combatSpansFloors();
+}
+
 int objectGetDistanceBetween(Object* object1, Object* object2)
 {
     if (object1 == nullptr || object2 == nullptr) {
         return 0;
+    }
+
+    if (objectsAreOnDifferentFloors(object1, object2)) {
+        return 9999;
     }
 
     int distance = tileDistanceBetween(object1->tile, object2->tile);
@@ -2939,6 +2960,10 @@ int objectGetDistanceBetweenTiles(Object* object1, int tile1, Object* object2, i
 {
     if (object1 == nullptr || object2 == nullptr) {
         return 0;
+    }
+
+    if (objectsAreOnDifferentFloors(object1, object2)) {
+        return 9999;
     }
 
     int distance = tileDistanceBetween(tile1, tile2);
@@ -3830,8 +3855,34 @@ void objectApplyWireFlags(Object* obj, unsigned int wireFlags)
     }
 
     const unsigned int kLocalLifecycleFlags = OBJECT_NO_REMOVE | OBJECT_NO_SAVE;
-    obj->flags = static_cast<ObjectFlags>(
+    ObjectFlags flags = static_cast<ObjectFlags>(
         (wireFlags & ~kLocalLifecycleFlags) | (obj->flags & kLocalLifecycleFlags));
+
+    // The light an object gives is added to the ground around it when its light goes on
+    // and taken off when it goes out, and whether it is on is a bit of this very word. A
+    // death puts the light out on the server; the bit alone, copied here, left the glow
+    // on the ground where the body fell, with nothing left that would take it away, and
+    // the revive then lit nothing (GitHub issue 85). The same goes for a hidden object.
+    auto shines = [obj](ObjectFlags word) {
+        return obj->lightIntensity > 0
+            && (word & OBJECT_LIGHTING) != OBJECT_NONE
+            && (word & OBJECT_HIDDEN) == OBJECT_NONE;
+    };
+    bool before = shines(obj->flags);
+    bool after = shines(flags);
+
+    Rect rect;
+    bool changed = false;
+    if (before && !after) {
+        changed = _obj_adjust_light(obj, 1, &rect) == 0;
+    }
+    obj->flags = flags;
+    if (after && !before) {
+        changed = _obj_adjust_light(obj, 0, &rect) == 0;
+    }
+    if (changed && obj->elevation == gElevation) {
+        presenter()->worldInvalidate();
+    }
 }
 
 // Load ONE extra player actor from a join blob and place it in the world. The

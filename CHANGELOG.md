@@ -4,7 +4,7 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
-## v2.0.1 (2026-12-24)
+## v2.0.1 (2026-12-25)
 
 Most of this is pull requests from [szokevarangy](https://github.com/szokevarangy), written for v1.4.3 and
 brought over to the new engine. Saves from v1.4.2, v1.4.3 and v2.0.0 load unchanged.
@@ -22,6 +22,16 @@ brought over to the new engine. Saves from v1.4.2, v1.4.3 and v2.0.0 load unchan
   line in `start-server.cmd`, off by default) the others get an "Are you ready to go?" box
   first. One "no" and the party stays. No answer in 20 seconds counts as yes, so somebody
   who is away can not hold everybody up. In a fight nobody is asked.
+- **Stealing is the thief's own business ([#17](https://github.com/gusmarcum/fallout2-coop/issues/17), [#27](https://github.com/gusmarcum/fallout2-coop/issues/27)).** The steal screen opened for everybody and
+  the world stood still until it closed. Now only the thief has it and the others play on;
+  the one being robbed stands still for it. It closes when a fight breaks out, when the two
+  get too far apart, or when the thief leaves. Whoever is caught is the one they go after.
+- **One player boxes, the others watch ([#50](https://github.com/gusmarcum/fallout2-coop/issues/50), [#51](https://github.com/gusmarcum/fallout2-coop/issues/51)).** In New Reno the whole party was put in the
+  ring and given turns. It is the one who signed up now. An ear bitten off is theirs, and so
+  is the lost point of Charisma. If they die in there the match is lost and the others play on.
+- **The party can fight on two floors at once ([#98](https://github.com/gusmarcum/fallout2-coop/issues/98)).** A fight only knew one floor: whoever
+  was upstairs or in the cellar was skipped, or was hit by somebody a floor away. Everybody
+  gets their turns now, against whoever is on their own floor.
 
 ### Fixed
 
@@ -35,6 +45,31 @@ brought over to the new engine. Saves from v1.4.2, v1.4.3 and v2.0.0 load unchan
   ([#45](https://github.com/gusmarcum/fallout2-coop/issues/45)).** That mod shuts the ladder once the methane goes off with
   somebody inside, so a player who was revived down there was stuck. The charge itself works
   as in the original: light it by the rocks and climb out before it goes off.
+- **The Horrigan scene can not be walked into ([#48](https://github.com/gusmarcum/fallout2-coop/issues/48)).** Players could still move and attack
+  while it played. Orders are turned down until it is over.
+- **Light belongs to the floor it was set on ([#37](https://github.com/gusmarcum/fallout2-coop/issues/37)).** With the party split between a street
+  at night and a lit cellar, both had the light of whoever changed floors last.
+- **A dead player's light goes out, and comes back with them ([#85](https://github.com/gusmarcum/fallout2-coop/issues/85)).** The glow stayed on the
+  ground where they fell.
+- **A Bonus Move walk is shown to its end ([#58](https://github.com/gusmarcum/fallout2-coop/issues/58)).** On the other players' screens the walker
+  stopped where the regular action points ran out and jumped the rest of the way.
+- **The world map stays where you scroll it ([#47](https://github.com/gusmarcum/fallout2-coop/issues/47)).** During a trip it was pulled back to the
+  party. Home brings it back.
+- **The Review window shows the answers that were given ([#97](https://github.com/gusmarcum/fallout2-coop/issues/97))**, also to the players who only
+  watch the conversation.
+- **A chest that is open closes when you click on it ([#95](https://github.com/gusmarcum/fallout2-coop/issues/95)).** It closed and was looted at the
+  same time.
+- **The guardian of the Temple of Trials takes everybody's things ([#94](https://github.com/gusmarcum/fallout2-coop/issues/94))**, not only those of
+  the player who talks to him. The chest outside gives them back.
+- **Smiley's lesson in skinning geckos counts for the whole party ([#96](https://github.com/gusmarcum/fallout2-coop/issues/96)).**
+- **Laddie runs to the well, and can be talked to again ([#101](https://github.com/gusmarcum/fallout2-coop/issues/101)).** He took one step and stood.
+- **Lara's gang goes in together ([#102](https://github.com/gusmarcum/fallout2-coop/issues/102)).** They left one by one, and the first one there
+  started the fight alone.
+- **Grisham's brahmin are guarded at night, for every player ([#99](https://github.com/gusmarcum/fallout2-coop/issues/99)).** This one was already
+  right in v2.0.0; there is a check for it now.
+- **The server no longer stops when something lowers a player's Strength or Endurance** and
+  leaves them with more hit points than their new maximum. The operator's `stat` command
+  could do that.
 - **A yes/no box no longer stops the game behind it.** While the question "wants to barter
   with you" was up, that player's game stood still, and when the invitation ran out the box
   stayed until somebody clicked it.

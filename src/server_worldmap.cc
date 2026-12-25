@@ -549,12 +549,11 @@ int worldmapServerDriver()
             // away for the scene; the next map transition gives them back.
             // actorNetId=0 deliberately means all viewers.
             //
-            // The lock is the viewers' own, as for every scripted scene (bugs/025): the
-            // server refuses no verb because of it, and a viewer frees its controls by
-            // itself after fifteen seconds if no release has come. A lock the server
-            // enforced would also refuse `login` and `say`, with nothing to end it if
-            // the scene never did.
-            serverUiLockSet(true, 0);
+            // The server holds to it as well (issue 48): the scene runs for half a minute,
+            // and a player who could still give orders walked in and attacked the cast.
+            // `login`, `say` and looking around stay open, and the lock has an end of its
+            // own if the scene never finishes (server_loop.cc).
+            serverPartySceneBegin();
         }
         // ►► NOW that emissions are live again, say what this place is. The line is
         // built by wmSetupRandomEncounter INSIDE the load, where the network presenter

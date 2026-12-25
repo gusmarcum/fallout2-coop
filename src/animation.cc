@@ -9,6 +9,7 @@
 #include "animation_defs.h"
 #include "animation_scheduler.h"
 #include "art.h"
+#include "client_present.h" // clientCombatAnimHeldMoveTile — where a replayed walk ends (issue 58)
 #include "client_net.h" // clientViewerActive — a viewer's replayed steps and the Bonus Move budget (issue 58)
 #include "color.h"
 #include "combat.h"
@@ -2065,6 +2066,9 @@ static int animateMoveObjectToTile(Object* obj, int tile, MapElevation elev, int
         if (actionPoints != -1 && actionPoints < sad->length) {
             sad->length = actionPoints;
         }
+    } else if (clientViewerActive() && clientCombatAnimHeldMoveTile(obj) >= 0) {
+        // The replay of a walk the server has already taken, to the tile where it ended:
+        // the whole way is shown, whatever it was paid with (GitHub issue 58).
     } else if (obj == gDude && actionPoints >= 0 && actionPoints - _combat_free_move < obj->data.critter.combat.ap) {
         // SFALL: Fix for anim_move_to_tile_ engine function ignoring the
         // distance argument for the player: a walk to a free tile shorter
@@ -2356,6 +2360,14 @@ static void _object_move(int index)
                     _combat_free_move = budget;
                 } else {
                     cannotMove = movementChargeApForStep(object);
+                }
+
+                // ►► The points are for the dots only when the walk is a replay with a known
+                // end. The regular points run out before a Bonus Move walk does (another
+                // player's bonus is not even known here), and the walk used to stop there
+                // and jump the rest of the way (GitHub issue 58, the last part of it).
+                if (cannotMove && clientViewerActive() && clientCombatAnimHeldMoveTile(object) >= 0) {
+                    cannotMove = false;
                 }
 
                 if (object == gDude) {

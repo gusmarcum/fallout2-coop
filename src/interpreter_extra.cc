@@ -50,6 +50,7 @@
 #include "client_net.h" // clientViewerActive — a viewer must never self-quit from a script
 #include "server_loop.h"
 #include "server_players.h"
+#include "server_script_rules.h" // serverMatchFighterFor
 #include "settings.h"
 #include "sfall_config.h"
 #include "sfall_global_scripts.h"
@@ -857,19 +858,22 @@ static void opRollDice(Program* program)
 // companions), so nothing drags them: a scripted teleport used to strand everyone but
 // the initiator, which for a plot relocation means missing the sequence entirely.
 //
-// Unconditional ON PURPOSE — no per-script override table. The risk is asymmetric:
+// Unconditional ON PURPOSE — no per-script override table, with one exception. The risk is asymmetric:
 // fanning out when we should not leaves an extra body standing somewhere odd, while
 // failing to fan out puts a player outside the game. When one direction is cosmetic and
 // the other is crippling, the default absorbs the ambiguity. Verified against all 123
 // `move_to(dude_obj` call sites in the shipped scripts; the only sites where the fan-out
 // looks silly are the New Reno boxing ring (NCPRZFTR/NCSTULIT/NCANOUNC) and the Bishop
-// party-hide scenes (NCLABISH/NCANGBIS), and both are cosmetic. They are documented
-// rather than special-cased: a conditional nobody can test is worse than either outcome.
+// party-hide scenes (NCLABISH/NCANGBIS). The Bishop scenes are cosmetic and stay as they
+// are. The ring was not: everybody boxed (GitHub issue 50), so a match moves its own player
+// alone (server_script_rules.h).
 //
 // SP is byte-identical — playerActorCount() == 1, so the loop body never runs.
-static void scriptRelocateOtherPlayerActors(Object* mover, int tile, MapElevation elevation, bool changedFloor)
+static void scriptRelocateOtherPlayerActors(Program* program, Object* mover, int tile, MapElevation elevation, bool changedFloor)
 {
-    if (mover == nullptr || !playerActorIs(mover)) {
+    if (mover == nullptr || !playerActorIs(mover)
+        // The boxing ring is the one place meant for a single player (issue 50).
+        || serverMatchFighterFor(program) != nullptr) {
         return;
     }
 
@@ -949,7 +953,7 @@ static void opMoveTo(Program* program)
             }
         }
         if (newTile != -1) {
-            scriptRelocateOtherPlayerActors(object, tile, elevation, oldElevation != elevation);
+            scriptRelocateOtherPlayerActors(program, object, tile, elevation, oldElevation != elevation);
         }
     } else {
         scriptPredefinedError(program, "move_to", SCRIPT_ERROR_OBJECT_IS_NULL);
@@ -2178,6 +2182,10 @@ static void opAttackComplex(Program* program)
         return;
     }
 
+    if (serverMatchFighterFor(program) == nullptr) { // a boxer is after one player, not the party
+        aiNoteHostilePack(self, target);
+    }
+
     if (isInCombat()) {
         CritterCombatData* combatData = &(self->data.critter.combat);
         if ((combatData->maneuver & CRITTER_MANEUVER_ENGAGING) == CRITTER_MANEUVER_NONE) {
@@ -2581,10 +2589,20 @@ static void opSetLightLevel(Program* program)
 
     int data = programStackPopInteger(program);
 
-    int lightLevel = data;
+    // The map's script sets the light for the floor "the player" is on. With a player on
+    // each floor that floor is the only one it spoke of; the others are asked about in
+    // turn (scripts.cc, scriptsLightOtherFloors). Any other script means the whole map.
+    Object* viewer = serverDedicatedActive() && scriptGetSid(program) == gMapSid ? scriptContextDude(program) : nullptr;
+    auto setLevel = [viewer](int intensity) {
+        if (viewer != nullptr && playerActorIs(viewer) && playerActorCount() > 1) {
+            lightSetAmbientIntensityForFloor(viewer->elevation, intensity, true);
+        } else {
+            lightSetAmbientIntensity(intensity, true);
+        }
+    };
 
     if (data == 50) {
-        lightSetAmbientIntensity(intensities[1], true);
+        setLevel(intensities[1]);
         return;
     }
 
@@ -2595,7 +2613,7 @@ static void opSetLightLevel(Program* program)
         lightIntensity = intensities[0] + data * (intensities[1] - intensities[0]) / 100;
     }
 
-    lightSetAmbientIntensity(lightIntensity, true);
+    setLevel(lightIntensity);
 }
 
 // game_time
@@ -3100,7 +3118,9 @@ static void opGetCritterState(Program* program)
 
             state |= (critter->data.critter.combat.results & DAM_CRIP);
         } else {
-            if (!critterIsDead(critter)) {
+            // The boxer's script looks for somebody lying down to call the match. Alone, being
+            // killed in the ring ends the game; with others left it has to end the match.
+            if (!critterIsDead(critter) || critter == serverMatchFighterFor(program)) {
                 state = CRITTER_STATE_PRONE;
             }
         }
@@ -3198,7 +3218,7 @@ static void opCritterAttemptPlacement(Program* program)
     // here is the script's business, and if the initiator only half-landed, the others
     // standing near the target is still closer to the script's intent than being left
     // on the far side of the map.
-    scriptRelocateOtherPlayerActors(critter, tile, elevation, changedFloor);
+    scriptRelocateOtherPlayerActors(program, critter, tile, elevation, changedFloor);
 
     programStackPushInteger(program, rc);
 }
@@ -3586,7 +3606,10 @@ static void opFloatMessage(Program* program)
         return;
     }
 
-    if (obj->elevation != gElevation) {
+    // Nobody reads what is said on a floor nobody is on. With a party that is any player's
+    // floor, not only that of the one who changed floors last; a client leaves out what is
+    // said on another floor than its own.
+    if (obj->elevation != gElevation && !(combatSpansFloors() && playerActorOnFloor(obj->elevation))) {
         return;
     }
 
@@ -5247,6 +5270,13 @@ static void opMoveObjectInventoryToObject(Program* program)
         return;
     }
 
+    scriptMoveInventory(object1, object2);
+}
+
+// The command's body, also run for the other players where a script means the whole party
+// (server_script_rules.cc, the Temple guard).
+void scriptMoveInventory(Object* object1, Object* object2)
+{
     // Worn ARMOUR grants its AC / damage-resistance / damage-threshold as BONUS
     // STATS on the wearer, so stripping it has to hand those back (below). That
     // was gated on the host, while an extra took the else-branch and kept the

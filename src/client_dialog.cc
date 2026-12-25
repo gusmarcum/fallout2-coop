@@ -103,6 +103,24 @@ void clientDialogOnNode(int speakerNetId, int driverNetId, int reaction,
     gClientDialogWaitingForResponse = false;
 }
 
+void clientDialogOnPick(int driverNetId, int optionIndex)
+{
+    // The driver wrote it down when it clicked (clientDialogHandleKey).
+    if (!gClientDialogActive || driverNetId != gClientDialogDriverNetId
+        || (gDude != nullptr && gDude->netId == driverNetId)) {
+        return;
+    }
+    if (optionIndex >= 0 && optionIndex < (int)gPendingOptions.size()) {
+        gameDialogReviewRecordOption(gPendingOptions[optionIndex].c_str());
+    }
+}
+
+Object* clientDialogDriver()
+{
+    Object* driver = gClientDialogDriverNetId != 0 ? objectFindByNetId(gClientDialogDriverNetId) : nullptr;
+    return driver != nullptr ? driver : gDude;
+}
+
 // EVENT_DIALOG_END handler (and the local ESC bail). LATCHES the conversation as
 // over — no window calls (I6). clientModalWindowsSync() tears the windows down on
 // the next reconcile.

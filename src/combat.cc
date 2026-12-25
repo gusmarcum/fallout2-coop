@@ -54,6 +54,7 @@
 #include "scripts.h"
 #include "server_loop.h"
 #include "server_players.h"
+#include "server_script_rules.h" // serverMatchSitsOut
 #include "settings.h"
 #include "sfall_callbacks.h"
 #include "sim_clock.h"
@@ -1908,6 +1909,11 @@ MessageList gCombatMessageList;
 // 0x56D378 combat_elev
 static MapElevation _combat_elev;
 
+// The floors whose people are on the roster, one bit each, and the next free place in
+// _aiInfoList (cid) for people a fight takes in later. Only used by combatSpansFloors().
+static unsigned int gCombatFloors = 0;
+static int gCombatNextCid = 0;
+
 // 0x56D37C list_total
 int _list_total;
 
@@ -2821,6 +2827,161 @@ static void combatArmCritterFid(Object* critter)
     objectSetFrmId(critter, armedFrmId, nullptr);
 }
 
+bool combatSpansFloors()
+{
+    return serverDedicatedActive() && playerActorCount() > 1;
+}
+
+bool combatCoversFloor(MapElevation elevation)
+{
+    return combatSpansFloors() && isInCombat() && elevationIsValid(elevation)
+        && (gCombatFloors & (1u << elevation)) != 0;
+}
+
+bool combatFloorChangeEndsFight()
+{
+    if (!combatSpansFloors()) {
+        return true; // vanilla: the player left the fight's floor
+    }
+
+    for (int index = 0; index < _list_com; index++) {
+        Object* critter = _combat_list[index];
+        if (!playerActorIs(critter) && !objectIsPartyMember(critter) && !critterIsDead(critter)
+            && critter->data.critter.combat.team != gDude->data.critter.combat.team
+            && playerActorOnFloor(critter->elevation)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Everybody on every floor a living player is on, as one list (objectListCreate's kind).
+static int combatRosterCreate(Object*** listPtr)
+{
+    if (!combatSpansFloors()) {
+        return objectListCreate(-1, _combat_elev, OBJ_TYPE_CRITTER, listPtr);
+    }
+
+    gCombatFloors = 0;
+    int total = 0;
+    for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+        if (!playerActorOnFloor(elevation)) {
+            continue;
+        }
+        gCombatFloors |= 1u << elevation;
+
+        Object** found = nullptr;
+        int count = objectListCreate(-1, elevation, OBJ_TYPE_CRITTER, &found);
+        if (count <= 0) {
+            continue;
+        }
+        Object** list = (Object**)internal_realloc(*listPtr, sizeof(*list) * (total + count));
+        if (list != nullptr) {
+            memcpy(list + total, found, sizeof(*list) * count);
+            *listPtr = list;
+            total += count;
+        }
+        objectListFree(found);
+    }
+
+    if (gCombatFloors != 0 && (gCombatFloors & (gCombatFloors - 1)) != 0) {
+        fprintf(stderr, "SERVER: the fight takes in floors 0x%x, %d critters\n", gCombatFloors, total);
+    }
+    return total;
+}
+
+// What a critter is set to when a fight takes it in.
+static void combatRosterPrepare(Object* critter, int cid)
+{
+    CritterCombatData* combatData = &(critter->data.critter.combat);
+    combatData->maneuver &= CRITTER_MANEUVER_ENGAGING;
+    combatData->damageLastTurn = 0;
+    combatData->whoHitMe = nullptr;
+    combatData->ap = 0;
+    critter->cid = cid;
+
+    // NOTE: Uninline.
+    _combatAIInfoSetLastMove(critter, 0);
+
+    // Make the body match the weapon before any sequence is recorded.
+    combatArmCritterFid(critter);
+
+    scriptSetObjects(critter->sid, nullptr, nullptr);
+    scriptSetFixedParam(critter->sid, 0);
+}
+
+// Between two rounds: a player has gone to a floor the fight did not have yet, so its
+// people come onto the roster, as bystanders. Whether they join in is up to them
+// (_combat_add_noncoms), as for everybody who was there from the start.
+static void combatRosterAddNewFloors()
+{
+    if (!combatSpansFloors()) {
+        return;
+    }
+
+    bool changed = false;
+    for (MapElevation elevation = ELEVATION_FIRST; elevation < ELEVATION_COUNT; elevation++) {
+        if ((gCombatFloors & (1u << elevation)) != 0 || !playerActorOnFloor(elevation)) {
+            continue;
+        }
+        gCombatFloors |= 1u << elevation;
+
+        Object** found = nullptr;
+        int count = objectListCreate(-1, elevation, OBJ_TYPE_CRITTER, &found);
+        if (count <= 0) {
+            continue;
+        }
+
+        // Both lists have at least gCombatNextCid places: a critter taken off the roster
+        // leaves its place behind.
+        Object** list = (Object**)internal_realloc(_combat_list, sizeof(*list) * (gCombatNextCid + count));
+        if (list != nullptr) {
+            _combat_list = list;
+        }
+        CombatAiInfo* aiInfo = (CombatAiInfo*)internal_realloc(_aiInfoList, sizeof(*aiInfo) * (gCombatNextCid + count));
+        if (aiInfo != nullptr) {
+            _aiInfoList = aiInfo;
+        }
+        if (list == nullptr || aiInfo == nullptr) {
+            objectListFree(found);
+            break;
+        }
+
+        int added = 0;
+        for (int index = 0; index < count; index++) {
+            Object* critter = found[index];
+            bool listed = false;
+            for (int other = 0; other < _list_total && !listed; other++) {
+                listed = _combat_list[other] == critter; // the player, and who came along
+            }
+            if (listed) {
+                continue;
+            }
+
+            // Last of the bystanders: the first of the dead makes room.
+            int firstDead = _list_com + _list_noncom;
+            _combat_list[_list_total] = _combat_list[firstDead];
+            _combat_list[firstDead] = critter;
+            _list_noncom += 1;
+            _list_total += 1;
+
+            memset(&(_aiInfoList[gCombatNextCid]), 0, sizeof(*_aiInfoList));
+            combatRosterPrepare(critter, gCombatNextCid);
+            gCombatNextCid += 1;
+            added += 1;
+        }
+        objectListFree(found);
+        changed = true;
+        fprintf(stderr, "SERVER: the fight takes in floor %d as well, %d critters\n", elevation, added);
+    }
+
+    if (changed) {
+        _combat_ai_over();
+        _combat_ai_begin(_list_total, _combat_list);
+    }
+}
+
 static void _combat_begin(Object* attacker)
 {
     _combat_turn_running = 0;
@@ -2834,7 +2995,8 @@ static void _combat_begin(Object* attacker)
             _combat_exps[slot] = 0;
         }
         _combat_list = nullptr;
-        _list_total = objectListCreate(-1, _combat_elev, OBJ_TYPE_CRITTER, &_combat_list);
+        _list_total = combatRosterCreate(&_combat_list);
+        gCombatNextCid = _list_total;
         _list_noncom = _list_total;
         _list_com = 0;
         _aiInfoList = (CombatAiInfo*)internal_malloc(sizeof(*_aiInfoList) * _list_total);
@@ -2848,21 +3010,7 @@ static void _combat_begin(Object* attacker)
         Object* goris = nullptr;
         for (int index = 0; index < _list_total; index++) {
             Object* critter = _combat_list[index];
-            CritterCombatData* combatData = &(critter->data.critter.combat);
-            combatData->maneuver &= CRITTER_MANEUVER_ENGAGING;
-            combatData->damageLastTurn = 0;
-            combatData->whoHitMe = nullptr;
-            combatData->ap = 0;
-            critter->cid = index;
-
-            // NOTE: Uninline.
-            _combatAIInfoSetLastMove(critter, 0);
-
-            // Make the body match the weapon before any sequence is recorded.
-            combatArmCritterFid(critter);
-
-            scriptSetObjects(critter->sid, nullptr, nullptr);
-            scriptSetFixedParam(critter->sid, 0);
+            combatRosterPrepare(critter, index);
             if (ProtoId(critter) == CritterProtoTypeId::Goris && !critterIsDead(critter)) {
                 goris = critter;
             }
@@ -3218,6 +3366,15 @@ void _combat_give_exps(int exp_points, Object* earner)
 static bool _combat_add_noncoms()
 {
     _combatai_notify_friends(gDude);
+    if (combatSpansFloors()) {
+        // A companion looks after the player it is with, not only after the host.
+        for (int slot = 0; slot < playerActorCount(); slot++) {
+            Object* player = playerActorAt(slot);
+            if (player != nullptr && player != gDude && playerActorOnline(slot) && !critterIsDead(player)) {
+                _combatai_notify_friends(player);
+            }
+        }
+    }
 
     for (int index = _list_com; index < _list_com + _list_noncom; index++) {
         Object* obj = _combat_list[index];
@@ -3400,8 +3557,11 @@ static void _combat_sequence()
     for (int index = 0; index < count; index++) {
         Object* critter = _combat_list[index];
         if (!playerActorIs(critter)) {
+            // Nor does anybody fight on a floor the last player has left (or died on). They
+            // step back among the bystanders, and may join in again when one comes back.
             if ((critter->data.critter.combat.results & DAM_KNOCKED_OUT) != DAM_NONE
-                || critter->data.critter.combat.maneuver == CRITTER_MANEUVER_DISENGAGING) {
+                || critter->data.critter.combat.maneuver == CRITTER_MANEUVER_DISENGAGING
+                || (combatSpansFloors() && !playerActorOnFloor(critter->elevation))) {
                 critter->data.critter.combat.maneuver &= ~CRITTER_MANEUVER_ENGAGING;
                 _list_noncom += 1;
 
@@ -3459,7 +3619,7 @@ static void _combat_sequence()
 // 0x422694
 void combatAttemptEnd()
 {
-    if (_combat_elev == gDude->elevation) {
+    if (_combat_elev == gDude->elevation || combatSpansFloors()) {
         MessageListItem messageListItem;
         int dudeTeam = gDude->data.critter.combat.team;
 
@@ -3737,7 +3897,7 @@ static int _combat_turn(Object* obj, bool reloadedDuringCombat)
         return playerActorAnyAlive() ? 0 : -1;
     }
 
-    if (obj != gDude || _combat_elev == gDude->elevation) {
+    if (obj != gDude || _combat_elev == gDude->elevation || combatSpansFloors()) {
         _combat_free_move = 0;
         return 0;
     }
@@ -3829,6 +3989,11 @@ static bool _combat_should_end()
         // CE: Knocked-out targets leave the active combatant list and cannot
         // keep combat running through another critter's stale target pointer.
         if ((critterWhoHitMe->data.critter.combat.results & DAM_KNOCKED_OUT) != DAM_NONE) {
+            continue;
+        }
+
+        // Out of each other's reach, on different floors.
+        if (critter->elevation != critterWhoHitMe->elevation && combatSpansFloors()) {
             continue;
         }
 
@@ -3943,6 +4108,7 @@ static CombatTurnRun combatRunTurnsFrom(CombatRound& round)
 // forced the round loop to break.
 static bool combatRoundEnd(CombatRound& round)
 {
+    combatRosterAddNewFloors();
     _combat_sequence();
     round.curIndex = 0;
     _combatNumTurns += 1;
@@ -4290,18 +4456,16 @@ static int combatSessionDudeFinalize(bool runRun, Object* actor)
         return playerActorAnyAlive() ? 0 : -1;
     }
 
-    if (_combat_elev == actor->elevation) {
+    // On another floor than the one the fight began on. Alone, that ends the fight, as in
+    // the original. With a party the fight has several floors (combatSpansFloors): the
+    // turn is over, and whether anybody is left to fight was asked when they went
+    // (combatFloorChangeEndsFight).
+    if (_combat_elev == actor->elevation || combatSpansFloors()) {
         _combat_free_move = 0;
         return 0;
     }
 
-    // Off the combat elevation. Vanilla ends the FIGHT — only the dude could ever
-    // be here. For an EXTRA that should end only their own participation, so drop
-    // them out of the round rather than ending everyone's fight. Nothing can
-    // actually produce this for an extra yet (in-combat elevation change is not
-    // wired), so the host keeps vanilla's answer rather than us inventing
-    // semantics for it. Revisit with intra-map elevation follow.
-    return playerActorSlotOf(actor) == 0 ? -1 : 0;
+    return -1;
 }
 
 enum class CombatPlayerPhase {
@@ -4320,6 +4484,14 @@ enum class CombatPlayerPhase {
 static CombatPlayerPhase combatSessionPlayerTurnBegin(CombatSession& s, Object* obj)
 {
     _combat_turn_obj = obj;
+
+    // Somebody else's boxing match: the ones watching have no turn in it (issue 50). As long
+    // as the one in the ring does get turns: a fight that waits for nobody never yields.
+    if (serverMatchSitsOut(obj)
+        && std::find(_combat_list, _combat_list + _list_com, serverMatchFighter()) != _combat_list + _list_com) {
+        combatTurnHookResult = 0;
+        return CombatPlayerPhase::kHandledByHook;
+    }
 
     if (scriptHooks_CombatTurnStart(obj, false)) {
         combatTurnHookResult = 0;
@@ -4705,6 +4877,20 @@ void _combat(CombatStartData* csd)
     bool guardOpen = (csd == nullptr
         || (csd->attacker == nullptr || csd->attacker->elevation == gElevation)
         || (csd->defender == nullptr || csd->defender->elevation == gElevation));
+
+    // gElevation is the floor of the player who changed floors last. Whoever is attacked
+    // on another one was left in peace (GitHub issue 98): it takes a player on the floor
+    // the attack is on, any player. An attack from one floor to another is none.
+    if (combatSpansFloors() && csd != nullptr) {
+        Object* one = csd->attacker != nullptr ? csd->attacker : csd->defender;
+        Object* other = csd->defender != nullptr ? csd->defender : one;
+        guardOpen = one == nullptr || (one->elevation == other->elevation && playerActorOnFloor(one->elevation));
+        if (!guardOpen) {
+            fprintf(stderr, "SERVER: no fight: net=%d on floor %d, net=%d on floor %d\n",
+                one->netId, one->elevation, other->netId, other->elevation);
+            return;
+        }
+    }
 
     // Resumable server path (F2_SERVER_RESUMABLE_COMBAT): set up a session and
     // return; serverTick drives it across beats. kCombat mode is owned by the

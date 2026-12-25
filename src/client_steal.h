@@ -6,8 +6,9 @@ namespace fallout {
 struct Object;
 
 // Viewer half of the steal stream (EVENT_STEAL_BEGIN/STATE/END). The server owns
-// the session — it rolls the Steal skill for every transfer and parks the world
-// while the thief works; this owns what that LOOKS like on each machine.
+// the session — it rolls the Steal skill for every transfer; this owns what that LOOKS
+// like on the thief's machine. The others hear of it in a line and play on, and this
+// module never learns of their sessions (client_net.cc onStealBegin).
 //
 // ►► NO MIRRORS HERE, UNLIKE client_barter, AND THAT IS THE WHOLE DIFFERENCE. A
 // trade shuffles items across scratch tables that are created with pid -1 and so
@@ -16,7 +17,7 @@ struct Object;
 // between two REAL world objects that every viewer already mirrors by netId, so
 // the item movement rides the ordinary OBJECT_DELTA_INVENTORY reconcile and this
 // module holds nothing but two netIds and three flags. EVENT_STEAL_STATE carries
-// no payload; it is the heartbeat that flushes those deltas out of a parked tick.
+// no payload; it is what sends those deltas off with the click that caused them.
 
 // A session opened: `thiefNetId` has their hands in `targetNetId`'s pockets.
 // Latched only — the screen is opened from the MAIN loop, never from the decoder

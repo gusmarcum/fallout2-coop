@@ -76,6 +76,7 @@ Object* itemReplace(Object* owner, Object* itemToReplace, ObjectFlags flags);
 // Preview the replacement after consuming one item, without changing inventory.
 Object* itemReplacementAfterUse(Object* owner, Object* item);
 bool itemIsHidden(Object* obj);
+bool itemIsHiddenByPid(int pid);
 AttackType weaponGetAttackTypeForHitMode(Object* weapon, HitMode hitMode);
 Skill weaponGetSkillForHitMode(Object* weapon, HitMode hitMode);
 int weaponGetSkillValue(Object* critter, HitMode hitMode);

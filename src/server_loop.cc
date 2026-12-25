@@ -23,6 +23,7 @@
 #include "game_movie.h" // gameMoviesSeenData/MOVIE_COUNT — co-op movie-seen world-state sync
 #include "input.h"
 #include "invariants.h"
+#include "inventory.h" // stealSessionTarget
 #include "map.h"
 #include "object_delta.h"
 #include "player_sheet.h"
@@ -58,6 +59,36 @@ bool serverLoopActive()
 static bool gUiLocked = false;
 static int gUiLockedForNetId = 0;
 
+// A scene the whole party watches (Horrigan's, issue 48): the lock is everyone's, and
+// the server turns down orders while it lasts. Bounded, so a scene that never says it
+// is over cannot hold the party for good.
+static bool gPartyScene = false;
+static unsigned int gPartySceneSinceMs = 0;
+static constexpr unsigned int kPartySceneMaxMs = 120000;
+
+void serverPartySceneBegin()
+{
+    // The scene's own script takes the lock from inside the map load, for the one player
+    // it is running for, and nothing is sent during a load. So the lock is taken over
+    // here for everyone and said again, held already or not.
+    gUiLocked = true;
+    gUiLockedForNetId = 0;
+    gPartyScene = true;
+    gPartySceneSinceMs = getTicks();
+    if (getenv("F2_TRACE_WORLD") != nullptr) {
+        fprintf(stderr, "[world] input lock TAKEN for the whole party\n");
+    }
+    presenter()->screenInputLock(true, 0);
+}
+
+bool serverPartySceneActive()
+{
+    if (gPartyScene && getTicksSince(gPartySceneSinceMs) > kPartySceneMaxMs) {
+        serverUiLockSet(false, 0);
+    }
+    return gPartyScene;
+}
+
 void serverUiLockSet(bool locked, int actorNetId)
 {
     if (locked) {
@@ -77,6 +108,7 @@ void serverUiLockSet(bool locked, int actorNetId)
         return;
     }
     gUiLocked = false;
+    gPartyScene = false;
     int owner = gUiLockedForNetId;
     gUiLockedForNetId = 0;
     if (getenv("F2_TRACE_WORLD") != nullptr) {
@@ -444,6 +476,7 @@ static void serverEmitBaseline()
     // server only: the probes' streams, and so the goldens, are unchanged.
     if (serverDedicatedActive()) {
         presenter()->worldDelta(WORLD_DELTA_GAMETIME | WORLD_DELTA_LIGHT | WORLD_DELTA_DIFFICULTY);
+        presenter()->floorLight();
     }
 
     // Re-announce the map's music. EVENT_MUSIC_PLAY is a transient cue, not state
@@ -466,6 +499,11 @@ static void serverEmitBaseline()
 
     serverEmitPlayerRoster();
     scriptSettingsSendAll();
+
+    // Whoever loads the map of a scene the party is watching is part of it too.
+    if (serverPartySceneActive()) {
+        presenter()->screenInputLock(true, 0);
+    }
 
     // Co-op WORLD-STATE: ship the movie SEEN ledger so a late joiner's local ledger
     // matches the world's. The client's own _proto_dude_update_gender derives its
@@ -618,7 +656,8 @@ void serverTick(int tick, const std::function<void(int)>& intentsDrain, bool adv
                 if (member == nullptr || ProtoId(member).objectType() != OBJ_TYPE_CRITTER) {
                     continue;
                 }
-                if ((member->flags & OBJECT_HIDDEN) != 0 || critterIsDead(member)) {
+                if ((member->flags & OBJECT_HIDDEN) != 0 || critterIsDead(member)
+                    || member == stealSessionTarget()) { // stands still for it (scripts.cc)
                     continue;
                 }
                 if (trace) {
