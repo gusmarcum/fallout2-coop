@@ -510,6 +510,11 @@ public:
         std::vector<unsigned char> defBytes; // its length-bounded payload, copied
         unsigned int defEntryId = 0; // wire v4 total-order id, replayed into event()
         int defNetId = 0; // the object this event addresses — what the gate waits on
+        // Held back for a pickup that is still being shown: the object the event is about
+        // (0 = not held for one), and whether that is the item or the one picking it up.
+        // Later events about the same object wait behind it (deferStateEvent).
+        int defPickupNetId = 0;
+        bool defPickupIsItem = false;
         unsigned int defCapAt = 0; // getTicks() deadline; 0 = set on first gate check
     };
     // ►► netId -> count of OBJ_CREATEs adopting it that have been DECODED but not yet
@@ -1569,7 +1574,23 @@ private:
         bool pickupInventory = type == EVENT_OBJECT_DELTA
             && _pendingPickupActors.count(netId) != 0
             && (peek.u16() & OBJECT_DELTA_INVENTORY) != 0;
-        if (peek.overflow() || (!presEntangled(netId) && !pickupTarget && !pickupInventory)) {
+        // The pickup stops being pending when its sequence STARTS, and what was held for it
+        // is applied when the picker has finished. Anything newer about the same object in
+        // between must not overtake what is held: the picker is killed mid-crouch, the item
+        // falls to the ground again, and the older "gone from the ground" would then be
+        // applied last. For the picker only the later object deltas wait; its moves belong
+        // to the replay.
+        bool behindPickup = false;
+        bool behindItem = false;
+        for (const PresEvent& pending : _presQueue) {
+            if (pending.kind == PresKind::kDeferredEvent && pending.defPickupNetId == netId && netId > 0
+                && (pending.defPickupIsItem || type == EVENT_OBJECT_DELTA)) {
+                behindPickup = true;
+                behindItem = pending.defPickupIsItem;
+                break;
+            }
+        }
+        if (peek.overflow() || (!presEntangled(netId) && !pickupTarget && !pickupInventory && !behindPickup)) {
             return false;
         }
         PresEvent e;
@@ -1578,16 +1599,18 @@ private:
         e.defBytes.assign(payload, payload + len); // length-prefixed, so this is the whole event
         e.defEntryId = entryId;
         e.defNetId = netId;
-        if (pickupTarget || pickupInventory) {
+        if (pickupTarget || pickupInventory || behindPickup) {
+            e.defPickupNetId = netId;
+            e.defPickupIsItem = pickupTarget || behindItem;
+        }
+        if (pickupTarget) {
             // Outside combat the general pump need not wait for an actor.
             // Tie the deferred removal to the picker, not the idle ground item.
-            if (pickupTarget) {
-                for (const PresEvent& pending : _presQueue) {
-                    if (pending.kind == PresKind::kRecordedSeq
-                        && std::find(pending.seqPickupTargets.begin(), pending.seqPickupTargets.end(), netId) != pending.seqPickupTargets.end()) {
-                        e.defNetId = pending.seqPickupActor;
-                        break;
-                    }
+            for (const PresEvent& pending : _presQueue) {
+                if (pending.kind == PresKind::kRecordedSeq
+                    && std::find(pending.seqPickupTargets.begin(), pending.seqPickupTargets.end(), netId) != pending.seqPickupTargets.end()) {
+                    e.defNetId = pending.seqPickupActor;
+                    break;
                 }
             }
         }
@@ -1902,9 +1925,9 @@ private:
         // seedNetMap below is now populate-only.
         _net.clear();
         _adoptTransients.clear(); // adopt transients die with the old world (Fable review A3)
-        _pendingAdopts.clear();
+        _pendingAdopts.clear(); // ...and so do pending adopt mints (§12.6 trap 2)
         _pendingPickupTargets.clear();
-        _pendingPickupActors.clear(); // ...and so do pending adopt mints (§12.6 trap 2)
+        _pendingPickupActors.clear();
 
         // Drop the previous blob's actor registrations BEFORE mapLoad frees the
         // objects they point at (MP_PROPOSAL.md Ch 5.3). Same reasoning as
@@ -3469,9 +3492,9 @@ private:
         presReset();
         _net.clear();
         _adoptTransients.clear(); // adopt transients die with the old world (Fable review A3)
-        _pendingAdopts.clear();
+        _pendingAdopts.clear(); // ...and so do pending adopt mints (§12.6 trap 2)
         _pendingPickupTargets.clear();
-        _pendingPickupActors.clear(); // ...and so do pending adopt mints (§12.6 trap 2)
+        _pendingPickupActors.clear();
         _loaded = false;
         setInCombat(false); // a transition ends any local combat framing
         _myTurn = false;
