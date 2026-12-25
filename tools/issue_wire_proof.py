@@ -3743,7 +3743,9 @@ def party_fight(with_raider):
     host.net, second.net = net_of_slot(0), net_of_slot(1)
     at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
     # A hit on a friend is only held against him when the target's Intelligence roll fails.
-    admin_lines(["stat 0 in 1", "stat 1 in 1", "partyxp 0 60000", "place 0 %d" % at, "place 1 %d" % (at - 1)], 1.0)
+    # 2 is the least the default character can have (Gifted); a 1 is refused, and with the 5 they
+    # start with both of them forgive often enough to end the fight.
+    admin_lines(["stat 0 in 2", "stat 1 in 2", "partyxp 0 60000", "place 0 %d" % at, "place 1 %d" % (at - 1)], 1.0)
     if with_raider:
         # A hex nearer in the list than the fire pit, which counts as a critter too.
         admin("spawn %s 1 %d" % (RAIDER, at + 1), 1.0)

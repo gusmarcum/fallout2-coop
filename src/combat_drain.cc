@@ -839,6 +839,11 @@ static void combatNarrateAttackHeader(Attack* attack)
     if (getenv("F2_NO_ATTACK_HEADER") != nullptr) {
         return;
     }
+    // Damage by nobody (an electric floor, a script's blast) comes from a stand-in object
+    // without a proto, and read "<None> attacks you.". The hit itself is told as always.
+    if (attack->attacker->pid == -1) {
+        return;
+    }
 
     MessageListItem messageListItem;
     char you[20] = {};

@@ -151,9 +151,14 @@ Everybody has to update. Saves from 1.4.2 and later load.
 - **Nobody is locked out of the fight with Frank Horrigan.** He shuts and locks his door when he sees the
   first player, and whoever was still in the hall missed the whole fight. The door now closes behind the
   whole party.
+- **Enemies who cannot reach you hold up the turn less.** In a crowded place (the aliens in the
+  tanker's hold, a doorway) each enemy without a way through tried again up to ten times a turn, and
+  every player's game had to get through all of the tries. A round there is a second or two shorter.
 - **A hit on a teammate no longer keeps a fight going.** After one player hit another in a fight,
   even with a miss, the fight often could not be ended once the enemies were dead: "Combat cannot
   end with nearby hostile creatures." Two players who fight only each other carry on as before.
+- **No more "<None> attacks you."** Damage that nobody dealt, from an electric floor for example, had
+  that line in front of it. What it did to you is told as before.
 - **A blast among friends does not set them on each other.** A player caught by another player's
   explosion no longer attacks them on their next turn.
 - **Your charge is yours.** A charge set by the second or a later player counted as the host's:
@@ -189,6 +194,8 @@ Everybody has to update. Saves from 1.4.2 and later load.
 
 ### Fixed: screens
 
+- **A door opens while the one who opened it walks on.** On the other players' screens it stayed shut,
+  with people walking through it, until that player stood still for a moment.
 - **The world stood still behind the elevator panel.** Your screen froze while the panel was up,
   and nothing could close it. The others move now, and the panel closes when a fight starts, the
   party leaves the map or you die.
