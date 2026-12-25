@@ -160,7 +160,8 @@ loaded. The host can go back further by picking an older slot in `start-server.c
 - **Experience for everybody.** Quests, kills and skills pay each connected player in full.
 - **Trading between players.** Talk to a friend to open the trade screen with them.
 - **Reviving.** A dead player gets back up when a teammate helps them. If the whole party dies,
-  the newest save is loaded.
+  the newest save is loaded; after two deaths from the same save, the one
+  before it.
 - **Companions.** They follow the player who recruited them, and you can give them combat orders.
 - **Saves.** Autosave every five minutes, plus quicksave and quickload for the whole group.
 - **Chat.** Press `T`, in a fight too, or while you watch somebody else's conversation.

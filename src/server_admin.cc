@@ -50,6 +50,7 @@
 #include "wire_defs.h" // kNoSessionId - which slots have a client to ack the death screen
 #include "settings.h" // master_patches_path — where the save slots live on disk
 #include <sys/stat.h> // stat — the newest save is the most recently WRITTEN slot
+#include <time.h>
 #include "rest.h" // restPerform / RestOutcome — the operator's rest verb
 #include "sheet_intent.h" // sheetEdit* — the operator's side of the sheet edit intents
 #include "perk.h" // perkOwedPickGet / PERK_CHOICE_PENDING_* — the `sheet` read-out
@@ -2501,10 +2502,11 @@ void serverAdminNotePlayerDied(Object* actor)
 // header's game clock: an operator who loads an older save and plays on makes the
 // abandoned timeline's saves the ones with the biggest clock, and those are exactly
 // the ones a wipe must not go back to.
-static int newestSaveSlot(time_t* time = nullptr)
+static int newestSaveSlot(time_t* time = nullptr, unsigned int* clock = nullptr, time_t before = 0, time_t since = 0)
 {
     int best = -1;
     time_t bestTime = 0;
+    unsigned int bestClock = 0;
     for (int slot = 0; slot < kAdminSlotCount; slot++) {
         LoadSaveSlotData data;
         if (!readSlotHeader(slot, data)) {
@@ -2518,15 +2520,58 @@ static int newestSaveSlot(time_t* time = nullptr)
         if (stat(path, &st) != 0) {
             continue;
         }
+        if (before != 0 && (st.st_mtime >= before || st.st_mtime < since || (clock != nullptr && data.gameTime > *clock))) {
+            continue; // looking for an older save of the same journey (olderSaveSlot)
+        }
         if (best < 0 || st.st_mtime > bestTime) {
             best = slot;
             bestTime = st.st_mtime;
+            bestClock = data.gameTime;
         }
     }
     if (time != nullptr) {
         *time = bestTime;
     }
+    if (clock != nullptr && best >= 0) {
+        *clock = bestClock;
+    }
     return best;
+}
+
+// Entering a random encounter saves the game, so the newest save can stand right
+// in front of the guns that just killed everybody. A party that dies again and
+// again from the same save goes back further: two tries from each one, then the
+// one before it. Only saves written since this server started count, and only ones
+// whose game clock is not ahead: an old slot may hold a different world, or a
+// journey the players gave up.
+static const time_t gServerStarted = ::time(nullptr);
+static constexpr int kTriesPerSave = 2;
+static int wipeReloadSlot(bool* steppedBack)
+{
+    static int lastSlot = -1;
+    static time_t lastTime = 0;
+    static int deaths = 0;
+    time_t time = 0;
+    unsigned int clock = 0;
+    int slot = newestSaveSlot(&time, &clock);
+    *steppedBack = false;
+    if (slot < 0) {
+        return slot;
+    }
+    if (slot != lastSlot || time != lastTime) {
+        lastSlot = slot; // saved since the last death: a new place to start from
+        lastTime = time;
+        deaths = 0;
+    }
+    for (int steps = deaths++ / kTriesPerSave; steps > 0; steps--) {
+        int older = newestSaveSlot(&time, &clock, time, gServerStarted);
+        if (older < 0) {
+            break;
+        }
+        slot = older;
+        *steppedBack = true;
+    }
+    return slot;
 }
 
 long long serverAdminNewestSave()
@@ -2572,7 +2617,8 @@ static void performPartyWipeReload()
         fprintf(stderr, "f2_server: party wipe cancelled — someone is alive again\n");
         return;
     }
-    int slot = newestSaveSlot();
+    bool steppedBack = false;
+    int slot = wipeReloadSlot(&steppedBack);
     if (slot < 0) {
         reviveEveryone("There is no save to go back to. The party gets back up where it fell.");
         return;
@@ -2583,10 +2629,12 @@ static void performPartyWipeReload()
         return;
     }
     char announce[200];
-    snprintf(announce, sizeof(announce), "The party is dead. Back to the last save: slot %d (%.30s).",
+    snprintf(announce, sizeof(announce), steppedBack
+            ? "The party died there again. Back to an earlier save: slot %d (%.30s)."
+            : "The party is dead. Back to the last save: slot %d (%.30s).",
         slot + 1, data.description);
-    fprintf(stderr, "f2_server: party wipe -> reload slot %d ('%.30s', the newest on disk)\n",
-        slot + 1, data.description);
+    fprintf(stderr, "f2_server: party wipe -> reload slot %d ('%.30s', %s)\n",
+        slot + 1, data.description, steppedBack ? "an earlier one, the newest kept killing them" : "the newest on disk");
     performLiveLoad(slot, -1, announce);
     if (partyWiped()) {
         // A save with nobody alive cannot normally exist (this very rule reloads

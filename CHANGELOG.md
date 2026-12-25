@@ -52,6 +52,10 @@ Everybody has to update. Saves from 1.4.2 and later load.
 
 ### Fixed: joining, leaving and saving
 
+- **A party that dies right after a save no longer dies there forever.** Entering a random
+  encounter saves the game, and when everybody died the server went back to that save, in front of
+  the same guns, every time. Now the party gets two tries from a save and then goes one save
+  further back.
 - **A lost connection no longer leaves you on a dead travel map.** When the server stopped while
   the travel map was open, nothing closed it and the game had to be killed. Now the box says so,
   as everywhere else.
