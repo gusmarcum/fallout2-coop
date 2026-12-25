@@ -5092,7 +5092,9 @@ void combatMoveRecordClose(bool recording, Object* actor)
         return;
     }
     presRecordAmbientEnd();
-    if (presRecordOpCount() > 2) {
+    // BEGIN, the walk, END: a walk of no steps alone is not sent (bugs/134).
+    bool nothingToShow = presRecordOpCount() == 3 && !playerActorIs(actor) && presRecordDeferredWalkStands();
+    if (presRecordOpCount() > 2 && !nothingToShow) {
         presenter()->presSeq(presRecordData(), presRecordSize(), presRecordOpCount(), actor->netId);
     }
     presRecordCommitDeferred();

@@ -134,6 +134,7 @@ namespace fallout {
 // pres_record deferred-commit hook so f2_core composites (combat_ai/combat_drain) can invoke
 // it after shipping the presSeq. Defined below, near the move leaves.
 static void serverAnimCommitDeferredWalk();
+static bool serverAnimDeferredWalkStands();
 
 namespace {
 struct PresRecordBackendArmer {
@@ -141,6 +142,7 @@ struct PresRecordBackendArmer {
     {
         presRecordSetBackendActive(true);
         presRecordSetDeferredCommitHook(serverAnimCommitDeferredWalk);
+        presRecordSetDeferredStandsHook(serverAnimDeferredWalkStands);
     }
 };
 static PresRecordBackendArmer gPresRecordBackendArmer;
@@ -570,23 +572,11 @@ static int serverAnimSeqFail();
 
 static void serverAnimApplyCallbackState(void* a1, void* a2, void* proc);
 
-// Will the stashed walk leave its walker next to `target`? Asked when the sequence's
-// forced reach check is registered, which is before the walk is applied: the recording
-// has to end there if the answer is no (presRecordCutHere), and by the time the commit
-// knows for certain the sequence has shipped. So this is the commit's own arithmetic run
-// dry: the same path, the same stop short of an object, the same cap, and the same charge
-// per step (movementChargeApForStep: the step is taken, then paid for, and the walk ends
-// once nothing is left to pay with). A script that stops the walker on the way is the one
-// thing it cannot see; the commit's own check still decides what is TAKEN.
-static bool serverAnimDeferredWalkWillReach(Object* target)
+// How many steps the stashed walk has: the commit's own path, stop short and cap, run dry.
+static int serverAnimDeferredWalkSteps(unsigned char* rotations)
 {
     const DeferredWalk& w = gDeferredWalk;
     Object* owner = w.owner;
-    if (owner == nullptr || target == nullptr) {
-        return true;
-    }
-
-    unsigned char rotations[kServerAnimMaxPath];
     int steps = 0;
     if (w.actionPoints != 0) {
         if (w.toObject) {
@@ -619,6 +609,27 @@ static bool serverAnimDeferredWalkWillReach(Object* target)
             }
         }
     }
+    return steps;
+}
+
+// Will the stashed walk leave its walker next to `target`? Asked when the sequence's
+// forced reach check is registered, which is before the walk is applied: the recording
+// has to end there if the answer is no (presRecordCutHere), and by the time the commit
+// knows for certain the sequence has shipped. So this is the commit's own arithmetic run
+// dry: the same path, the same stop short of an object, the same cap, and the same charge
+// per step (movementChargeApForStep: the step is taken, then paid for, and the walk ends
+// once nothing is left to pay with). A script that stops the walker on the way is the one
+// thing it cannot see; the commit's own check still decides what is TAKEN.
+static bool serverAnimDeferredWalkWillReach(Object* target)
+{
+    const DeferredWalk& w = gDeferredWalk;
+    Object* owner = w.owner;
+    if (owner == nullptr || target == nullptr) {
+        return true;
+    }
+
+    unsigned char rotations[kServerAnimMaxPath];
+    int steps = serverAnimDeferredWalkSteps(rotations);
 
     int tile = owner->tile;
     if (steps > 0) {
@@ -654,6 +665,32 @@ static bool serverAnimDeferredWalkWillReach(Object* target)
         distance -= 1;
     }
     return distance <= 1;
+}
+
+// The stashed walk goes nowhere: no way to the target, or already as close as it gets. A
+// critter that cannot reach anybody tries again up to ten times a turn, and each try went to
+// every player as a walk of no steps for their game to get through before the next turn
+// (bugs/134).
+static bool serverAnimDeferredWalkStands()
+{
+    const DeferredWalk& w = gDeferredWalk;
+    if (!w.pending || w.owner == nullptr || !gDeferredCallbacks.empty()) {
+        return false;
+    }
+    // A walk to an object ends with a turn to face it, also when it has no steps.
+    if (w.toObject
+        && (w.target == nullptr || w.owner->rotation != tileGetRotationTo(w.owner->tile, w.target->tile))) {
+        return false;
+    }
+    unsigned char rotations[kServerAnimMaxPath];
+    if (serverAnimDeferredWalkSteps(rotations) <= 0) {
+        return true;
+    }
+    // The way is there and the first step is taken: the walk ends where it began
+    // (serverAnimStepOnce), after a turn towards that step unless it ends facing an object.
+    Object* obstacle = _obj_blocking_at(w.owner, tileGetTileInDirection(w.owner->tile, static_cast<Rotation>(rotations[0]), 1), w.owner->elevation);
+    return obstacle != nullptr && !canUseDoor(w.owner, obstacle)
+        && (w.toObject || w.owner->rotation == static_cast<Rotation>(rotations[0]));
 }
 
 static void serverAnimCommitDeferredWalk()

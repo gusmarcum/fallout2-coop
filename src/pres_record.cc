@@ -335,6 +335,17 @@ void presRecordAmbientEnd()
 // invoked from f2_core composites that cannot link server_anim symbols; armed at static
 // init like the backend armer. Null in the client/golden binary → no-op.
 static void (*gDeferredCommitHook)() = nullptr;
+static bool (*gDeferredStandsHook)() = nullptr;
+
+void presRecordSetDeferredStandsHook(bool (*hook)())
+{
+    gDeferredStandsHook = hook;
+}
+
+bool presRecordDeferredWalkStands()
+{
+    return gDeferredStandsHook != nullptr && gDeferredStandsHook();
+}
 
 void presRecordSetDeferredCommitHook(void (*hook)())
 {

@@ -261,6 +261,10 @@ void presRecordAmbientEnd();
 // presentation precedes state on the wire). The hook is armed by the recording backend
 // (server_anim.cc) at static init; null (no-op) in the client/golden binary.
 void presRecordSetDeferredCommitHook(void (*hook)());
+
+// The deferred walk has no steps, so there is nothing to show (asked before the commit).
+void presRecordSetDeferredStandsHook(bool (*hook)());
+bool presRecordDeferredWalkStands();
 void presRecordCommitDeferred();
 
 // The recorded buffer (valid between SectionEnd and the next SectionBegin).
