@@ -58,7 +58,7 @@ SCREEN = ["firstjoin", "heldturn", "hp", "chat", "sheet", "invhp", "clock", "han
 WIRE = ["timer", "templexp", "rest", "cancel", "create", "reach", "retry", "lvlsfx", "ownline",
         "joinfreeze", "entryring", "sneakrun", "hostplace", "companions", "dogs", "rocks", "orders",
         "armoroff", "bess", "bunload", "gestures", "pronekill", "trap", "orderspages", "healcap",
-        "deadentry", "vaultsuit", "horrigan", "cartracks", "rotkeys"]
+        "deadentry", "vaultsuit", "horrigan", "cartracks", "rotkeys", "drugtravel"]
 
 runs = []
 for mode in SCREEN:

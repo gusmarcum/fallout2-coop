@@ -259,6 +259,38 @@ void itemInitializePlayerAddictions()
     // Snapshot BEFORE normalizing globals. Every legacy player must see the
     // same evidence, even when the host is not addicted but another player is.
     bool legacyJet = gGameGlobalVars[GVAR_ADDICT_JET] == 1;
+
+    // A mod can run an addiction from its own script (the Restoration Project's alcohol):
+    // the shared variable is set and the drinker has the label, but no withdrawal event says
+    // whose it is. Such an addiction goes to the labelled players, first to those whose label
+    // nothing else explains. Taken for cured, the script would never give back what it took.
+    int scriptedBits = 0;
+    bool unexplainedLabel = false;
+    for (int bit = PLAYER_ADDICTION_BIT_FIRST; bit <= PLAYER_ADDICTION_BIT_LAST; bit++) {
+        int gvar = gPersonalAddictionGvars[bit - PLAYER_ADDICTION_BIT_FIRST];
+        if (gvar != GVAR_ADDICT_JET && gGameGlobalVars[gvar] == 1) {
+            scriptedBits |= 1 << bit;
+        }
+    }
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor == nullptr) {
+            continue;
+        }
+        auto* event = static_cast<WithdrawalEvent*>(queueFindFirstEvent(actor, EVENT_TYPE_WITHDRAWAL));
+        if (event == nullptr && !playerAddictionBitGet(actor, PLAYER_ADDICTION_BIT_KNOWN)
+            && dudeHasState(DUDE_STATE_ADDICTED, actor)) {
+            unexplainedLabel = true;
+        }
+        while (event != nullptr) {
+            int bit = addictionBitForGvar(drugGetAddictionGvarByProtoId(ProtoId(event->pid)));
+            if (bit != -1) {
+                scriptedBits &= ~(1 << bit);
+            }
+            event = static_cast<WithdrawalEvent*>(queueFindNextEvent(actor, EVENT_TYPE_WITHDRAWAL));
+        }
+    }
+
     bool migrated = false;
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* actor = playerActorAt(slot);
@@ -278,10 +310,16 @@ void itemInitializePlayerAddictions()
             }
             event = static_cast<WithdrawalEvent*>(queueFindNextEvent(actor, EVENT_TYPE_WITHDRAWAL));
         }
+        bool scripted = legacyAddicted && scriptedBits != 0 && (!hasWithdrawalEvent || !unexplainedLabel);
+        for (int bit = PLAYER_ADDICTION_BIT_FIRST; scripted && bit <= PLAYER_ADDICTION_BIT_LAST; bit++) {
+            if ((scriptedBits & (1 << bit)) != 0) {
+                playerAddictionBitSet(actor, bit, true);
+            }
+        }
         // Any withdrawal event can explain the old label, so the shared Jet
         // global is insufficient evidence in that case. Own Jet events above
         // remain authoritative, including when another addiction also exists.
-        if (!hasWithdrawalEvent && legacyJet && legacyAddicted) {
+        if (!hasWithdrawalEvent && !scripted && legacyJet && legacyAddicted) {
             playerAddictionBitSet(actor, addictionBitForGvar(GVAR_ADDICT_JET), true);
         }
         playerAddictionBitSet(actor, PLAYER_ADDICTION_BIT_KNOWN, true);

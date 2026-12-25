@@ -565,6 +565,38 @@ int main()
     assert(!addicted(host, PROTO_ID_PSYCHO) && !addicted(host, PROTO_ID_MENTATS));
     assert(globals[GVAR_PSYCHO_ADDICT] == 0 && globals[GVAR_MENTATS_ADDICT] == 0);
 
+    // A v2.0.0 save with the Restoration Project: its script runs the alcohol addiction, so
+    // the shared variable is set and the drinker is labelled, with no withdrawal event.
+    reset();
+    third = &actors[2];
+    globals[GVAR_ALCOHOL_ADDICT] = 1;
+    dudeEnableState(DUDE_STATE_ADDICTED, second);
+    itemInitializePlayerAddictions();
+    assert(addicted(second, PROTO_ID_BEER) && !addicted(host, PROTO_ID_BEER) && !addicted(third, PROTO_ID_BEER));
+    assert(globals[GVAR_ALCOHOL_ADDICT] == 0); // the host's own from here on
+    assert(dudeHasState(DUDE_STATE_ADDICTED, second) && !dudeHasState(DUDE_STATE_ADDICTED, host));
+
+    // The label of a player with a withdrawal of their own is explained by that; the drinker
+    // is the other one. The Jet addict's Jet does not spread to the drinker either.
+    reset();
+    take(third, PROTO_ID_JET);
+    assert(addicted(third, PROTO_ID_JET));
+    for (Object* actor : { host, second, third }) playerAddictionBitSet(actor, PLAYER_ADDICTION_BIT_KNOWN, false);
+    globals[GVAR_ALCOHOL_ADDICT] = globals[GVAR_ADDICT_JET] = 1;
+    dudeEnableState(DUDE_STATE_ADDICTED, second);
+    itemInitializePlayerAddictions();
+    assert(addicted(second, PROTO_ID_BEER) && !addicted(second, PROTO_ID_JET));
+    assert(addicted(third, PROTO_ID_JET) && !addicted(third, PROTO_ID_BEER));
+
+    // Nobody else to be the drinker: the one labelled player has both.
+    reset();
+    take(second, PROTO_ID_PSYCHO);
+    for (Object* actor : { host, second, third }) playerAddictionBitSet(actor, PLAYER_ADDICTION_BIT_KNOWN, false);
+    globals[GVAR_ALCOHOL_ADDICT] = globals[GVAR_PSYCHO_ADDICT] = 1;
+    itemInitializePlayerAddictions();
+    assert(addicted(second, PROTO_ID_BEER) && addicted(second, PROTO_ID_PSYCHO));
+    assert(!addicted(host, PROTO_ID_BEER) && !addicted(host, PROTO_ID_PSYCHO));
+
     // Single-player still uses legacy globals, labels, RNG and event behavior.
     reset();
     dedicated = false;

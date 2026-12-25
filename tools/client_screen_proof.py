@@ -3061,11 +3061,11 @@ def prove_oldsave():
     # the map has) is what the new server must hold after loading it, and the real
     # client's copy must match the new server's field for field.
     olds = [(label, os.path.join(gamedir, name)) for label, name in
-            (("v1.4.3", "f2_server-v143.exe"), ("v1.4.2", "f2_server-v142.exe"), ("v1.4.1", "f2_server-v141.exe"), ("v1.4.0", "f2_server-v140.exe"),
+            (("v2.0.0", "f2_server-v200.exe"), ("v1.4.3", "f2_server-v143.exe"), ("v1.4.2", "f2_server-v142.exe"), ("v1.4.1", "f2_server-v141.exe"), ("v1.4.0", "f2_server-v140.exe"),
              ("v1.3.2", "f2_server-v132.exe"), ("v1.3.1", "f2_server-v131.exe"))
             if os.path.exists(os.path.join(gamedir, name))]
     check("released servers to make the saves with are in the sandbox", len(olds) >= 1,
-          ", ".join(label for label, _path in olds) or "none of f2_server-v143/v142/v141/v140/v132/v131.exe found")
+          ", ".join(label for label, _path in olds) or "none of f2_server-v200/v143/v142/v141/v140/v132/v131.exe found")
     slot = os.path.join(gamedir, "data", "SAVEGAME", "SLOT16")
     for label, old_exe in olds:
         shutil.rmtree(slot, ignore_errors=True)

@@ -110,6 +110,10 @@ so no game window is needed.
   rotkeys   pull request 65. `rot -1` turns the character the other way, and a bare
             `rot` still turns it clockwise.
 
+  drugtravel  pull request 88. The second player takes Buffout and the party moves to
+            another map: the drug must go on working there and wear off in its time (it
+            ended for everybody but the host the moment the party left).
+
   trap      issue 55. The host walks onto the first spear trap of the Temple of Trials.
             Its script asks for the walker's dodge (or flinch) once for every hex the
             spear flies; the players must be sent it once, as the real engine plays it
@@ -120,7 +124,7 @@ so no game window is needed.
 Nothing here touches a live world: point it at a sandbox. Each mode empties the sandbox's
 save slots and working maps first.
 
-usage: python -u issue_wire_proof.py <timer|templexp|rest|cancel|create|reach|retry|lvlsfx|ownline|joinfreeze|entryring|sneakrun|hostplace|companions|dogs|rocks|armoroff|bess|bunload|gestures|pronekill|orders|trap|orderspages|healcap|deadentry|vaultsuit|horrigan|cartracks|rotkeys|all> <f2_server.exe>
+usage: python -u issue_wire_proof.py <timer|templexp|rest|cancel|create|reach|retry|lvlsfx|ownline|joinfreeze|entryring|sneakrun|hostplace|companions|dogs|rocks|armoroff|bess|bunload|gestures|pronekill|orders|trap|orderspages|healcap|deadentry|vaultsuit|horrigan|cartracks|rotkeys|drugtravel|all> <f2_server.exe>
                                      <game dir> <net port> <cmd port> [--expect-defect]
                                      [--no-crouch-check]
 """
@@ -2372,7 +2376,9 @@ def prove_moddrink():
     for _drink in range(60):
         second.send("useitem %d" % BEER, 0.25)
         if _drink % 6 == 5:
-            addicted = "= 1" in admin("gvar %d" % GVAR_ALCOHOL_ADDICT, 0.1)
+            # The addiction is the drinker's own (pull request 93), and the server's
+            # variable says what the host has: ask what it did to the drinker.
+            addicted = special_of(1) != before[1]
             if addicted:
                 break
     during = special_of(0), special_of(1)
@@ -2381,19 +2387,58 @@ def prove_moddrink():
     check("the addiction took a point of Agility and Charisma from the drinker alone",
           lost(before[0], during[0]) == {} and lost(before[1], during[1]) == {"ch": -1, "ag": -1},
           "host %s, drinker %s" % (lost(before[0], during[0]), lost(before[1], during[1])))
+    fixed("the host is not addicted by what the second player drank",
+          "= 0" in admin("gvar %d" % GVAR_ALCOHOL_ADDICT, 0.1))
     saved = admin("save 5", 3.0)
     shutdown()
     boot(None, load_slot=5)
     host, second = two_players()
+    loaded = special_of(0), special_of(1)
+    check("the loaded world still has the drinker addicted and the host not", loaded == during,
+          "host %s, drinker %s" % (lost(before[0], loaded[0]), lost(before[1], loaded[1])))
     admin("timeskip 11520", 2.0)
     cured = False
     until = time.time() + 20
     while time.time() < until and not cured:
-        cured = "= 0" in admin("gvar %d" % GVAR_ALCOHOL_ADDICT, 0.1)
+        cured = special_of(1) == before[1]
+        time.sleep(0.2)
     after = special_of(0), special_of(1)
     fixed("a week later, in the loaded world, the drinker has them back and the host is as before",
           cured and after == before,
           "cured %s; since the start: host %s, drinker %s; %s" % (cured, lost(before[0], after[0]), lost(before[1], after[1]), saved.strip()[:60]))
+    shutdown()
+
+
+def prove_drugtravel():
+    # Pull request 88. What a drug does wears off by timers. Leaving a map ended the timers
+    # of every player but the host, as the game does for critters that stay behind, so a
+    # second player who took Buffout before the party moved on had nothing left of it.
+    BUFFOUT = 87
+
+    def now(slot):  # a drug changes the value in effect, not the base one
+        return dict((name, int(value)) for name, value in re.findall(r"(\w\w)  base -?\d+, current (-?\d+)", admin("stat %d" % slot, 0.3)))
+
+    boot("arvillag.map")
+    host, second = two_players()
+    before = now(0), now(1)
+    admin("giveto 1 %d" % BUFFOUT, 0.5)
+    second.send("useitem %d" % BUFFOUT, 1.0)
+    during = now(0), now(1)
+    gain = {name: during[1][name] - before[1][name] for name in before[1] if during[1].get(name) != before[1][name]}
+    check("the drug made the second player stronger, and only them",
+          gain.get("st", 0) > 0 and during[0] == before[0], "second player %s" % gain)
+    mark = len(logtext())
+    admin("entermap 3", 4.0)
+    check("the party moved to another map", "MAP" in logtext()[mark:] or "map" in logtext()[mark:])
+    carried = now(1)
+    fixed("the drug still works on the new map", carried == during[1], str(carried))
+    for _week in range(4):
+        admin("timeskip 11520", 1.5)
+    after = now(0), now(1)
+    check("a month later it has worn off", after == before,
+          "since the start: host %s, second player %s" % tuple(
+              {name: after[i][name] - before[i][name] for name in before[i] if after[i].get(name) != before[i][name]}
+              for i in (0, 1)))
     shutdown()
 
 
@@ -2404,7 +2449,7 @@ modes = {"timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest,
          "bess": prove_bess, "bunload": prove_bunload, "gestures": prove_gestures, "pronekill": prove_pronekill, "orders": prove_orders,
          "trap": prove_trap, "orderspages": prove_orderspages, "healcap": prove_healcap,
          "deadentry": prove_deadentry, "vaultsuit": prove_vaultsuit, "horrigan": prove_horrigan,
-         "cartracks": prove_cartracks, "rotkeys": prove_rotkeys,
+         "cartracks": prove_cartracks, "rotkeys": prove_rotkeys, "drugtravel": prove_drugtravel,
          "modscripts": prove_modscripts, "moddrink": prove_moddrink}
 try:
     for name in ([m for m in modes if not m.startswith("mod")] if what == "all" else [what]):
