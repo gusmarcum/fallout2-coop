@@ -16,6 +16,7 @@
 #include "combat_defs.h"
 #include "light.h" // lightGetAmbientIntensity — global ambient-light worldDelta
 #include "scripts.h"
+#include "settings.h" // the difficulty in worldDelta
 #include "map.h" // mapGetLoadGeneration (WireFrameMeta.mapGeneration)
 #include "object.h"
 #include "pres_record.h" // kPresStreamVersion / presRecordCostMs
@@ -485,6 +486,10 @@ public:
         }
         if ((changedFields & WORLD_DELTA_LIGHT) != 0) {
             putI32(lightGetAmbientIntensity());
+        }
+        if ((changedFields & WORLD_DELTA_DIFFICULTY) != 0) {
+            putI32(settings.preferences.game_difficulty);
+            putI32(settings.preferences.combat_difficulty);
         }
         endEvent();
     }

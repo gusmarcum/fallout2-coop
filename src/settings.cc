@@ -503,6 +503,35 @@ void settingsWriteToConfig(bool onlyAdd)
     }
 }
 
+static bool gServerDifficultyKnown = false;
+static GameDifficulty gServerGameDifficulty = GAME_DIFFICULTY_NORMAL;
+static CombatDifficulty gServerCombatDifficulty = COMBAT_DIFFICULTY_NORMAL;
+
+void settingsSetServerDifficulty(int gameDifficulty, int combatDifficulty)
+{
+    gServerDifficultyKnown = gameDifficulty >= GAME_DIFFICULTY_MIN && gameDifficulty <= GAME_DIFFICULTY_MAX
+        && combatDifficulty >= COMBAT_DIFFICULTY_MIN && combatDifficulty <= COMBAT_DIFFICULTY_MAX;
+    if (gServerDifficultyKnown) {
+        gServerGameDifficulty = static_cast<GameDifficulty>(gameDifficulty);
+        gServerCombatDifficulty = static_cast<CombatDifficulty>(combatDifficulty);
+    }
+}
+
+bool settingsHasServerDifficulty()
+{
+    return gServerDifficultyKnown;
+}
+
+GameDifficulty settingsGameDifficultyInForce()
+{
+    return gServerDifficultyKnown ? gServerGameDifficulty : settings.preferences.game_difficulty;
+}
+
+CombatDifficulty settingsCombatDifficultyInForce()
+{
+    return gServerDifficultyKnown ? gServerCombatDifficulty : settings.preferences.combat_difficulty;
+}
+
 bool settingsSave()
 {
     settingsWriteToConfig();

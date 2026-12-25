@@ -447,6 +447,21 @@ static PreferenceDescription gPreferenceDescriptions[PREF_COUNT] = {
 static FrmImage _preferencesFrmImages[PREFERENCES_WINDOW_FRM_COUNT];
 static int _oldFont;
 
+// Co-op: the two difficulty knobs show what the server plays by and do not turn
+// (pull request 78). Returns true when a knob had to be put back.
+static bool preferencesShowServerDifficulty()
+{
+    if (!settingsHasServerDifficulty()) {
+        return false;
+    }
+
+    bool changed = gPreferencesGameDifficulty1 != settingsGameDifficultyInForce()
+        || gPreferencesCombatDifficulty1 != settingsCombatDifficultyInForce();
+    gPreferencesGameDifficulty1 = settingsGameDifficultyInForce();
+    gPreferencesCombatDifficulty1 = settingsCombatDifficultyInForce();
+    return changed;
+}
+
 int preferencesInit()
 {
     for (int index = 0; index < 11; index++) {
@@ -463,8 +478,8 @@ static void _SetSystemPrefs()
 {
     preferencesSetDefaults(false);
 
-    gPreferencesGameDifficulty1 = settings.preferences.game_difficulty;
-    gPreferencesCombatDifficulty1 = settings.preferences.combat_difficulty;
+    gPreferencesGameDifficulty1 = settingsGameDifficultyInForce();
+    gPreferencesCombatDifficulty1 = settingsCombatDifficultyInForce();
     gPreferencesViolenceLevel1 = settings.preferences.violence_level;
     gPreferencesTargetHighlight1 = settings.preferences.target_highlight;
     gPreferencesCombatMessages1 = settings.preferences.combat_messages;
@@ -562,6 +577,7 @@ static void preferencesSetDefaults(bool updateUi)
     gPreferencesMusicVolume1 = 22281;
     gPreferencesSoundEffectsVolume1 = 22281;
     gPreferencesSpeechVolume1 = 22281;
+    preferencesShowServerDifficulty();
 
     if (updateUi) {
         for (Preference index = FIRST_PRIMARY_PREF; index < PREF_COUNT; index++) {
@@ -838,8 +854,12 @@ static void _UpdateThing(Preference index)
 // 0x492CB0 SavePrefs
 int _SavePrefs(bool save)
 {
-    settings.preferences.game_difficulty = gPreferencesGameDifficulty1;
-    settings.preferences.combat_difficulty = gPreferencesCombatDifficulty1;
+    // The server's difficulty is on show, not chosen: it must not end up in the
+    // player's own fallout2.cfg.
+    if (!settingsHasServerDifficulty()) {
+        settings.preferences.game_difficulty = gPreferencesGameDifficulty1;
+        settings.preferences.combat_difficulty = gPreferencesCombatDifficulty1;
+    }
     settings.preferences.violence_level = gPreferencesViolenceLevel1;
     settings.preferences.target_highlight = gPreferencesTargetHighlight1;
     settings.preferences.combat_messages = gPreferencesCombatMessages1;
@@ -1283,6 +1303,13 @@ int doPreferences(bool animated)
     while (rc == -1) {
         int eventCode = inputGetInput();
 
+        // The server can say something else while this screen is open.
+        if (preferencesShowServerDifficulty()) {
+            _UpdateThing(PREF_GAME_DIFFICULTY);
+            _UpdateThing(PREF_COMBAT_DIFFICULTY);
+            windowRefresh(gPreferencesWindow);
+        }
+
         switch (eventCode) {
         case KEY_RETURN:
         case KEY_UPPERCASE_P:
@@ -1382,6 +1409,13 @@ static void _DoThing(int eventCode)
     // This preference index also contains out-of-bounds value 19,
     // which is the only preference expressed as checkbox.
     Preference preferenceIndex = static_cast<Preference>(eventCode - 505);
+
+    if (settingsHasServerDifficulty()
+        && (preferenceIndex == PREF_GAME_DIFFICULTY || preferenceIndex == PREF_COMBAT_DIFFICULTY)) {
+        // Heard, but the server decides.
+        soundPlayFile("ib3p1xx1");
+        return;
+    }
 
     if (preferenceIndex >= FIRST_PRIMARY_PREF && preferenceIndex <= LAST_PRIMARY_PREF) {
         PreferenceDescription* meta = &(gPreferenceDescriptions[preferenceIndex]);

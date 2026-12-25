@@ -104,6 +104,10 @@ enum WorldDeltaField {
     // Global ambient light level changed (op_set_light_level) — scripted map darkness/
     // brightness. Carries the new intensity; the client applies it to its own lighting.
     WORLD_DELTA_LIGHT = 1 << 1,
+    // The game and combat difficulty the server plays by, for the viewer's Preferences
+    // screen and its skill numbers (pull request 78). Last on the wire: a viewer that
+    // does not know the bit reads the fields before it and drops the rest.
+    WORLD_DELTA_DIFFICULTY = 1 << 2,
 };
 
 // Phase 1 presenter seam (REWRITE_PLAN.md 1.2, WORKLIST_P1.md).

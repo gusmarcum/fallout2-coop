@@ -443,7 +443,7 @@ static void serverEmitBaseline()
     // daylight until dawn moved the level again (GitHub issue 37, bugs/071). Dedicated
     // server only: the probes' streams, and so the goldens, are unchanged.
     if (serverDedicatedActive()) {
-        presenter()->worldDelta(WORLD_DELTA_GAMETIME | WORLD_DELTA_LIGHT);
+        presenter()->worldDelta(WORLD_DELTA_GAMETIME | WORLD_DELTA_LIGHT | WORLD_DELTA_DIFFICULTY);
     }
 
     // Re-announce the map's music. EVENT_MUSIC_PLAY is a transient cue, not state

@@ -1726,7 +1726,7 @@ int skillGetGameDifficultyModifier(Skill skill)
     case SKILL_BARTER:
     case SKILL_GAMBLING:
     case SKILL_OUTDOORSMAN: {
-        GameDifficulty gameDifficulty = settings.preferences.game_difficulty;
+        GameDifficulty gameDifficulty = settingsGameDifficultyInForce();
 
         if (gameDifficulty == GAME_DIFFICULTY_HARD) {
             return -10;

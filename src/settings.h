@@ -341,6 +341,15 @@ struct Settings {
 
 extern Settings settings;
 
+// Co-op: the difficulty the server plays by, as a viewer was told it (pull request 78).
+// Kept apart from `settings`, which is the player's own and is what fallout2.cfg saves.
+// Anything outside 0..2 forgets it; the server and single player never set it.
+void settingsSetServerDifficulty(int gameDifficulty, int combatDifficulty);
+bool settingsHasServerDifficulty();
+// The server's while it is known, the player's own setting otherwise.
+GameDifficulty settingsGameDifficultyInForce();
+CombatDifficulty settingsCombatDifficultyInForce();
+
 bool settingsInit(bool isMapper, int argc, char** argv);
 bool settingsSave();
 void settingsWriteToConfig(bool onlyAdd = false);

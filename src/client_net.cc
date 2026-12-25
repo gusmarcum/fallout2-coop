@@ -3383,6 +3383,13 @@ private:
             // Global ambient light (scripted map darkness/brightness). true = repaint now.
             lightSetAmbientIntensity(r.i32(), true);
         }
+        if (mask & WORLD_DELTA_DIFFICULTY) {
+            int gameDifficulty = r.i32();
+            int combatDifficulty = r.i32();
+            if (!r.overflow()) {
+                settingsSetServerDifficulty(gameDifficulty, combatDifficulty);
+            }
+        }
     }
 
     void onSnapshotObject(Reader& r)
@@ -6166,6 +6173,7 @@ static bool gViewerAttackCommitted = false;
 
 void clientViewerSetConnection(ClientConnection* conn)
 {
+    settingsSetServerDifficulty(-1, -1); // the last session's server is not this one's
     gViewerConn = conn;
 }
 
@@ -6527,6 +6535,7 @@ void clientViewerRemoveServiceTicker()
     tickersRemove(viewerServiceTicker);
     clientViewerFlushDeferredItemFrees(); // reap any items deferred while a screen was open
     gViewerConn = nullptr; // the ticker captured this; don't leave it dangling past teardown
+    settingsSetServerDifficulty(-1, -1); // single player goes by its own setting again
 }
 
 void clientViewerCommitAttack(Object* target, int hitMode, int hitLocation)
