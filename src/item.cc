@@ -17,6 +17,7 @@
 #include "automap.h"
 #include "combat.h"
 #include "combat_ap.h"
+#include "client_net.h" // clientViewerActive: a client shows its own streamed addictions
 #include "content_config.h"
 #include "critter.h"
 #include "debug.h"
@@ -28,6 +29,7 @@
 #include "interpreter_extra.h"
 #include "inventory.h"
 #include "light.h"
+#include "loadsave.h" // _isLoadingGame
 #include "map.h"
 #include "memory.h"
 #include "message.h"
@@ -79,9 +81,24 @@ static int itemClearJetWithdrawal(Object* obj, void* data);
 static void performWithdrawalStart(Object* obj, Perk perk, const ProtoId& protoId);
 static void performWithdrawalEnd(Object* obj, Perk perk);
 static int drugGetAddictionGvarByProtoId(const ProtoId& drugProtoId);
-static void dudeSetAddiction(const ProtoId& drugProtoId);
-static void dudeClearAddiction(const ProtoId& drugProtoId);
-static bool dudeIsAddicted(const ProtoId& drugProtoId);
+static void dudeSetAddiction(Object* actor, const ProtoId& drugProtoId);
+static void dudeClearAddiction(Object* actor, const ProtoId& drugProtoId);
+static bool dudeIsAddicted(Object* actor, const ProtoId& drugProtoId);
+
+static bool usesPersonalAddictions(Object* actor)
+{
+    return serverDedicatedActive() && !_isLoadingGame()
+        && actor != nullptr && playerActorIs(actor);
+}
+
+static void addictionMessage(Object* actor, const char* text)
+{
+    if (usesPersonalAddictions(actor)) {
+        presenter()->consoleMessageFor(actor->netId, text);
+    } else {
+        presenter()->consoleMessage(text);
+    }
+}
 
 static void booksInit();
 static void booksInitVanilla();
@@ -174,6 +191,144 @@ static DrugDescription gDrugDescriptions[ADDICTION_COUNT] = {
     { ProtoId(ItemProtoTypeId::Jet).pid(), GVAR_ADDICT_JET, 4 },
     { ProtoId(ItemProtoTypeId::DeckOfTragicCards).pid(), GVAR_ADDICT_TRAGIC, 0 },
 };
+
+// Stable save-bit order; do not reorder. The two alcohol items share one state.
+static const int gPersonalAddictionGvars[] = {
+    GVAR_NUKA_COLA_ADDICT,
+    GVAR_BUFF_OUT_ADDICT,
+    GVAR_MENTATS_ADDICT,
+    GVAR_PSYCHO_ADDICT,
+    GVAR_RADAWAY_ADDICT,
+    GVAR_ALCOHOL_ADDICT,
+    GVAR_ADDICT_JET,
+    GVAR_ADDICT_TRAGIC,
+};
+static_assert(sizeof(gPersonalAddictionGvars) / sizeof(int)
+    == PLAYER_ADDICTION_BIT_LAST - PLAYER_ADDICTION_BIT_FIRST + 1);
+
+static int addictionBitForGvar(int gvar)
+{
+    for (int bit = PLAYER_ADDICTION_BIT_FIRST; bit <= PLAYER_ADDICTION_BIT_LAST; bit++) {
+        if (gPersonalAddictionGvars[bit - PLAYER_ADDICTION_BIT_FIRST] == gvar) {
+            return bit;
+        }
+    }
+    return -1;
+}
+
+static bool playerHasAnyAddiction(Object* actor)
+{
+    for (int bit = PLAYER_ADDICTION_BIT_FIRST; bit <= PLAYER_ADDICTION_BIT_LAST; bit++) {
+        if (playerAddictionBitGet(actor, bit)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void refreshPlayerAddictedIndicator(Object* actor)
+{
+    if (playerHasAnyAddiction(actor)) {
+        dudeEnableState(DUDE_STATE_ADDICTED, actor);
+    } else {
+        dudeDisableState(DUDE_STATE_ADDICTED, actor);
+    }
+}
+
+// The shared variables hold the HOST's addictions. A script reads and sets those of the
+// player it is dealing with (itemScriptGetAddiction).
+static void syncHostAddictionGlobals()
+{
+    Object* host = playerActorAt(0);
+    if (host == nullptr || !playerAddictionBitGet(host, PLAYER_ADDICTION_BIT_KNOWN)) {
+        return;
+    }
+    for (int gvar : gPersonalAddictionGvars) {
+        if (gvar < gGameGlobalVarsLength) {
+            gGameGlobalVars[gvar] = playerAddictionBitGet(host, addictionBitForGvar(gvar)) ? 1 : 0;
+        }
+    }
+}
+
+void itemInitializePlayerAddictions()
+{
+    if (!serverDedicatedActive() || _isLoadingGame() || gGameGlobalVarsLength <= GVAR_ADDICT_JET) {
+        return;
+    }
+
+    // Snapshot BEFORE normalizing globals. Every legacy player must see the
+    // same evidence, even when the host is not addicted but another player is.
+    bool legacyJet = gGameGlobalVars[GVAR_ADDICT_JET] == 1;
+    bool migrated = false;
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor == nullptr || playerAddictionBitGet(actor, PLAYER_ADDICTION_BIT_KNOWN)) {
+            continue;
+        }
+        bool legacyAddicted = dudeHasState(DUDE_STATE_ADDICTED, actor);
+        for (int bit = PLAYER_ADDICTION_BIT_FIRST; bit <= PLAYER_ADDICTION_BIT_LAST; bit++) {
+            playerAddictionBitSet(actor, bit, false);
+        }
+        auto* event = static_cast<WithdrawalEvent*>(queueFindFirstEvent(actor, EVENT_TYPE_WITHDRAWAL));
+        bool hasWithdrawalEvent = event != nullptr;
+        while (event != nullptr) {
+            int bit = addictionBitForGvar(drugGetAddictionGvarByProtoId(ProtoId(event->pid)));
+            if (bit != -1) {
+                playerAddictionBitSet(actor, bit, true);
+            }
+            event = static_cast<WithdrawalEvent*>(queueFindNextEvent(actor, EVENT_TYPE_WITHDRAWAL));
+        }
+        // Any withdrawal event can explain the old label, so the shared Jet
+        // global is insufficient evidence in that case. Own Jet events above
+        // remain authoritative, including when another addiction also exists.
+        if (!hasWithdrawalEvent && legacyJet && legacyAddicted) {
+            playerAddictionBitSet(actor, addictionBitForGvar(GVAR_ADDICT_JET), true);
+        }
+        playerAddictionBitSet(actor, PLAYER_ADDICTION_BIT_KNOWN, true);
+        refreshPlayerAddictedIndicator(actor);
+        migrated = true;
+    }
+    // No queue mutation or perk/stat replay: those already belong to each actor.
+    if (migrated) {
+        syncHostAddictionGlobals();
+    }
+}
+
+bool itemIsAddictedByGvar(Object* actor, int gvar)
+{
+    int bit = addictionBitForGvar(gvar);
+    if (bit == -1) {
+        return false;
+    }
+    if ((serverDedicatedActive() || clientViewerActive()) && actor != nullptr
+        && playerActorIs(actor) && playerAddictionBitGet(actor, PLAYER_ADDICTION_BIT_KNOWN)) {
+        return playerAddictionBitGet(actor, bit);
+    }
+    return gvar < gGameGlobalVarsLength && gGameGlobalVars[gvar] != 0;
+}
+
+bool itemScriptGetAddiction(int gvar, int* value)
+{
+    int bit = addictionBitForGvar(gvar);
+    if (bit == -1 || !usesPersonalAddictions(gDude)) {
+        return false;
+    }
+    itemInitializePlayerAddictions();
+    *value = playerAddictionBitGet(gDude, bit) ? 1 : 0;
+    return true;
+}
+
+bool itemScriptSetAddiction(int gvar, int value)
+{
+    int bit = addictionBitForGvar(gvar);
+    if (bit == -1 || !usesPersonalAddictions(gDude)) {
+        return false;
+    }
+    itemInitializePlayerAddictions();
+    playerAddictionBitSet(gDude, bit, value != 0);
+    syncHostAddictionGlobals();
+    return true;
+}
 
 // 0x519238 name_item
 static char* _name_item = _aItem_1;
@@ -3128,6 +3283,8 @@ UseItemResultCode drugItemTakeDrug(Object* critter, Object* item)
         return static_cast<UseItemResultCode>(hookResult);
     }
 
+    itemInitializePlayerAddictions();
+
     if (critterIsDead(critter)) {
         return USE_ITEM_RESULT_ERROR;
     }
@@ -3141,9 +3298,9 @@ UseItemResultCode drugItemTakeDrug(Object* critter, Object* item)
 
     if (ProtoId(item) == ItemProtoTypeId::JetAntidote) {
         WithdrawalEvent* withdrawalEvent = withdrawalGetEvent(critter, ItemProtoTypeId::Jet);
-        bool isLegacyDudeAddiction = critter == gDude
+        bool isLegacyDudeAddiction = (critter == gDude || usesPersonalAddictions(critter))
             && withdrawalEvent == nullptr
-            && dudeIsAddicted(ItemProtoTypeId::Jet);
+            && dudeIsAddicted(critter, ItemProtoTypeId::Jet);
 
         if (withdrawalEvent != nullptr || isLegacyDudeAddiction) {
             if (withdrawalEvent == nullptr || !withdrawalEvent->active) {
@@ -3155,9 +3312,9 @@ UseItemResultCode drugItemTakeDrug(Object* critter, Object* item)
                 queueClearByEventType(EVENT_TYPE_WITHDRAWAL, itemClearJetWithdrawal);
             }
 
-            if (critter == gDude) {
+            if (critter == gDude || usesPersonalAddictions(critter)) {
                 // NOTE: Uninline.
-                dudeClearAddiction(ItemProtoTypeId::Jet);
+                dudeClearAddiction(critter, ItemProtoTypeId::Jet);
             }
 
             // SFALL: Fix for Jet antidote not being removed.
@@ -3169,7 +3326,23 @@ UseItemResultCode drugItemTakeDrug(Object* critter, Object* item)
     _wd_gvar = drugGetAddictionGvarByProtoId(item);
     _wd_onset = proto->item.data.drug.withdrawalOnset;
 
+    // A save from before the Jet withdrawal stayed in the queue holds the permanent
+    // penalty and no event: a new dose must suspend that penalty all the same. The
+    // recipient's own identity in co-op and the variable in single player, never a
+    // player's flag for an NPC. Looked at before the events are reset, so a failed
+    // replacement cannot be mistaken for an expired one.
+    bool permanentJetWithdrawal = (critter == gDude || usesPersonalAddictions(critter))
+        && ProtoId(item) == ItemProtoTypeId::Jet
+        && withdrawalGetEvent(critter, ItemProtoTypeId::Jet) == nullptr
+        && dudeIsAddicted(critter, ItemProtoTypeId::Jet);
+
     queueClearByEventType(EVENT_TYPE_WITHDRAWAL, _item_wd_clear_all);
+
+    if (permanentJetWithdrawal
+        && _insert_withdrawal(critter, 1, proto->item.data.drug.withdrawalOnset, PERK_JET_ADDICTION, ItemProtoTypeId::Jet) == 0) {
+        // Schedule first: allocation failure must not leave a permanent cure.
+        performWithdrawalEnd(critter, PERK_JET_ADDICTION);
+    }
 
     if (_drug_effect_allowed(critter, item)) {
         _perform_drug_effect(critter, proto->item.data.drug.stat, proto->item.data.drug.amount, true);
@@ -3185,10 +3358,10 @@ UseItemResultCode drugItemTakeDrug(Object* critter, Object* item)
     }
 
     bool isAddicted = withdrawalGetEvent(critter, item) != nullptr;
-    if (critter == gDude) {
+    if (critter == gDude || usesPersonalAddictions(critter)) {
         // Preserve addictions from saves created before permanent Jet
         // withdrawal events were kept in the queue.
-        isAddicted = isAddicted || dudeIsAddicted(item);
+        isAddicted = isAddicted || dudeIsAddicted(critter, item);
     }
 
     if (!isAddicted) {
@@ -3210,9 +3383,9 @@ UseItemResultCode drugItemTakeDrug(Object* critter, Object* item)
         if (randomBetween(1, 100) <= addictionChance) {
             _insert_withdrawal(critter, 1, proto->item.data.drug.withdrawalOnset, proto->item.data.drug.withdrawalEffect, item);
 
-            if (critter == gDude) {
+            if (critter == gDude || usesPersonalAddictions(critter)) {
                 // NOTE: Uninline.
-                dudeSetAddiction(item);
+                dudeSetAddiction(critter, item);
             }
         }
     }
@@ -3447,6 +3620,7 @@ static int itemClearJetWithdrawal(Object* obj, void* data)
 // 0x47A384
 int withdrawalEventProcess(Object* obj, void* data)
 {
+    itemInitializePlayerAddictions();
     WithdrawalEvent* withdrawalEvent = (WithdrawalEvent*)data;
     const ProtoId protoId = ProtoId(withdrawalEvent->pid);
 
@@ -3465,9 +3639,9 @@ int withdrawalEventProcess(Object* obj, void* data)
 
         performWithdrawalEnd(obj, withdrawalEvent->perk);
 
-        if (obj == gDude) {
+        if (obj == gDude || usesPersonalAddictions(obj)) {
             // NOTE: Uninline.
-            dudeClearAddiction(protoId);
+            dudeClearAddiction(obj, protoId);
         }
     }
 
@@ -3523,11 +3697,11 @@ static void performWithdrawalStart(Object* obj, Perk perk, const ProtoId& protoI
 
     perkAddEffect(obj, perk);
 
-    if (obj == gDude) {
+    if (obj == gDude || usesPersonalAddictions(obj)) {
         char* description = perkGetDescription(perk);
         // SFALL: Fix crash when description is missing.
         if (description != nullptr) {
-            presenter()->consoleMessage(description);
+            addictionMessage(obj, description);
         }
     }
 
@@ -3557,11 +3731,11 @@ static void performWithdrawalEnd(Object* obj, Perk perk)
 
     perkRemoveEffect(obj, perk);
 
-    if (obj == gDude) {
+    if (obj == gDude || usesPersonalAddictions(obj)) {
         MessageListItem messageListItem;
         messageListItem.num = 3;
         if (messageListGetItem(&gItemsMessageList, &messageListItem)) {
-            presenter()->consoleMessage(messageListItem.text);
+            addictionMessage(obj, messageListItem.text);
         }
     }
 }
@@ -3582,11 +3756,27 @@ static int drugGetAddictionGvarByProtoId(const ProtoId& drugProtoId)
 // NOTE: Inlined.
 //
 // 0x47A5E8
-static void dudeSetAddiction(const ProtoId& drugProtoId)
+static void dudeSetAddiction(Object* actor, const ProtoId& drugProtoId)
 {
     int gvar = drugGetAddictionGvarByProtoId(drugProtoId);
+    if (usesPersonalAddictions(actor)) {
+        int bit = addictionBitForGvar(gvar);
+        if (bit != -1) {
+            playerAddictionBitSet(actor, bit, true);
+            refreshPlayerAddictedIndicator(actor);
+            syncHostAddictionGlobals();
+        }
+        return;
+    }
+
     if (gvar != -1) {
         gGameGlobalVars[gvar] = 1;
+        // SP still uses globals. Keep an already migrated character's saved
+        // identity current so returning to co-op cannot restore stale bits.
+        if (!serverDedicatedActive() && !clientViewerActive() && actor == gDude
+            && playerAddictionBitGet(actor, PLAYER_ADDICTION_BIT_KNOWN)) {
+            playerAddictionBitSet(actor, addictionBitForGvar(gvar), true);
+        }
     }
 
     dudeEnableState(DUDE_STATE_ADDICTED);
@@ -3595,14 +3785,28 @@ static void dudeSetAddiction(const ProtoId& drugProtoId)
 // NOTE: Inlined.
 //
 // 0x47A60C
-static void dudeClearAddiction(const ProtoId& drugProtoId)
+static void dudeClearAddiction(Object* actor, const ProtoId& drugProtoId)
 {
     int gvar = drugGetAddictionGvarByProtoId(drugProtoId);
-    if (gvar != -1) {
-        gGameGlobalVars[gvar] = 0;
+    if (usesPersonalAddictions(actor)) {
+        int bit = addictionBitForGvar(gvar);
+        if (bit != -1) {
+            playerAddictionBitSet(actor, bit, false);
+            refreshPlayerAddictedIndicator(actor);
+            syncHostAddictionGlobals();
+        }
+        return;
     }
 
-    if (!dudeIsAddicted(ProtoId::Empty())) {
+    if (gvar != -1) {
+        gGameGlobalVars[gvar] = 0;
+        if (!serverDedicatedActive() && !clientViewerActive() && actor == gDude
+            && playerAddictionBitGet(actor, PLAYER_ADDICTION_BIT_KNOWN)) {
+            playerAddictionBitSet(actor, addictionBitForGvar(gvar), false);
+        }
+    }
+
+    if (!dudeIsAddicted(actor, ProtoId::Empty())) {
         dudeDisableState(DUDE_STATE_ADDICTED);
     }
 }
@@ -3611,8 +3815,13 @@ static void dudeClearAddiction(const ProtoId& drugProtoId)
 // if [pid] is -1.
 //
 // 0x47A640
-static bool dudeIsAddicted(const ProtoId& drugProtoId)
+static bool dudeIsAddicted(Object* actor, const ProtoId& drugProtoId)
 {
+    if (usesPersonalAddictions(actor)) {
+        return !drugProtoId.valid() ? playerHasAnyAddiction(actor)
+                                    : itemIsAddictedByGvar(actor, drugGetAddictionGvarByProtoId(drugProtoId));
+    }
+
     for (int index = 0; index < ADDICTION_COUNT; index++) {
         DrugDescription* drugDescription = &(gDrugDescriptions[index]);
         if (!drugProtoId.valid() || drugProtoId == ProtoId(drugDescription->drugPid)) {

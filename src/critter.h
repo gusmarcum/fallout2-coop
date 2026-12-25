@@ -126,6 +126,17 @@ void dudeDisableState(DudeState state, Object* subject = nullptr);
 void dudeEnableState(DudeState state, Object* subject = nullptr);
 void dudeToggleState(DudeState state, Object* subject = nullptr);
 bool dudeHasState(DudeState state, Object* subject = nullptr);
+// Co-op: what a player is addicted to, one bit per addiction in the same word of the
+// player's own sheet, which is saved and streamed already. Alcohol has one bit for both
+// beer and booze. KNOWN says the others have been worked out for this player (item.cc,
+// itemInitializePlayerAddictions). The positions are in saves: do not move them.
+enum PlayerAddictionBit {
+    PLAYER_ADDICTION_BIT_FIRST = 16,
+    PLAYER_ADDICTION_BIT_LAST = 23,
+    PLAYER_ADDICTION_BIT_KNOWN = 24,
+};
+bool playerAddictionBitGet(Object* player, int bit);
+void playerAddictionBitSet(Object* player, int bit, bool on);
 int sneakEventProcess(Object* obj, void* data);
 int critterDisableSneak(Object* obj, void* data);
 // True iff `subject` (default gDude) is sneaking AND its last sneak roll held.

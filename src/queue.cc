@@ -509,6 +509,8 @@ int queueProcessEvents(EventType* interruption)
         *interruption = EVENT_TYPE_COUNT;
     }
 
+    // Legacy migration must still see the first expiring withdrawal event.
+    itemInitializePlayerAddictions();
     unsigned int time = gameTimeGetTime();
     sfall_gl_scr_execute_due_timers(time);
     // TODO: this is 0 or 1, but in some cases -1. Probably needs to be bool.

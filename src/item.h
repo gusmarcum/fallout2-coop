@@ -247,6 +247,15 @@ int explosionGetMaxTargets();
 void explosionSetMaxTargets(int maxTargets);
 bool itemIsHealing(const ProtoId& protoId);
 
+// Server-only legacy migration; call after ALL player sheets and queues load.
+void itemInitializePlayerAddictions();
+// Also reads replicated personal state on clients; legacy/SP falls back to gvars.
+bool itemIsAddictedByGvar(Object* actor, int gvar);
+// A script that reads or sets one of the addiction variables means the player it is
+// dealing with (gDude). False: not one of them, or not co-op; use the variable itself.
+bool itemScriptGetAddiction(int gvar, int* value);
+bool itemScriptSetAddiction(int gvar, int value);
+
 } // namespace fallout
 
 #endif /* ITEM_H */

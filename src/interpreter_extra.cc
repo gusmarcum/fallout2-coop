@@ -1316,8 +1316,12 @@ static void opGetGlobalVar(Program* program)
 
     if (gGameGlobalVarsLength != 0) {
         void* ptr = gameGetGlobalPointer(variable);
+        int addiction;
         if (ptr != nullptr) {
             programStackPushPointer(program, ptr);
+        } else if (itemScriptGetAddiction(variable, &addiction)) {
+            // Co-op: the addiction of the player this script is dealing with.
+            programStackPushInteger(program, addiction);
         } else {
             programStackPushInteger(program, gameGetGlobalVar(variable));
         }
@@ -1354,7 +1358,10 @@ static void opSetGlobalVar(Program* program)
         } else {
             int newValue = scriptHooks_SetGlobalVar(variable, value.integerValue);
             gameSetGlobalPointer(variable, nullptr);
-            gameSetGlobalVar(variable, newValue);
+            // Co-op: a doctor who cures an addiction cures the player in front of them.
+            if (!itemScriptSetAddiction(variable, newValue)) {
+                gameSetGlobalVar(variable, newValue);
+            }
         }
     } else {
         scriptError("\nScript Error: %s: op_set_global_var: no global vars found!", program->name);

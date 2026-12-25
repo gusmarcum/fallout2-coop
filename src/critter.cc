@@ -1435,6 +1435,28 @@ static Proto* dudeStateProto(Object* subject)
     return proto;
 }
 
+bool playerAddictionBitGet(Object* player, int bit)
+{
+    Proto* proto = dudeStateProto(player);
+    return proto != nullptr && bit >= PLAYER_ADDICTION_BIT_FIRST && bit <= PLAYER_ADDICTION_BIT_KNOWN
+        && (static_cast<int>(proto->critter.data.flags) & (1 << bit)) != 0;
+}
+
+void playerAddictionBitSet(Object* player, int bit, bool on)
+{
+    if (playerAddictionBitGet(player, bit) == on) {
+        return;
+    }
+    Proto* proto = dudeStateProto(player);
+    if (proto == nullptr || bit < PLAYER_ADDICTION_BIT_FIRST || bit > PLAYER_ADDICTION_BIT_KNOWN) {
+        return;
+    }
+    int flags = static_cast<int>(proto->critter.data.flags);
+    flags = on ? (flags | (1 << bit)) : (flags & ~(1 << bit));
+    proto->critter.data.flags = static_cast<CritterFlags>(flags);
+    playerSheetMarkDirty(player != nullptr ? player : gDude);
+}
+
 // 0x42E220 pc_flag_off
 void dudeDisableState(DudeState state, Object* subject)
 {

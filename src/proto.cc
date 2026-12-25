@@ -464,6 +464,12 @@ void protoPlayerActorSheetSeedSlot(int slot)
     CritterProto* sheet = &(gPlayerActorProtos[slot - 1]);
     memcpy(sheet, &gDudeProto, sizeof(*sheet));
     sheet->pid = playerActorSheetPid(slot);
+    // A newly spawned player must not inherit the host's addiction identity.
+    int flags = static_cast<int>(sheet->data.flags) & ~static_cast<int>(CRITTER_DUDE_ADDICTED);
+    for (int bit = PLAYER_ADDICTION_BIT_FIRST; bit <= PLAYER_ADDICTION_BIT_KNOWN; bit++) {
+        flags &= ~(1 << bit);
+    }
+    sheet->data.flags = static_cast<CritterFlags>(flags);
 }
 
 // The SHEET half of a player actor's proto row: skills + base/bonus SPECIAL,
