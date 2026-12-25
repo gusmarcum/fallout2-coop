@@ -48,6 +48,7 @@
 #include "debug.h" // _debug_register_log: F2_SERVER_DEBUG_LOG // gameMovieSetServerPump — the movie barrier
 #include "server_boot.h"
 #include "server_control.h"
+#include "server_exit.h"
 #include "server_loop.h"
 #include "server_net.h"
 #include "state_dump.h"
@@ -286,6 +287,8 @@ int main(int argc, char** argv)
         // wraps after ~6.8 years, at full speed in ~12 days — a paced live server
         // is fine, and the nearer wall is the never-recycled object-id budget
         // ([[object-id-budget-long-session]]), not this.
+        serverExitInit();
+
         const char* ticksValue = getenv("F2_SERVER_TICKS");
         int ticks = ticksValue != nullptr ? atoi(ticksValue) : 0;
         const bool unlimitedTicks = ticks <= 0;

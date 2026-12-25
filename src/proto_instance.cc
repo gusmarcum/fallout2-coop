@@ -35,6 +35,7 @@
 #include "palette.h"
 #include "party_member.h"
 #include "perk.h"
+#include "platform_compat.h"
 #include "pres_record.h" // presRecord* — record the door slide as a presentation sequence
 #include "presenter.h"
 #include "proto.h"
@@ -1630,6 +1631,32 @@ int checkSceneryUseActionPointCost(Object* obj, Object* _)
     return -1;
 }
 
+// The cave under Modoc's outhouse, in the Restoration Project. When the methane goes off
+// with the party inside, that mod's rocks set GVAR_MODOC_SHITTY_DEATH and the ladder's
+// script refuses every use while it is set (the original's rocks never set it). Alone,
+// nobody is left to climb it. In co-op the dead can be revived, and they were stuck down
+// there for good (GitHub issue 45). So once the last blast is over (no timer left on any
+// of the rocks), the ladder works again.
+static void modocCaveReopenLadder(Object* target)
+{
+    constexpr int kModocCaveLadderPid = 0x0200008B;
+    constexpr int kModocCaveRocksPid = 0x02000051;
+
+    if (!serverLoopActive() || target->pid != kModocCaveLadderPid
+        || compat_strnicmp(gMapHeader.name, "MODSHIT", 7) != 0
+        || gameGetGlobalVar(GVAR_MODOC_SHITTY_DEATH) == 0) {
+        return;
+    }
+
+    for (Object* obj = objectFindFirstAtElevation(target->elevation); obj != nullptr; obj = objectFindNextAtElevation()) {
+        if (obj->pid == kModocCaveRocksPid && queueHasEvent(obj, EVENT_TYPE_SCRIPT)) {
+            return;
+        }
+    }
+
+    gameSetGlobalVar(GVAR_MODOC_SHITTY_DEATH, 0);
+}
+
 // 0x49C740
 int objectUse(Object* user, Object* targetObj)
 {
@@ -1654,6 +1681,8 @@ int objectUse(Object* user, Object* targetObj)
     }
 
     bool scriptOverrides = false;
+
+    modocCaveReopenLadder(targetObj);
 
     if (targetObj->sid != -1) {
         int scriptProcResult = scriptExecProcWithObjects(targetObj->sid, user, targetObj, SCRIPT_PROC_USE);

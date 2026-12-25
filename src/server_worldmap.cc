@@ -205,10 +205,10 @@ int worldmapServerDriver()
 
     // The car-placement scripts must not think the car is still sitting on the map we
     // just left, or they decline to place it (and its trunk) on the next one — see
-    // wmCarClearPlacedTile. sfall's hook point is wmInterfaceInit; on a dedicated
+    // wmCarReleasePlacedTile. sfall's hook point is wmInterfaceInit; on a dedicated
     // server that UI is on another machine, so the equivalent is here, where the
     // authoritative worldmap session begins.
-    wmCarClearPlacedTile();
+    wmCarReleasePlacedTile();
 
     wmMatchWorldPosToArea(wmGenData.worldPosX, wmGenData.worldPosY, &(wmGenData.currentAreaId));
 

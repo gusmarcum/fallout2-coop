@@ -116,6 +116,7 @@
 #include "proto_instance.h"
 #include "scripts.h" // scriptsExecSpatialProc — per-tile trap/trigger procs
 #include "server_anim.h"
+#include "server_exit.h" // serverExitWaiting — stop on the exit while the others are asked
 #include "server_loop.h"
 #include "server_players.h" // ServerActorScope / playerActorSlotOf — edge-grid transitions for extras
 #include "sim_clock.h"
@@ -445,7 +446,7 @@ static bool serverAnimStepOnce(Object* owner, Rotation rotation, int durMs, bool
     // a world that is already condemned — and could trip a SECOND transition on
     // the way. Stop short; vanilla gets this for free by only ever stepping once
     // per frame.
-    if (mapTransitionPending()) {
+    if (mapTransitionPending() || serverExitWaiting(owner)) {
         return false;
     }
 

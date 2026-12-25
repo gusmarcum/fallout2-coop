@@ -6,7 +6,7 @@ client must run the same version.
 
 ## v2.0.1 (2026-12-24)
 
-Pull requests from [szokevarangy](https://github.com/szokevarangy), written for v1.4.3 and
+Most of this is pull requests from [szokevarangy](https://github.com/szokevarangy), written for v1.4.3 and
 brought over to the new engine. Saves from v1.4.2, v1.4.3 and v2.0.0 load unchanged.
 
 ### Changed
@@ -17,9 +17,27 @@ brought over to the new engine. Saves from v1.4.2, v1.4.3 and v2.0.0 load unchan
 - **Preferences shows the difficulty of the server you are on ([#78](https://github.com/gusmarcum/fallout2-coop/pull/78)).** The two
   difficulty knobs showed your own setting, which does nothing in co-op. They show the
   server's now and do not turn. Your own setting is left alone.
+- **The host can have everybody asked before the party leaves a map ([#19](https://github.com/gusmarcum/fallout2-coop/issues/19)).** Any
+  player who steps on an exit takes the whole party along. With `F2_SERVER_ASK_EXIT=1` (a
+  line in `start-server.cmd`, off by default) the others get an "Are you ready to go?" box
+  first. One "no" and the party stays. No answer in 20 seconds counts as yes, so somebody
+  who is away can not hold everybody up. In a fight nobody is asked.
 
 ### Fixed
 
+- **The car stays where you parked it in New Reno ([#52](https://github.com/gusmarcum/fallout2-coop/issues/52)).** It followed the party
+  from one district to the next, even on foot. As in the original, it now stands in the
+  district you left it in.
+- **The Alt key lights up lockers, desks, fridges and shelves ([#35](https://github.com/gusmarcum/fallout2-coop/issues/35)).** 109 of the
+  115 kinds of container were skipped, because the original game marks them as "do not
+  light up under the mouse".
+- **Restoration Project: the cave under Modoc's outhouse lets a revived player out again
+  ([#45](https://github.com/gusmarcum/fallout2-coop/issues/45)).** That mod shuts the ladder once the methane goes off with
+  somebody inside, so a player who was revived down there was stuck. The charge itself works
+  as in the original: light it by the rocks and climb out before it goes off.
+- **A yes/no box no longer stops the game behind it.** While the question "wants to barter
+  with you" was up, that player's game stood still, and when the invitation ran out the box
+  stayed until somebody clicked it.
 - **An addiction belongs to the player who has it ([#93](https://github.com/gusmarcum/fallout2-coop/pull/93), [#92](https://github.com/gusmarcum/fallout2-coop/pull/92)).** When the
   second player got addicted, the game took the host for addicted as well, and curing one
   cured the other on paper. It is each player's own now, also for a mod's scripts, on the

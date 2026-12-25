@@ -1559,9 +1559,11 @@ int objectSetLocation(Object* obj, int tile, MapElevation elevation, Rect* rect)
                         transition.tile = data->misc.tile;
                         transition.elevation = data->misc.elevation;
                         transition.rotation = data->misc.rotation;
-                        mapSetTransition(&transition);
+                        if (!mapExitGateHolds(&transition, gDude)) {
+                            mapSetTransition(&transition);
 
-                        wmMapMarkMapEntranceState(transition.map, transition.elevation, 1);
+                            wmMapMarkMapEntranceState(transition.map, transition.elevation, 1);
+                        }
                     }
                 }
             }

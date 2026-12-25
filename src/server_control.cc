@@ -54,6 +54,7 @@
 #include "server_anim.h" // serverAnimWalkInFlightFor
 #include "player_create.h" // PlayerCreateSpec / playerCreateApply — stage-2 creation
 #include "server_boot.h" // serverSpawnPlayerActor / playerActorSeedSheetFromHost
+#include "server_exit.h" // "are you ready?" before the party leaves a map
 #include "server_loop.h" // serverEmitPlayerRoster / serverSetSlotSessionQuery
 #include "server_players.h" // the player-actor registry + ServerActorScope
 #include "server_trade.h" // player-to-player trade: TALK on a player proposes one
@@ -1534,6 +1535,7 @@ void serverControlBeginDrain(const std::function<bool(int)>& liveSession)
     // main-phase beat AND inside every modal pump, so a conversation or a cutscene
     // that starts under an open trade ends it promptly (server_trade.h).
     serverTradeTick();
+    serverExitTick();
 
     // Sweep inventory sessions that are no longer legitimate, and tell the viewer
     // to close the screen when one dies under it. Done here, once a beat, rather
@@ -2743,11 +2745,11 @@ void serverControlLine(int sessionId, const char* line)
 
     if (strcmp(verb, "answer") == 0) {
         // `answer <promptId> <0|1>` — the player's choice in an addressed yes/no
-        // box (presenter.h promptAsk). Only the trade asks questions today; a
+        // box (presenter.h promptAsk): the trade's, or the one before leaving a map; a
         // stale or foreign id is simply dropped, which is also what a second
         // answer to the same box gets.
         bool yes = n >= 3 && arg2 != 0;
-        if (!serverTradeAnswer(actor, arg, yes)) {
+        if (!serverTradeAnswer(actor, arg, yes) && !serverExitAnswer(actor, arg, yes)) {
             fprintf(stderr, "f2_server: control answer id=%d dropped (no such prompt for session %d)\n",
                 arg, sessionId);
         }

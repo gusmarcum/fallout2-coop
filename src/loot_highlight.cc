@@ -37,7 +37,15 @@ static OutlineType lootHighlightType(Object* obj)
         return OUTLINE_TYPE_NONE;
     }
 
-    if ((obj->flags & (OBJECT_HIDDEN | OBJECT_NO_HIGHLIGHT)) != 0) {
+    if ((obj->flags & OBJECT_HIDDEN) != 0) {
+        return OUTLINE_TYPE_NONE;
+    }
+
+    // OBJECT_NO_HIGHLIGHT keeps the MOUSE hover outline off furniture, and the game data
+    // sets it on 109 of the 115 container protos (lockers, desks, fridges, shelves). This
+    // overlay exists to point those out, so it only honours the flag for everything else.
+    if ((obj->flags & OBJECT_NO_HIGHLIGHT) != 0
+        && !(objectTypeFromFid(obj->fid) == OBJ_TYPE_ITEM && itemGetType(obj) == ITEM_TYPE_CONTAINER)) {
         return OUTLINE_TYPE_NONE;
     }
 
@@ -72,6 +80,20 @@ static OutlineType lootHighlightType(Object* obj)
     }
 }
 
+// objectSetOutline refuses anything carrying OBJECT_NO_HIGHLIGHT. lootHighlightType has
+// already decided this object belongs in the overlay, so lift the flag for the call only.
+static bool lootHighlightClaim(Object* obj, OutlineType type)
+{
+    const auto noHighlight = obj->flags & OBJECT_NO_HIGHLIGHT;
+    obj->flags &= ~OBJECT_NO_HIGHLIGHT;
+    const bool claimed = objectSetOutline(obj, type, nullptr) == 0;
+    obj->flags |= noHighlight;
+    if (claimed) {
+        objectEnableOutline(obj, nullptr);
+    }
+    return claimed;
+}
+
 // Walks the current elevation once and reconciles the outline set to `wantOn`:
 // sets OUTLINE_TYPE_LOOT on lootables that carry no outline, clears the outlines
 // we own from anything no longer wanted. Only ever touches OUTLINE_TYPE_LOOT, so
@@ -93,16 +115,13 @@ static bool lootHighlightSync(bool wantOn)
                 // Fresh object: claim it. objectSetOutline refuses if any outline
                 // is already present (e.g. a hover/combat outline) — leave those
                 // to their owners.
-                if (objectSetOutline(obj, want, nullptr) == 0) {
-                    objectEnableOutline(obj, nullptr);
+                if (lootHighlightClaim(obj, want)) {
                     changed = true;
                 }
             } else if (mine && cur != want) {
                 // Ours, but its category changed — recolor it.
                 objectClearOutline(obj, nullptr);
-                if (objectSetOutline(obj, want, nullptr) == 0) {
-                    objectEnableOutline(obj, nullptr);
-                }
+                lootHighlightClaim(obj, want);
                 changed = true;
             }
         } else if (mine) {

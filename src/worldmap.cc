@@ -5719,6 +5719,36 @@ void wmCarClearPlacedTile()
     gameSetGlobalVar(GVAR_CAR_PLACED_TILE, -1);
 }
 
+static Object* wmCarOnCurrentMap()
+{
+    for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
+        for (Object* obj = objectFindFirstAtElevation(static_cast<MapElevation>(elevation)); obj != nullptr; obj = objectFindNextAtElevation()) {
+            if (ProtoId(obj) == SceneryProtoTypeId::Car) {
+                return obj;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// sfall clears the tile on EVERY trip, and in a town with several districts that moves a
+// parked car: Create_Car places it wherever the tile is unset, so after a walk from
+// Virgin Street to Commercial Row it stood in Commercial Row (GitHub issue 52). Vanilla
+// keeps the tile, and the car stays on the one map whose spot it is.
+//
+// What sfall's fix is really for is a car left on a map that is not kept (a random
+// encounter, a stop in the wasteland): its tile then points at nothing, and no later map
+// places the car. So: clear it when the party drives off, or when the car is on such a map.
+void wmCarReleasePlacedTile()
+{
+    if (clientViewerActive()) {
+        return;
+    }
+    if (wmGenData.isInCar || (!wmMapIsSaveable() && wmCarOnCurrentMap() != nullptr)) {
+        wmCarClearPlacedTile();
+    }
+}
+
 // A trip that lands nowhere returns the party to the map it left WITHOUT re-entering
 // it, so no town script's Create_Car re-pins the gvar that the car's use_p_proc and
 // wmCarClearPlacedTile both cleared. The car's own map_enter_p_proc (zsdrvcar)
@@ -5732,13 +5762,8 @@ void wmCarRepinPlacedTile()
         return;
     }
 
-    for (int elevation = 0; elevation < ELEVATION_COUNT; elevation++) {
-        for (Object* obj = objectFindFirstAtElevation(static_cast<MapElevation>(elevation)); obj != nullptr; obj = objectFindNextAtElevation()) {
-            if (ProtoId(obj) == SceneryProtoTypeId::Car) {
-                gameSetGlobalVar(GVAR_CAR_PLACED_TILE, obj->tile);
-                return;
-            }
-        }
+    if (Object* car = wmCarOnCurrentMap()) {
+        gameSetGlobalVar(GVAR_CAR_PLACED_TILE, car->tile);
     }
 }
 

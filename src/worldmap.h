@@ -446,6 +446,9 @@ void wmCarParkAtMapArea(Map mapIdx);
 // placement scripts do not skip placing the car on the next map. Call from every
 // worldmap entry; no-ops on a viewer (it does not own gvars).
 void wmCarClearPlacedTile();
+// The same, for a trip that may have started on foot: a car parked in a town keeps its
+// spot, as in vanilla. Call while the map being left is still loaded.
+void wmCarReleasePlacedTile();
 // The inverse, for a worldmap session that lands nowhere: point the gvar back at the
 // car still standing on the current map. No-ops on a viewer.
 void wmCarRepinPlacedTile();

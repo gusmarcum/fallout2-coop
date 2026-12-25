@@ -145,6 +145,12 @@ void _map_fix_critter_combat_data();
 void mapSetViewerLoad(bool viewerLoad);
 int mapGetLoadedAreaId();
 int mapSetTransition(MapTransition* transition);
+// An exit grid `actor` stepped on: latch the trip and mark the entrance known.
+void mapTakeExit(MapTransition* transition, Object* actor);
+// Asked first, when set (server_exit.cc). True = hold the trip; the gate takes it later.
+using MapExitGate = bool (*)(const MapTransition* transition, Object* actor);
+void mapSetExitGate(MapExitGate gate);
+bool mapExitGateHolds(const MapTransition* transition, Object* actor);
 // Same transition latch with an explicit player initiator. Elevator requests are
 // drained after their ServerActorScope has ended, so they must carry the rider here.
 int mapSetTransitionForActor(MapTransition* transition, Object* actor);

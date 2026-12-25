@@ -167,6 +167,10 @@ of what it draws (F2_VIEWER_SHOT_EVERY) and what the server receives from it.
   nightmap2  Issue 37 with the real client in the second seat. Both nightmap proofs end
          with the player leaving and joining again at midnight.
 
+  invitebox  Another player asks for a trade, and nobody answers. After thirty seconds the
+         server takes the question back, and the box has to go away by itself. Up to
+         v2.0.0 it stayed, and the player's world stood still behind it.
+
   bonusdots  GitHub issue 58. The player has the Bonus Move perk and a raider walks up
          from twelve hexes away. In each of the player's turns two of the action point
          lights must be yellow (they never were).
@@ -183,7 +187,7 @@ folder's save slots and working maps before it starts. Needs Pillow for hp, invh
 
 usage: python -u client_screen_proof.py <firstjoin|heldturn|hp|chat|sheet|invhp|clock|hands|fidget|cancelui|
                                          createui|npcloot|corpseloot|lvlup|dialogdots|stealgear|musicline|lookclick|earlyspace|reloads|hpcount|armorview|nightmap|
-                                         tradeunload|acturn|syncwalk|auditwatch|syncwalk2|doorsync|doorsync2|fightprobe|corpsesync|corpsesync2|oldsave|nightmap2|hpcount2|combatheal|bonusdots|tradescroll>
+                                         tradeunload|acturn|syncwalk|auditwatch|syncwalk2|doorsync|doorsync2|fightprobe|corpsesync|corpsesync2|oldsave|nightmap2|hpcount2|combatheal|bonusdots|invitebox|tradescroll>
                                         <f2_server.exe> <fallout2-ce.exe> <game dir> <net port>
                                         <cmd port> [--expect-defect] [--keep <dir>]
 """
@@ -3369,6 +3373,24 @@ def prove_bonusdots():
           "lights (g green, y yellow, r red, . dark): %s" % " ".join(settled))
 
 
+def prove_invitebox():
+    global game
+    host = Host()
+    time.sleep(2.5)
+    host.send("login Tester", 2.0)
+    game = join({})
+    time.sleep(12)
+    host.send("talk %d" % slot_net(1), 38.0)  # an invitation lasts thirty seconds
+    alive = leave(game)
+    game = None
+    debug, log_text = client_debug_log(), logtext()
+    check("the box with the invitation came up on the second player's screen",
+          alive and re.search(r"yes/no box \d+ OPEN: Tester wants to barter", debug) is not None)
+    check("nobody answered, and the server took the invitation back", "dropped (no answer)" in log_text)
+    fixed("the box went away by itself",
+          re.search(r"yes/no box \d+ CLOSED rc=-?\d+ \(dismissed by the server\)", debug) is not None)
+
+
 for path in glob.glob(os.path.join(gamedir, "data", "SAVEGAME", "SLOT*")):
     shutil.rmtree(path, ignore_errors=True)
 for path in glob.glob(os.path.join(gamedir, "data", "MAPS", "*.SAV")):
@@ -3467,6 +3489,8 @@ try:
         prove_hpcount2()
     elif what == "combatheal":
         prove_combatheal()
+    elif what == "invitebox":
+        prove_invitebox()
     elif what == "bonusdots":
         prove_bonusdots()
     else:

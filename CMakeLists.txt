@@ -741,6 +741,8 @@ if(NOT ANDROID AND NOT IOS AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
         # beating), talked to through the barter verbs so the viewer's vanilla
         # trade screen serves it unchanged.
         "src/server_trade.cc"
+        # "Are you ready?" before the party leaves a map (F2_SERVER_ASK_EXIT).
+        "src/server_exit.cc"
         # The dedicated server's dialog ScriptRequestHandler (dialogEnter ->
         # gameDialogEnter); makes SCRIPT_REQUEST_DIALOG reach the engine below.
         "src/script_request_handler_server.cc"

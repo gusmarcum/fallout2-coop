@@ -1365,6 +1365,24 @@ int mapSetTransitionForActor(MapTransition* transition, Object* actor)
     return mapSetTransitionImpl(transition, actor);
 }
 
+static MapExitGate gMapExitGate = nullptr;
+
+void mapSetExitGate(MapExitGate gate)
+{
+    gMapExitGate = gate;
+}
+
+bool mapExitGateHolds(const MapTransition* transition, Object* actor)
+{
+    return gMapExitGate != nullptr && !gMapTransitionSuppressed && gMapExitGate(transition, actor);
+}
+
+void mapTakeExit(MapTransition* transition, Object* actor)
+{
+    mapSetTransitionForActor(transition, actor);
+    wmMapMarkMapEntranceState(transition->map, transition->elevation, 1);
+}
+
 unsigned int mapTransitionXpAudienceMask()
 {
     return gMapActiveTransitionXpAudienceMask;

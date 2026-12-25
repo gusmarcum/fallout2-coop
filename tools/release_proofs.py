@@ -54,11 +54,12 @@ SCREEN = ["firstjoin", "heldturn", "hp", "chat", "sheet", "invhp", "clock", "han
           "createui", "npcloot", "corpseloot", "lvlup", "dialogdots", "stealgear", "musicline", "lookclick", "earlyspace", "reloads", "tradescroll",
           "hpcount", "armorview", "nightmap", "tradeunload", "acturn",
           "syncwalk", "syncwalk2", "doorsync", "doorsync2", "corpsesync", "corpsesync2", "oldsave",
-          "nightmap2", "hpcount2", "combatheal", "bonusdots"]
+          "nightmap2", "hpcount2", "combatheal", "bonusdots", "invitebox"]
 WIRE = ["timer", "templexp", "rest", "cancel", "create", "reach", "retry", "lvlsfx", "ownline",
         "joinfreeze", "entryring", "sneakrun", "hostplace", "companions", "dogs", "rocks", "orders",
         "armoroff", "bess", "bunload", "gestures", "pronekill", "trap", "orderspages", "healcap",
-        "deadentry", "vaultsuit", "horrigan", "cartracks", "rotkeys", "drugtravel"]
+        "deadentry", "vaultsuit", "horrigan", "cartracks", "rotkeys", "drugtravel",
+        "renocar", "renotheft", "caveladder", "cavestuck", "askexit", "exitplain"]
 
 runs = []
 for mode in SCREEN:

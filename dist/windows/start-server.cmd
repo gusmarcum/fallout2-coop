@@ -21,6 +21,9 @@ rem  Admin console: off. It has no password and listens on every network, so
 rem  anyone who can reach its port controls the world. To use it yourself,
 rem  remove "rem" from the next line, and never forward that port.
 rem set "F2_SERVER_CMD=9301"
+rem  Ask everybody "are you ready?" before one player's step on an exit takes the
+rem  whole party along: 1 = ask, 0 = just go. No answer in 20 seconds means yes.
+set "F2_SERVER_ASK_EXIT=0"
 rem ---------------------------------------------------------------------------
 
 cd /d "%~dp0"

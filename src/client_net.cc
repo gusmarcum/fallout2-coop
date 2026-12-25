@@ -6320,13 +6320,24 @@ static void showPendingYesNoPrompt()
 
     gPromptActiveId = promptId;
     gPromptClosedByServer = false;
+    clientViewerTakeForcedScreenClose(); // forget one left over from an earlier screen
     keyboardReset();
     inputEventQueueReset();
     debugPrint("client-viewer: yes/no box %d OPEN: %s\n", promptId, title.c_str());
-    int rc = showDialogBox(title.c_str(), bodyPtrs, lineCount, 169, 116,
-        _colorTable[32328], nullptr, _colorTable[32328],
-        DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons);
-    bool moot = gPromptClosedByServer;
+    int rc;
+    {
+        // The box is a screen like the quit confirmation, and has to say so. Over the
+        // plain map no mode was set, the service ticker took that for "the main loop
+        // pumps the wire", and the main loop was waiting inside this box: the player's
+        // world stood still, and the server's "never mind" (a trade invitation that ran
+        // out, a trip the others agreed on) could not arrive to close it.
+        ScopedGameMode gm(GameMode::kQuitConfirmation);
+        rc = showDialogBox(title.c_str(), bodyPtrs, lineCount, 169, 116,
+            _colorTable[32328], nullptr, _colorTable[32328],
+            DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons);
+    }
+    // A forced close (a new map is waiting, the party died) is no answer either.
+    bool moot = clientViewerTakeForcedScreenClose() || gPromptClosedByServer;
     gPromptActiveId = 0;
     gPromptClosedByServer = false;
     debugPrint("client-viewer: yes/no box %d CLOSED rc=%d%s\n", promptId, rc, moot ? " (dismissed by the server)" : "");

@@ -114,6 +114,19 @@ so no game window is needed.
             another map: the drug must go on working there and wear off in its time (it
             ended for everybody but the host the moment the party left).
 
+  renocar   issue 52. The car parked in Virgin Street must not be in Commercial Row when
+            the party walks there, and must still be in Virgin Street afterwards.
+
+  renotheft  the theft that belongs to it: the first car left there is stolen and stands
+            in the chop shop.
+
+  caveladder, cavestuck  issue 45. Lighting the charge under Modoc's outhouse and climbing
+            out clears the rocks; a player revived after the blast can climb out (run it
+            with the Restoration Project's files to see the old fault).
+
+  askexit, exitplain  issue 19. With F2_SERVER_ASK_EXIT=1 the others are asked before a
+            step on an exit takes the party along; without it nothing has changed.
+
   trap      issue 55. The host walks onto the first spear trap of the Temple of Trials.
             Its script asks for the walker's dodge (or flinch) once for every hex the
             spear flies; the players must be sent it once, as the real engine plays it
@@ -124,7 +137,7 @@ so no game window is needed.
 Nothing here touches a live world: point it at a sandbox. Each mode empties the sandbox's
 save slots and working maps first.
 
-usage: python -u issue_wire_proof.py <timer|templexp|rest|cancel|create|reach|retry|lvlsfx|ownline|joinfreeze|entryring|sneakrun|hostplace|companions|dogs|rocks|armoroff|bess|bunload|gestures|pronekill|orders|trap|orderspages|healcap|deadentry|vaultsuit|horrigan|cartracks|rotkeys|drugtravel|all> <f2_server.exe>
+usage: python -u issue_wire_proof.py <timer|templexp|rest|cancel|create|reach|retry|lvlsfx|ownline|joinfreeze|entryring|sneakrun|hostplace|companions|dogs|rocks|armoroff|bess|bunload|gestures|pronekill|orders|trap|orderspages|healcap|deadentry|vaultsuit|horrigan|cartracks|rotkeys|drugtravel|renocar|renotheft|caveladder|cavestuck|askexit|exitplain|all> <f2_server.exe>
                                      <game dir> <net port> <cmd port> [--expect-defect]
                                      [--no-crouch-check]
 """
@@ -280,7 +293,7 @@ def wipe_sandbox():
         os.remove(path)
 
 
-def boot(mapname, load_slot=None):
+def boot(mapname, load_slot=None, extra=None):
     """Start the server on a map, or (load_slot) on a save made earlier in the same proof:
     the sandbox is then left as it is and the log is appended to."""
     global srv, log
@@ -293,6 +306,7 @@ def boot(mapname, load_slot=None):
     env.update({"F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
                 "F2_SERVER_PACE_MS": "100", "F2_AUTOSAVE_SECS": "0", "F2_SERVER_KEEPALIVE": "1",
                 "F2_TRACE_EVENTS": "1"})
+    env.update(extra or {})
     if load_slot is None:
         env["F2_SERVER_MAP"] = mapname
     else:
@@ -1308,7 +1322,7 @@ def prove_dogs():
 
 MODSHIT, MODMAIN = 22, 18
 SHITTER_ROCKS_PID, SHITTER_ROCKS_TILE = 0x02000051, 19298
-GVAR_MODOC_SHITTY_DEATH = 297
+GVAR_MODOC_CAVE_ROCKS = 297
 
 
 def rocks_standing_after_last_load(client):
@@ -1362,14 +1376,14 @@ def prove_rocks():
     host.send("useitem_armexplosive %d 60" % DYNAMITE, 1.0)
     if charge:
         host.send("invdrop %s 1" % charge[0], 1.0)
-    flag_before = admin("gvar %d" % GVAR_MODOC_SHITTY_DEATH, 0.2)
+    flag_before = admin("gvar %d" % GVAR_MODOC_CAVE_ROCKS, 0.2)
     check("the host stands by the rocks under the outhouse with an armed stick of dynamite on the ground",
           before and bool(charge) and "control invdrop pid=" in logtext() and flag_before.endswith("= 0"),
           "rocks in the snapshot %s; charge net %s; %s" % (before, charge[:1], flag_before))
     mark = len(logtext())
     admin("entermap %d" % MODMAIN, 8.0)
     blown = re.findall(r"\[explode\] center tile=(\d+)", logtext()[mark:])
-    flag_after = admin("gvar %d" % GVAR_MODOC_SHITTY_DEATH, 0.2)
+    flag_after = admin("gvar %d" % GVAR_MODOC_CAVE_ROCKS, 0.2)
     check("leaving the map set the charge off beside the rocks, and the quest flag is set",
           len(blown) >= 1 and not flag_after.endswith("= 0"), "blasts at %s; %s" % (blown[:3], flag_after))
     admin("entermap %d" % MODSHIT, 8.0)
@@ -2442,6 +2456,259 @@ def prove_drugtravel():
     shutdown()
 
 
+NEWR3, MODINN = 56, 19
+CAR_PID = 0x020003F1
+CHOP_SHOP, CHOP_SHOP_CAR_TILE = 58, 18699
+GVAR_PLAYER_GOT_CAR = 18
+GVAR_CAR_PLACED_TILE = 633
+NEW_RENO_AREA = 7
+LADDER_PID = 0x0200008B
+EVENT_PROMPT_ASK, EVENT_PROMPT_CLOSE = 63, 64
+EXIT_GRID_PIDS = range(0x05000010, 0x05000018)
+
+
+def car_here(client):
+    return [tile for _net, pid, tile, _elev, _fid in snapshot_rows(client) if pid == CAR_PID]
+
+
+def maps_entered(mark=0):
+    return [int(n) for n in re.findall(r"\[wmsrv\] entered map=(\d+)", logtext()[mark:])]
+
+
+def travel(host, order):
+    """Open the world map on foot, give one order there and wait for the map it leads to."""
+    mark = len(logtext())
+    admin("entermap 0", 0.5)
+    wait_for_log("[wmsrv] driver enter", mark, 20)
+    time.sleep(1.0)
+    mark = len(logtext())
+    host.send(order, 0.5)
+    wait_for_log("[wmsrv] entered map=", mark, 30)
+    time.sleep(4.0)
+    return maps_entered(mark)
+
+
+def wait_for_log(text, mark, seconds):
+    until = time.time() + seconds
+    while time.time() < until:
+        if text in logtext()[mark:]:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def prove_renocar():
+    # Issue 52: "Enter New Reno with a car and leave it at Virgin Street. Then go to
+    # Commercial Row on foot. Expected: car stays at Virgin Street. Actual: car is parked
+    # near New Reno arms in Commercial Row."
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("gvar %d 1" % GVAR_PLAYER_GOT_CAR, 0.3)
+    admin("fixcar park %d" % NEW_RENO_AREA, 0.5)
+    admin("entermap %d" % NEWR3, 7.0)  # seen once, so the town map offers it
+    admin("gvar %d -1" % GVAR_CAR_PLACED_TILE, 0.3)
+    # The first car left in Virgin Street is stolen, by the game's own story. Here that is
+    # over and the car has been won back (3); the theft has its turn at the end.
+    admin("gvar %d 3" % GVAR_NEW_RENO_STOLEN_CAR, 0.3)
+    admin("entermap %d" % NEWR1, 7.0)
+    parked = car_here(host)
+    check("the car is parked in Virgin Street", parked == [CAR_SPOT_TILE], "car at %s" % parked)
+    maps = travel(host, "wmenter 2")  # on foot, out to the world map and into Commercial Row
+    there = car_here(host)
+    fixed("on foot in Commercial Row the car is not there", maps[-1:] == [NEWR3] and not there,
+          "maps entered %s, car at %s; %s" % (maps, there, admin("gvar %d" % GVAR_CAR_PLACED_TILE, 0.2)))
+    maps = travel(host, "wmenter 0")
+    back = car_here(host)
+    fixed("back in Virgin Street it stands where it was parked", maps[-1:] == [NEWR1] and back == [CAR_SPOT_TILE],
+          "maps entered %s, car at %s" % (maps, back))
+    # A trip in the car, with a stop in the open country (or whatever stops it on the way):
+    # it must still come home with the party.
+    nets = [net for net, pid, _t, _e, _f in snapshot_rows(host) if pid == CAR_PID]
+    mark = len(logtext())
+    if nets:
+        host.send("use %d" % nets[0], 0.5)
+    wait_for_log("[wmsrv] driver enter", mark, 40)
+    time.sleep(4.0)
+    drove = "inCar=1" in logtext()[mark:]
+    mark = len(logtext())
+    host.send("wmmove 860 880", 7.0)
+    until = time.time() + 20
+    while time.time() < until and not maps_entered(mark):
+        host.send("encaccept", 0.5)
+        host.send("wmenter", 1.5)
+    out = maps_entered(mark)
+    time.sleep(3.0)
+    mark = len(logtext())
+    admin("entermap 0", 5.0)
+    host.send("wmmove 923 922", 4.0)
+    until = time.time() + 25
+    while time.time() < until and not maps_entered(mark):
+        host.send("encdecline", 0.5)
+        host.send("wmenter", 1.5)
+    time.sleep(3.0)
+    home = maps_entered(mark)
+    check("after a trip in the car it is parked in Virgin Street again",
+          drove and out and out[-1] != NEWR1 and home[-1:] == [NEWR1] and car_here(host) == [CAR_SPOT_TILE],
+          "drove off: %s; stopped on map %s, came home to %s; car at %s" % (drove, out, home, car_here(host)))
+    shutdown()
+
+
+def prove_renotheft():
+    # The story the parked car belongs to: the first one left in Virgin Street is stolen
+    # while the party is away, and stands in the chop shop until they get it back.
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("gvar %d 1" % GVAR_PLAYER_GOT_CAR, 0.3)
+    admin("fixcar park %d" % NEW_RENO_AREA, 0.5)
+    admin("entermap %d" % NEWR1, 7.0)
+    parked = car_here(host)
+    travel(host, "wmenter 0")
+    gone = car_here(host)
+    state = admin("gvar %d" % GVAR_NEW_RENO_STOLEN_CAR, 0.2)
+    admin("entermap %d" % CHOP_SHOP, 7.0)
+    shop = car_here(host)
+    check("the car left in Virgin Street is stolen while the party is away, and stands in the chop shop",
+          parked == [CAR_SPOT_TILE] and gone == [] and state.endswith("= 1") and shop == [CHOP_SHOP_CAR_TILE],
+          "car at %s, then %s (%s), in the chop shop at %s" % (parked, gone, state, shop))
+    shutdown()
+
+
+def cave_with_charge(seconds):
+    """Both players under Modoc's outhouse, a lit stick of dynamite beside the rocks."""
+    boot("arvillag.map")
+    host, second = two_players()
+    admin("entermap %d" % MODSHIT, 8.0)
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    admin("give %d" % DYNAMITE, 0.5)
+    host.send("invdrop 999999 1", 1.0)
+    packs = re.findall(r"no dude item netId=999999 ignored \(dude has:(.*)\)", logtext())
+    charge = re.findall(r"\[net=(\d+) pid=%d " % DYNAMITE, packs[-1]) if packs else []
+    ladder = [net for net, pid, _t, _e, _f in snapshot_rows(second) if pid == LADDER_PID]
+    admin("warp %d" % (SHITTER_ROCKS_TILE + 2 - at), 1.0)
+    host.send("useitem_armexplosive %d %d" % (DYNAMITE, seconds), 1.0)
+    if charge:
+        host.send("invdrop %s 1" % charge[0], 1.0)
+    return host, second, ladder, bool(charge) and "control invdrop pid=" in logtext()
+
+
+def prove_caveladder():
+    # Issue 45 again, the way a player does it: light the charge by the rocks and climb
+    # the ladder before it goes off.
+    host, second, ladder, lit = cave_with_charge(60)
+    maps = len(second.events(EVENT_MAP_TRANSITION))
+    if ladder:
+        second.send("use %d" % ladder[0], 14.0)
+    out = len(second.events(EVENT_MAP_TRANSITION)) - maps
+    flag = admin("gvar %d" % GVAR_MODOC_CAVE_ROCKS, 0.2)
+    check("the second player climbs out, and the charge clears the rocks as the party leaves",
+          lit and out == 1 and not flag.endswith("= 0"),
+          "charge lit %s; ladder %s; map changes %s; %s" % (lit, ladder, out, flag))
+    admin("entermap %d" % MODSHIT, 8.0)
+    fixed("back in the cave the rocks are gone", not rocks_standing_after_last_load(host), "")
+    shutdown()
+
+
+def prove_cavestuck():
+    # The other half of issue 45: whoever is still down there when the methane goes. Each
+    # blast does up to 10,000 damage, and in co-op the dead are revived. In the original
+    # game they climb out. The Restoration Project's rocks also shut the ladder for good
+    # (GVAR 491), which needs a game folder with that mod to see.
+    host, second, ladder, lit = cave_with_charge(10)
+    time.sleep(16.0)
+    blasts = re.findall(r"\[explode\] center tile=(\d+)", logtext())
+    trap = admin("gvar 491", 0.2)
+    state = admin("status", 0.5)
+    admin("revive 0", 2.0)
+    admin("revive 1", 2.0)
+    maps = len(second.events(EVENT_MAP_TRANSITION))
+    if ladder:
+        second.send("use %d" % ladder[0], 1.0)
+    until = time.time() + 20
+    while time.time() < until and len(second.events(EVENT_MAP_TRANSITION)) == maps:
+        time.sleep(0.5)
+    left = len(second.events(EVENT_MAP_TRANSITION)) > maps
+    check("the methane went off with both players in the cave", lit and len(blasts) >= 2,
+          "blasts at %s; %s; %s" % (blasts, trap, state[:300]))
+    fixed("a revived player can climb out", left, "map changes %d, then %d; %s" % (maps, len(second.events(EVENT_MAP_TRANSITION)), trap))
+    admin("entermap %d" % MODSHIT, 8.0)
+    check("and the rocks are gone the next time", not rocks_standing_after_last_load(host), "")
+    shutdown()
+
+
+def exit_tiles(client):
+    return [tile for _n, pid, tile, elev, _f in snapshot_rows(client) if pid in EXIT_GRID_PIDS and elev == 0]
+
+
+def prove_askexit():
+    # Issue 19: one player stepping on an exit takes everybody. With F2_SERVER_ASK_EXIT=1
+    # the others are asked first.
+    boot("arvillag.map", extra={"F2_SERVER_ASK_EXIT": "1"})
+    host, second = two_players()
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    exits = sorted(exit_tiles(host), key=lambda t: hex_distance(t, at))
+    goal = exits[0] if exits else at
+    near = goal + 1600  # eight rows short of the exit
+    admin("warp %d" % (near - at), 1.0)
+
+    def maps():
+        return len(second.events(EVENT_MAP_TRANSITION))
+
+    def step_on(seconds=25):
+        """The host runs to the exit. Returns (map changes so far, the question's number)."""
+        before, asked = maps(), len(second.events(EVENT_PROMPT_ASK))
+        host.send("mv %d 1" % goal, 0.5)
+        until = time.time() + seconds
+        while time.time() < until and len(second.events(EVENT_PROMPT_ASK)) == asked and maps() == before:
+            time.sleep(0.3)
+        fresh = second.events(EVENT_PROMPT_ASK)[asked:]
+        return before, (struct.unpack_from("<ii", fresh[-1], 0)[1] if fresh else None)
+
+    before, prompt = step_on()
+    time.sleep(2.0)
+    check("the host steps on the exit: the second player is asked and nobody has left",
+          prompt is not None and maps() == before, "exit at %s, question %s" % (goal, prompt))
+    second.send("answer %d 0" % (prompt or 0), 3.0)
+    check("the second player says no: the party stays", maps() == before and "answered NO" in logtext(), "")
+    time.sleep(2.0)
+    host.send("mv %d 1" % near, 5.0)
+    before, prompt = step_on()
+    host.send("mv %d 1" % near, 5.0)
+    check("walking away from the exit takes the question back",
+          prompt is not None and "exit question dropped: the player walked away" in logtext()
+          and len(second.events(EVENT_PROMPT_CLOSE)) >= 1 and maps() == before, "")
+    before, prompt = step_on()
+    second.send("answer %d 1" % (prompt or 0), 6.0)
+    check("the second player says yes: the party leaves", prompt is not None and maps() == before + 1,
+          "question %s, map changes %d" % (prompt, maps() - before))
+    admin("entermapat %d %d" % (ARVILLAG, near), 8.0)
+    before, prompt = step_on()
+    time.sleep(12.0)
+    early = maps() > before
+    time.sleep(12.0)
+    check("nobody answers: the party leaves after twenty seconds",
+          prompt is not None and not early and maps() == before + 1,
+          "question %s, left early: %s, map changes %d" % (prompt, early, maps() - before))
+    shutdown()
+
+
+def prove_exitplain():
+    # The same exit with the setting off, which is the default.
+    boot("arvillag.map")
+    host, second = two_players()
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    goal = min(exit_tiles(host), key=lambda t: hex_distance(t, at))
+    admin("warp %d" % (goal + 1600 - at), 1.0)
+    before = len(second.events(EVENT_MAP_TRANSITION))
+    host.send("mv %d 1" % goal, 14.0)
+    check("with the setting off the party leaves at once and nobody is asked",
+          len(second.events(EVENT_MAP_TRANSITION)) == before + 1 and not second.events(EVENT_PROMPT_ASK), "")
+    shutdown()
+
+
 modes = {"timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest,
          "cancel": prove_cancel, "create": prove_create, "reach": prove_reach, "retry": prove_retry,
          "lvlsfx": prove_lvlsfx, "ownline": prove_ownline, "joinfreeze": prove_joinfreeze,
@@ -2450,6 +2717,8 @@ modes = {"timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest,
          "trap": prove_trap, "orderspages": prove_orderspages, "healcap": prove_healcap,
          "deadentry": prove_deadentry, "vaultsuit": prove_vaultsuit, "horrigan": prove_horrigan,
          "cartracks": prove_cartracks, "rotkeys": prove_rotkeys, "drugtravel": prove_drugtravel,
+         "renocar": prove_renocar, "caveladder": prove_caveladder, "cavestuck": prove_cavestuck, "askexit": prove_askexit,
+         "exitplain": prove_exitplain, "renotheft": prove_renotheft,
          "modscripts": prove_modscripts, "moddrink": prove_moddrink}
 try:
     for name in ([m for m in modes if not m.startswith("mod")] if what == "all" else [what]):

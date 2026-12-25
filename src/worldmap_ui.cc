@@ -208,6 +208,11 @@ static int wmWorldMapFunc(int a1)
 
     wmResetTrailMarkers();
 
+    // SFALL CarPlacedTileFix — the solo/host half of the pair (the dedicated server
+    // does it in worldmapServerDriver). No-ops for a viewer, which does not own gvars.
+    // Before wmInterfaceInit, which unloads the map the car may be standing on.
+    wmCarReleasePlacedTile();
+
     if (wmInterfaceInit() == -1) {
         wmInterfaceExit();
         return -1;
@@ -219,10 +224,6 @@ static int wmWorldMapFunc(int a1)
     touch_set_touchscreen_mode(false);
 
     wmMatchWorldPosToArea(wmGenData.worldPosX, wmGenData.worldPosY, &(wmGenData.currentAreaId));
-
-    // SFALL CarPlacedTileFix — the solo/host half of the pair (the dedicated server
-    // does it in worldmapServerDriver). No-ops for a viewer, which does not own gvars.
-    wmCarClearPlacedTile();
 
     unsigned int partyHealTime = 0;
     Map map = MAP_INVALID;

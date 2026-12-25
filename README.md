@@ -337,6 +337,7 @@ Set these as environment variables before starting `f2_server.exe`.
 | `F2_SERVER_PACE_MS` | `0` | ms per beat; `100` is about real time |
 | `F2_SERVER_HOST` | first to join | pin slot 0 (drives worldmap travel and map changes) to a player name |
 | `F2_SERVER_NAME` | | name shown to clients |
+| `F2_SERVER_ASK_EXIT` | off | `1` asks everybody "are you ready to go?" before one player's step on an exit takes the party along; no answer in 20 seconds counts as yes |
 | `F2_AUTOSAVE_SECS` | `300` | autosave interval into slots 11-15; `0` = off |
 | `F2_SERVER_KEEPALIVE` | on if CMD set | keep running when the last player leaves |
 | `F2_GAME_DIFFICULTY` / `F2_COMBAT_DIFFICULTY` | from cfg | `0` easy, `1` normal, `2` hard |
