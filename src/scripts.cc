@@ -29,6 +29,7 @@
 #include "game_sound.h"
 #include "game_vars.h"
 #include "input.h"
+#include "interpreter_extra.h" // scriptHarmReplay
 #include "inventory.h" // stealSessionTarget
 #include "map.h"
 #include "map_defs.h"
@@ -1310,10 +1311,19 @@ int scriptEventProcess(Object* obj, void* data)
 
     // A boxing match runs on timers, and all of them mean the player in the ring.
     Program* program = script->program;
-    ServerActorScope scope(serverMatchFighterFor(program));
+    // A scene one player's answer started goes on with that player.
+    int sid = scriptEvent->sid;
+    int fixedParam = scriptEvent->fixedParam;
+    Object* actor = serverSceneTimerBegin(sid, fixedParam);
+    Object* fighter = serverMatchFighterFor(program);
+    ServerActorScope scope(fighter != nullptr ? fighter : actor);
+    // A scene of an extra player that runs on the player script runs on it as their own.
+    Object* first = playerActorAt(0);
+    ServerPlayerScript own(first != nullptr && sid == first->sid ? actor : nullptr);
 
-    scriptExecProc(scriptEvent->sid, SCRIPT_PROC_TIMED);
-    serverMatchTimerRan(program, scriptEvent->fixedParam);
+    scriptExecProc(sid, SCRIPT_PROC_TIMED);
+    serverSceneTimerEnd();
+    serverMatchTimerRan(program, fixedParam);
 
     return 0;
 }
@@ -1720,6 +1730,20 @@ int scriptExecProc(int sid, ScriptProc proc)
         script->action = 0;
         script->source = nullptr;
         return -1;
+    }
+
+    // The player a map script's danger finds by itself. The others come first, while its
+    // counters still say what they say to that one.
+    Object* harmed = sid == gMapSid && serverDedicatedActive() && playerActorCount() > 1
+            && (proc == SCRIPT_PROC_MAP_ENTER || proc == SCRIPT_PROC_MAP_UPDATE || proc == SCRIPT_PROC_TIMED)
+        ? scriptContextDude(program)
+        : nullptr;
+
+    for (int slot = 0; harmed != nullptr && slot < playerActorCount(); slot++) {
+        Object* player = playerActorAt(slot);
+        if (player != nullptr && player != harmed && playerActorOnline(slot) && !critterIsDead(player)) {
+            scriptHarmReplay(program, procedureIndex, player);
+        }
     }
 
     programExecuteProcedure(program, procedureIndex);
@@ -3250,6 +3274,9 @@ static void scriptsLightOtherFloors()
 // 0x4A67EC
 void scriptsExecMapUpdateScripts(ScriptProc proc)
 {
+    // A map script's line is nobody's own, even when one player's action got us here.
+    PlayerInteractionNameScope unnamed(nullptr);
+
     // SFALL: Run global scripts.
     sfall_gl_scr_exec_map_update_scripts(proc);
 

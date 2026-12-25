@@ -44,6 +44,8 @@ void clientDialogRenderPendingNode();
 
 // True while a conversation is live on this viewer (regardless of window state).
 bool clientDialogActive();
+// A conversation is on the screen and another player leads it.
+bool clientDialogWatching();
 
 // Handle a keypress while the dialog is open. Number keys 1-9 send "dsay <index>"
 // upstream; ESC (or '0') sends "dend". Gated on ownership (only the driving viewer

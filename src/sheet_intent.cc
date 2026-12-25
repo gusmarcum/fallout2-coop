@@ -339,6 +339,37 @@ static int sheetEditChoiceCancel(Object* actor, SheetEditSession* session, int p
     return kSheetEditOk;
 }
 
+int sheetEditPendingPerk(int slot)
+{
+    if (slot < 0 || slot >= kMaxPlayerActors || gSessions[slot].pendingChoice == PERK_CHOICE_PENDING_NONE) {
+        return -1;
+    }
+    return gSessions[slot].pendingPerk;
+}
+
+void sheetEditAbandon(Object* actor)
+{
+    SheetEditSession* session = sessionFor(actor);
+    if (session == nullptr) {
+        return;
+    }
+    if (session->pendingChoice != PERK_CHOICE_PENDING_NONE) {
+        sheetEditChoiceCancel(actor, session, session->pendingPerk);
+    }
+    sheetEditSessionClose(actor);
+}
+
+void sheetEditAfterLoad(const int* pendingPerk)
+{
+    for (int slot = 0; slot < kMaxPlayerActors; slot++) {
+        gSessions[slot] = SheetEditSession {};
+        Object* actor = slot < playerActorCount() ? playerActorAt(slot) : nullptr;
+        if (actor != nullptr && pendingPerk[slot] >= 0) {
+            sheetEditChoiceCancel(actor, &(gSessions[slot]), pendingPerk[slot]);
+        }
+    }
+}
+
 int sheetEditTagPick(Object* actor, int skill)
 {
     if (actor == nullptr) {

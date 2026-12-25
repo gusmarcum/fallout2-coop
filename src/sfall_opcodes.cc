@@ -1844,10 +1844,55 @@ static void op_inc_npc_level(Program* program)
 }
 
 // party_member_list
+// Is the program running the procedure of this name: the one whose body starts last before
+// the instruction.
+static bool programIsInProcedure(Program* program, const char* name)
+{
+    const int wanted = programFindProcedure(program, name);
+    if (wanted == -1) {
+        return false;
+    }
+    auto bodyOffset = [program](int index) {
+        return stackReadInt32(program->procedures + 4 + sizeof(Procedure) * index, offsetof(Procedure, bodyOffset));
+    };
+    const int start = bodyOffset(wanted);
+    if (program->instructionPointer < start) {
+        return false;
+    }
+    for (int index = 0; index < program->procedureCount(); index++) {
+        if (bodyOffset(index) > start && bodyOffset(index) <= program->instructionPointer) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void op_party_member_list(Program* program)
 {
     auto includeHidden = programStackPopInteger(program);
     auto objects = get_all_party_members_objects(includeHidden);
+    // Co-op: a global script taking another player's turn sees that player where the
+    // list has the host, as dude_obj is them. The Restoration Project's "crippled" box
+    // looks for dude_obj in here.
+    if (sfall_gl_scr_is_global_script(program) && playerActorSlotOf(gDude) > 0) {
+        std::replace(objects.begin(), objects.end(), playerActorAt(0), gDude);
+    }
+    // Co-op: Fallout Et Tu's people look for a quest item in the party, and take it, with
+    // these two procedures of its scripts. There every player is in the list, the one the
+    // script is about first. Its other uses of the list count companions or change them.
+    if (playerActorCount() > 1
+        && (programIsInProcedure(program, "party_has_item") || programIsInProcedure(program, "party_remove_item_pid"))) {
+        std::vector<Object*> players = { gDude };
+        for (int slot = 0; slot < playerActorCount(); slot++) {
+            Object* player = playerActorAt(slot);
+            objects.erase(std::remove(objects.begin(), objects.end(), player), objects.end());
+            if (player != gDude && playerActorOnline(slot) && !critterIsDead(player)) {
+                players.push_back(player);
+            }
+        }
+        objects.erase(std::remove(objects.begin(), objects.end(), gDude), objects.end());
+        objects.insert(objects.begin(), players.begin(), players.end());
+    }
     auto arrayId = CreateTempArray(static_cast<int>(objects.size()), SFALL_ARRAYFLAG_RESERVED);
     for (int i = 0; i < LenArray(arrayId); i++) {
         SetArray(arrayId, ProgramValue { i }, ProgramValue { objects[i] }, false, program);

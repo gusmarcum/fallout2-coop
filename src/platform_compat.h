@@ -41,6 +41,11 @@ gzFile compat_gzopen(const char* path, const char* mode);
 char* compat_fgets(char* buffer, int maxCount, FILE* stream);
 char* compat_gzgets(gzFile stream, char* buffer, int maxCount);
 int compat_remove(const char* path);
+// The same for a file of our own that Windows will not delete because it is read-only
+// (a save copied back from a backup disc).
+int compat_remove_readonly(const char* path);
+// Have the file's contents written through to the disk. Also takes a directory outside Windows.
+bool compat_sync(const char* path);
 int compat_rename(const char* oldFileName, const char* newFileName);
 void compat_windows_path_to_native(char* path);
 void compat_resolve_path(char* path);

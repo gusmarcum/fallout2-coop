@@ -113,6 +113,7 @@ spec at all, a brand-new name joins as a copy of the host body.
 |-----|---------|
 | `F2_SERVER_NET=<port>` | the **viewer wire** (binary). Blocks at startup until the first client connects, then serves; more clients join mid-stream |
 | `F2_SERVER_CMD=<port>` | the **admin/command channel** (plain telnet/nc, one `verb arg arg2` per line). Accepts connections any time, unrestricted, your operator console (§5) |
+| `F2_SERVER_CMD_ADDR=<IPv4>` | the address the command channel listens on. Default `127.0.0.1` (this computer only). `0.0.0.0` opens it to the network: there is no password, so only behind a firewall or private network |
 
 `F2_SERVER_CMD` works **without** `F2_SERVER_NET` for a viewer-less server you drive
 entirely by command.
@@ -127,6 +128,8 @@ entirely by command.
 | `F2_SERVER_HOST` | first-come | pin slot 0 (the host body) to this account name |
 | `F2_SERVER_NAME` | — | server display name sent in the handshake |
 | `F2_REQUIRE_TOKEN` | off | require a matching `F2_PLAYER_TOKEN` from clients to claim a slot. Off = first-claimer-wins (fine for a private box) |
+| `F2_ANY_GAME_DATA` | off | a game that is not the server's (plain Fallout 2, Restoration Project, Et Tu, Sonora) is turned away with a box; the same game with another version or other script, map, proto or art lists gets in and is told. Set this on the server to let everybody in without a word; set it on one player's PC to let that player into another game. What goes wrong afterwards is on you |
+| `F2_SERVER_ASK_EXIT` | off | `1` asks everybody "are you ready to go?" before one player's step on an exit, ladder, stairs, elevator or into the car takes the party to another map. No answer in 20 seconds counts as yes |
 
 > **Slot 0 is no longer privileged.** As of v0.2 no screen is host-only: the worldmap, map
 > transitions and dialogue are open to every player (dialogue is driven by whoever *started*

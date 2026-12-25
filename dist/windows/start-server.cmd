@@ -9,7 +9,7 @@ rem  the co-op world; its saves live in data\SAVEGAME.
 rem ===========================================================================
 
 rem Ignore server settings left over in the environment.
-for %%v in (F2_SERVER_MAP F2_SERVER_LOAD F2_SERVER_CMD F2_SERVER_HOST) do set "%%v="
+for %%v in (F2_SERVER_MAP F2_SERVER_LOAD F2_SERVER_CMD F2_SERVER_HOST F2_SERVER_CMD_ADDR) do set "%%v="
 
 rem ---- Settings you can change ----------------------------------------------
 rem  Game port that players join. join.cmd assumes 9300 unless the address
@@ -17,9 +17,9 @@ rem  it is given ends in :port.
 if not defined F2_COOP_PORT set "F2_COOP_PORT=9300"
 rem  Name shown to players when they connect.
 set "SERVER_NAME=Fallout 2 Co-op"
-rem  Admin console: off. It has no password and listens on every network, so
-rem  anyone who can reach its port controls the world. To use it yourself,
-rem  remove "rem" from the next line, and never forward that port.
+rem  Admin console: off. To use it, remove "rem" from the next line. It has no
+rem  password and only answers on this PC. For another PC also add a line
+rem  set "F2_SERVER_CMD_ADDR=0.0.0.0" and never forward that port.
 rem set "F2_SERVER_CMD=9301"
 rem  Ask everybody "are you ready?" before one player's step on an exit takes the
 rem  whole party along: 1 = ask, 0 = just go. No answer in 20 seconds means yes.
@@ -52,18 +52,26 @@ if not exist "%~dp0ce.dat" (
     echo Extract the whole release zip into this folder, then run start-server.cmd again.
     goto :fail
 )
+rem The zip extracted next to Fallout Et Tu's folder instead of into it plays plain Fallout 2.
+if exist "%~dp0Fallout1in2\Fallout2.cfg" (
+    echo.
+    echo WARNING: there is a Fallout Et Tu folder here, Fallout1in2. From this folder
+    echo you get plain Fallout 2. To play Et Tu, extract the release zip INTO
+    echo Fallout1in2 and run start-server.cmd there. Press a key to go on with plain Fallout 2.
+    pause >nul
+)
 
 set "HAVE_PS=1"
 where powershell >nul 2>&1 || set "HAVE_PS="
 
 rem The newest co-op save: slots 11-15 are autosaves, 16 is the F6 quicksave.
 set "NEWEST="
-if defined HAVE_PS for /f "usebackq delims=" %%s in (`powershell -NoProfile -NonInteractive -Command "$f = Get-ChildItem -Path 'data\SAVEGAME\SLOT1[1-6]\SAVE.DAT' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($f -and $f.Directory.Name -match '^SLOT(\d+)$') { [int]$Matches[1] }"`) do set "NEWEST=%%s"
+if defined HAVE_PS for /f "usebackq delims=" %%s in (`powershell -NoProfile -NonInteractive -Command "$f = Get-ChildItem -Path 'data\SAVEGAME\SLOT1[1-6]\SAVE.DAT','data\SAVEGAME\SLOT1[1-6]\SAVE.BAK' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($f -and $f.Directory.Name -match '^SLOT(\d+)$') { [int]$Matches[1] }"`) do set "NEWEST=%%s"
 
 echo.
 echo Saves in this world:
 if defined HAVE_PS (
-    powershell -NoProfile -NonInteractive -Command "$l = @(Get-ChildItem -Path 'data\SAVEGAME\SLOT*\SAVE.DAT' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending); if ($l.Count -eq 0) { '  none yet' }; foreach ($f in $l) { if ($f.Directory.Name -match '^SLOT(\d+)$') { $n = [int]$Matches[1]; $k = 'save'; if ($n -ge 11) { $k = 'autosave' }; if ($n -eq 16) { $k = 'quicksave (F6)' }; '  slot {0,2}   {1:yyyy-MM-dd HH:mm}   {2}' -f $n, $f.LastWriteTime, $k } }"
+    powershell -NoProfile -NonInteractive -Command "$l = @(Get-ChildItem -Path 'data\SAVEGAME\SLOT*\SAVE.DAT','data\SAVEGAME\SLOT*\SAVE.BAK' -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'SAVE.DAT' -or -not (Test-Path (Join-Path $_.DirectoryName 'SAVE.DAT')) } | Sort-Object LastWriteTime -Descending); if ($l.Count -eq 0) { '  none yet' }; foreach ($f in $l) { if ($f.Directory.Name -match '^SLOT(\d+)$') { $n = [int]$Matches[1]; $k = 'save'; if ($n -ge 11) { $k = 'autosave' }; if ($n -eq 16) { $k = 'quicksave (F6)' }; '  slot {0,2}   {1:yyyy-MM-dd HH:mm}   {2}' -f $n, $f.LastWriteTime, $k } }"
 ) else (
     dir /b "data\SAVEGAME" 2>nul
 )
@@ -95,7 +103,8 @@ if not defined LOAD (
     goto :ask
 )
 set "PAD=0%LOAD%"
-if not exist "data\SAVEGAME\SLOT%PAD:~-2%\SAVE.DAT" (
+rem  SAVE.BAK alone is a save that was cut off; the server puts it back.
+if not exist "data\SAVEGAME\SLOT%PAD:~-2%\SAVE.DAT" if not exist "data\SAVEGAME\SLOT%PAD:~-2%\SAVE.BAK" (
     echo Slot %LOAD% is empty.
     goto :ask
 )

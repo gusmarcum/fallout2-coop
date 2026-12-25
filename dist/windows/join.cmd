@@ -39,6 +39,14 @@ if not exist "%~dp0ce.dat" (
     echo Extract the whole release zip into this folder, then run join.cmd again.
     goto :fail
 )
+rem The zip extracted next to Fallout Et Tu's folder instead of into it plays plain Fallout 2.
+if exist "%~dp0Fallout1in2\Fallout2.cfg" (
+    echo.
+    echo WARNING: there is a Fallout Et Tu folder here, Fallout1in2. From this folder
+    echo you get plain Fallout 2. To play Et Tu, extract the release zip INTO
+    echo Fallout1in2 and run join.cmd there. Press a key to go on with plain Fallout 2.
+    pause >nul
+)
 
 set "HAVE_PS=1"
 where powershell >nul 2>&1 || set "HAVE_PS="
@@ -120,6 +128,8 @@ echo  - The server is not running yet, or the address is wrong. The address is
 echo    saved in join-settings.cmd; delete that file to enter it again.
 echo  - Windows Firewall on the host is blocking f2_server.exe.
 echo  - The host runs a different release. Everyone needs the same one.
+echo  - The host runs another game: plain Fallout 2, Restoration Project, Et Tu
+echo    or Sonora. Both PCs need the same one.
 goto :fail
 
 :no_answer

@@ -9,12 +9,17 @@
 #include "character_editor.h"
 #include "config.h"
 #include "debug.h"
+#include "perk_defs.h"
 #include "platform_compat.h"
+#include "server_players.h"
+#include "sheet_intent.h"
 
 namespace fallout {
 
 static constexpr char kPerksSection[] = "perks";
 static constexpr char kOwedLevelsKey[] = "owed_levels";
+// Per slot: a Tag!/Mutate! taken whose follow-up was not answered at save time.
+static constexpr char kPendingPerkSection[] = "pending_perks";
 static constexpr char kSfallGlobalsSection[] = "sfallgv";
 static constexpr char kLittleEndianCounterKey[] = "little_endian_object_id_counter";
 
@@ -75,6 +80,13 @@ bool ceSaveGameData(const char* path)
         return false;
     }
 
+    for (int slot = 0; slot < kMaxPlayerActors; slot++) {
+        int perk = sheetEditPendingPerk(slot);
+        if (perk >= 0 && !configSetInt(config.get(), kPendingPerkSection, std::to_string(slot).c_str(), perk)) {
+            return false;
+        }
+    }
+
     return configWrite(config.get(), path, false);
 }
 
@@ -94,8 +106,31 @@ SfallObjectIdCounterFormat ceSaveObjectIdCounterFormat(const char* path)
         : SfallObjectIdCounterFormat::BigEndian;
 }
 
+static void ceLoadPendingPerks(const char* path)
+{
+    int pending[kMaxPlayerActors];
+    for (int slot = 0; slot < kMaxPlayerActors; slot++) {
+        pending[slot] = -1;
+    }
+
+    if (compat_access(path, 0) == 0) {
+        ScopedConfig config { path, false };
+        for (int slot = 0; config && slot < kMaxPlayerActors; slot++) {
+            int perk;
+            if (configGetInt(config.get(), kPendingPerkSection, std::to_string(slot).c_str(), &perk)
+                && (perk == PERK_TAG || perk == PERK_MUTATE)) {
+                pending[slot] = perk;
+            }
+        }
+    }
+
+    sheetEditAfterLoad(pending);
+}
+
 void ceLoadGameData(const char* path)
 {
+    ceLoadPendingPerks(path);
+
     if (compat_access(path, 0) == 0) {
         ScopedConfig config { path, false };
         char* owedLevelsValue;

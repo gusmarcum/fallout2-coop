@@ -4,6 +4,225 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
+## v2.0.2 (2026-12-25)
+
+Everybody has to update. Saves from 1.4.2 and later load.
+
+### Changed
+
+- **The game says why it is closing.** When the connection is lost, the server stops, or the
+  server will not let you in because that name is already playing, a box says so and what to do.
+  The window just vanished before.
+- **A server and a game of different releases say so.** From this release on the server tells each
+  game which release it is, and a box names both when they differ.
+- **A friend with another game is told so.** Somebody without the host's mod sat on a black screen
+  for good, or got in with other data and no word. When the two run different games (plain Fallout
+  2, the Restoration Project, Et Tu, Sonora) a box now names both, before they make a character,
+  and the server says why they left. The same game in another version or with other files still
+  gets in, with one line in the message window saying so. A world that will not load ends in a box
+  too. Language, sound and screen settings do not count.
+- **A new player who joins during a fight is told to wait.** Their screen says they will join when
+  the fight is over, instead of showing the first player's bar with nothing working, and the
+  others get a line saying who is waiting.
+- **Someone joining no longer ends a trade between two players.** The new player waits, is told
+  why, and comes in when the trade is over.
+- **A ninth character is refused with a reason.** A world holds 8. A new name got no word and
+  could only watch. A box says so now and the game closes.
+- **Joining while the party is on the world map no longer looks like a hang.** After a few seconds
+  the black screen says you are waiting for the server and will join when the party is done
+  travelling, talking or watching a movie.
+- **The car asks before it takes everybody away.** With the "ask before leaving" setting on, a
+  player who used the car moved the whole party to the travel map at once. Now the others are
+  asked first, as at an exit.
+- **"Ask before leaving" also covers ladders, stairs and elevators** that lead to another map.
+- **You can chat while somebody is in a conversation.** Nobody could type under one, and anything
+  said only arrived when it was over. Now everybody who watches can press `T` or Enter, the one
+  who talks can press Enter, and what is said shows at the top of the screen. Enter works on the
+  travel map as well. Chat in a fight no longer waits for the blows to be shown.
+- **The operator's command port (`F2_SERVER_CMD`) listens on the server's own computer only.** It
+  has no password. To reach it from another computer set `F2_SERVER_CMD_ADDR=0.0.0.0` (the Docker
+  setup does this itself and still publishes it on the host's own address only).
+- The operator's `quit` also stops the server during a conversation, a trade, a movie or a trip.
+- **The launchers warn about an Et Tu zip in the wrong place.** Extracted next to Fallout1in2
+  instead of into it, the game silently played plain Fallout 2.
+- **The G.E.C.K. counts for the whole party.** Only the first player's pack was looked at, so when
+  another player carried it nobody got the experience and the game did not record that it had been
+  found. Now any player carrying it counts, once. A companion carrying it still does not.
+- Other players can no longer drop the G.E.C.K., as the first player never could.
+
+### Fixed: joining, leaving and saving
+
+- **A lost connection no longer leaves you on a dead travel map.** When the server stopped while
+  the travel map was open, nothing closed it and the game had to be killed. Now the box says so,
+  as everywhere else.
+- **Nor on a dead barter, trade or steal screen.** Those stayed open for good after a lost
+  connection.
+- **The first player is safe while away.** Their character cannot leave the map like the others,
+  so enemies killed it. While others play on, nothing attacks or hurts it until they are back.
+- **A second login with a name already in play could crash the server.** It happened when that
+  connection closed at once. The other players could be dropped with it.
+- **A client started without a name can no longer take a named player's character.** It gets a
+  character that belongs to nobody, or it watches.
+- **A new player who joined in a fight, gave up and joined again gets a character.** They were
+  left watching.
+- **One connection flooding the server no longer freezes the game.**
+- **Dead players are no longer stuck when the last living one leaves.** They are told who left and
+  have two minutes for somebody alive to come back; if nobody does, the last save is loaded. A
+  dead player who comes back first waits for a living teammate, or for the host to load a save.
+- **A party wipe no longer goes back to a save where everybody is dead.** The autosave could write
+  one while the death screens were up. Nobody can save a party that is all dead now.
+- **A save that fails (full disk, locked file) keeps the old save in that slot.** A quicksave or
+  autosave used to delete it first. A save cut off by a crash is put back when the slot is next
+  used.
+- **A backup file that cannot be deleted no longer costs you a save.** With a read-only save in
+  the slot (one copied back from a backup, say) every later save into it failed and put the oldest
+  one back.
+- **Saving waits while a fighter's things are put away** (boxing, the duels, Lenny). A loaded game
+  forgot whose they were.
+- **Leaving, or saving and loading, in the middle of picking Tag! or Mutate! hands the perk pick
+  back.** Before, perk picks were refused or the pick was lost.
+- **Items on the trade table are no longer destroyed when the map changes.** The trade is
+  cancelled first and everything goes back. The operator's `save` also waits for an open trade to
+  end.
+
+### Fixed: quests and conversations
+
+- **Quest items work for every player after a trip.** An item with a script of its own, such as
+  Dr. Henry's serum, went dead in the pack of anybody but the first player on the next map ("That
+  does nothing.") and the job was stuck. It could also act as some other item of that map.
+- **Who answers a conversation.** One an NPC starts by itself goes to the living player closest to
+  them. It could go to the host across the map, to whoever last clicked a door, or to a dead
+  player, and then the whole game stood still. One you open yourself (talking, using, a skill or
+  an item) is yours, also when another conversation was still open.
+- If the player who is talking dies or leaves, the conversation closes and the game goes on.
+- Short scenes started by an answer (the Vault City Auto-Doc and others) now happen to the player
+  who gave the answer, not to whoever stands closest.
+- **Scenes that wait to be seen start where you are.** "Is it on screen" asked the server, which
+  looks at the spot where the party came in. It now means near any living player, so scenes far
+  from the entrance happen, and nobody vanishes or acts out of turn in front of you.
+- A screen a scene fades to black is the same one it fades back in.
+- The later attack on Vault 13 after Gruthar was lost when a player other than the first one
+  reported the computer fixed.
+- **Dynamite and plastic explosive can be used on things again.** The server answered "Arm the
+  explosive and drop it instead", so the mine cart at the Military Base entrance and the doors
+  that take a charge never got it.
+- **Dangers that a map runs now reach everybody they should.** Sierra Army Depot's self-destruct
+  and the hazard in its yard, the gas in the Broken Hills mine and the radiation in the toxic
+  waste encounter found only one player. Each player is now hit according to where they stand and
+  what they wear, as the single player was.
+- **The oil rig explodes for real.** If the party is still there when the countdown ends, they die
+  and the last save is loaded. The explosion movie used to play over and over and nothing else
+  happened. A save with almost no time left gives you five minutes after that.
+- A companion who joins on their own (Miria after the wedding, Dogmeat and others) follows the
+  player they joined for, not always the first player.
+- **The repaired Navarro dog is its mechanic's.** K-9, Laddie and a companion who puts himself
+  back into the party (Goris) followed the first player, or whoever stood closest. They follow the
+  player they joined for.
+- **Your companion is not somebody else's to sell.** Metzger, Big Jesus Mordino and Barkus bought
+  any companion in the party from any player. Now you can only sell the ones who follow you.
+- **The Dragon's and Lo Pan's duels give the challenger their own things back.** They could go to
+  another player. Dying or leaving returns them too. Only the challenger is moved into place, and
+  the others watch.
+- **In a San Francisco duel the watchers have no turns.** They could act in the challenger's
+  fight.
+- **Merk's fight with Lenny gives your weapons back to you.** A second player's weapons could end
+  up with the first player. The closing talk is yours too, and your weapons come back if you die
+  or leave.
+- **A boxer who disconnects loses the match.** The next round used to start against an empty
+  corner and the fight never ended. Now the match is closed, the boxer's gear comes back, and they
+  can sign up again.
+- **Exits marked "town map" work.** Some edges of an encounter map did nothing at all. They open
+  the world map now.
+- **Nobody arrives behind a wall any more.** With a big party, some players could be put outside a
+  cave or in a closed corner and could not walk to the others.
+- **A travel perk counts whoever has it.** Pathfinder, Scout, Explorer, Ranger, Cautious Nature
+  and Fortune Finder did nothing unless the first player had them. The best rank among the living,
+  connected players is used now.
+- **A world map destination off the map is pulled back onto it.**
+
+### Fixed: fights
+
+- **A hit on a teammate no longer keeps a fight going.** After one player hit another in a fight,
+  even with a miss, the fight often could not be ended once the enemies were dead: "Combat cannot
+  end with nearby hostile creatures." Two players who fight only each other carry on as before.
+- **A blast among friends does not set them on each other.** A player caught by another player's
+  explosion no longer attacks them on their next turn.
+- **Your charge is yours.** A charge set by the second or a later player counted as the host's:
+  their Demolition Expert did nothing and the host was blamed. Loading a save while a charge is
+  ticking still gives it to the host.
+
+### Fixed: characters and items
+
+- **Dying on drugs no longer changes your character for good.** A player who was revived kept the
+  gain or the loss of the drug for ever. It is now taken off at death. Characters already changed
+  by this stay as they are.
+- **Dying in a fight no longer stops what wears off in time.** Withdrawal and radiation sickness
+  could stay on a revived player for good.
+- **Ghost works for every player.** It was judged by the light where the first player stood, and a
+  player's own glow counted against everybody but the first, when sneaking and when being shot at
+  in the dark.
+- **Armor taken off a dead player takes its protection with it.** They kept it after being
+  revived.
+- **Storing your spare armor or weapon no longer stores the one you are using.** Putting a second
+  copy into a locker, a body or somebody's pocket took the one you wore or held, and you kept the
+  armor's protection. The spare goes now.
+- **You can offer a spare armor or weapon in a player trade** while you wear or hold the same
+  kind.
+- **Take All no longer picks up hidden creature weapons**, such as a robot's built-in launcher.
+- **A locked container cannot be emptied** by a modified client.
+- **What you use from your pack is yours.** Everybody read "You read the book" or "You light the
+  flare" as their own. The others now see your name in front, and are told why the clock jumped
+  when you read.
+- **"Rest until party healed" waits for the other players.** It was not offered, or passed no
+  time, while only a teammate was hurt.
+- **No resting or reading under somebody's conversation or trade.** You are told who is talking or
+  trading.
+
+### Fixed: screens
+
+- **The world stood still behind the elevator panel.** Your screen froze while the panel was up,
+  and nothing could close it. The others move now, and the panel closes when a fight starts, the
+  party leaves the map or you die.
+- **A floor picked too late is refused.** An elevator panel left open could still move the whole
+  party from another map or out of a fight.
+- **Companions ride the elevator with everybody.** Those of the other players, and those nobody
+  owns, stayed behind on a ride within one map.
+- **Another player's skip did not end a movie for you.** You watched it to the end while the
+  others played on.
+- **A fight that starts while you are typing no longer closes the chat box.** The rest of the word
+  went to the game as hotkeys and your Enter asked to end the fight. Finish the line and press
+  Enter or Esc. While the box is open it also takes the keyboard from any screen that opens over
+  it, so typing cannot answer a trade invitation or steer the travel map.
+- **A long chat line stays visible.** Typing past the width of the screen made the whole draft
+  vanish; now you see its end. A very long word in the message log goes on to the next lines
+  instead of being cut off.
+- **Automaps were empty again after restarting the game.** Your game keeps them now, for each
+  world and character. A new world starts with empty ones.
+- **The Kills list on the character sheet stayed empty.** It shows the party's kills now, also
+  after joining late and after loading a save.
+
+### Fixed: the big mods
+
+- **The Restoration Project's "crippled" box never showed.** Each player now gets their own, above
+  the message window, for their own injuries and their companions'.
+- With the Restoration Project, books, diaries, maps, holodisks and food used on yourself do for
+  the other players what they do for the first one.
+- **The Enclave dock of the Restoration Project blows up with the rest of the oil rig.**
+- **In the big mods you can lose the game again.** In Fallout Et Tu the Vault's water running out,
+  Vault 13 being overrun, the Military Base or the Cathedral blowing up around you, being sealed
+  in the radscorpion cave and joining the Master did nothing, and in Sonora neither did the
+  explosions you have to get away from. Now the film is shown, the party dies and the newest save
+  is loaded. If that save leads to the same end by itself, the party is spared the second time and
+  told so; the host can start an older save with `start-server.cmd`. A world that had already got
+  past such a date goes on as before.
+- **Et Tu's towns are overrun when their time has passed.** Travelling never brought it about. A
+  world that is already past a town's day sees the town fall on its next trip.
+- **In Fallout Et Tu a quest item counts whoever carries it.** Its people only looked at what the
+  first player and the companions had, so Cabbot's holodisk, Neal's urn, the farm parts and the
+  like could not be handed over by or for anybody else.
+- **A new Fallout Et Tu world can be saved on a server.** Every save failed until something in
+  that folder had run the game once.
+
 ## v2.0.1 (2026-12-25)
 
 Most of this is pull requests from [szokevarangy](https://github.com/szokevarangy), written for v1.4.3 and

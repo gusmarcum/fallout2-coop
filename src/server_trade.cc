@@ -124,16 +124,21 @@ bool isEquipped(Object* item)
     return (item->flags & (OBJECT_IN_LEFT_HAND | OBJECT_IN_RIGHT_HAND | OBJECT_WORN)) != 0;
 }
 
+// A spare wins over the one that is worn or held, whichever comes first in the pack.
 Object* findItemByPid(Object* owner, int pid)
 {
+    Object* equipped = nullptr;
     Inventory* inv = &(owner->data.inventory);
     for (int i = 0; i < inv->length; i++) {
         Object* item = inv->items[i].item;
         if (item != nullptr && item->pid == pid) {
-            return item;
+            if (!isEquipped(item)) {
+                return item;
+            }
+            equipped = item;
         }
     }
-    return nullptr;
+    return equipped;
 }
 
 // Worn and held gear is never offered (a merchant trade stages it out of reach for

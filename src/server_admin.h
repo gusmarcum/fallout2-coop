@@ -56,6 +56,10 @@ bool serverAdminLine(const char* line,
 // up rather than half-supported.
 bool serverAdminTakeRequest(ServerAdminRequest& out);
 
+// `quit` was given and nobody has taken it yet. The loops that hold the beat (a
+// conversation, a trade, a movie, the travel map) end on it, and the serve loop stops.
+bool serverAdminQuitPending();
+
 // Render the slot listing (the body of `saves`) to the reply sink. Exposed so
 // the lobby can greet a connecting operator with it unprompted.
 void serverAdminWriteSlotListing(const std::function<void(const char* text)>& reply);
@@ -86,6 +90,9 @@ void serverAdminNotePlayerDied(Object* actor);
 // A player's client finished the death screen (`wipeack`, by registry slot). The
 // reload runs once every connected player has acked, or when the wait times out.
 void serverAdminNoteWipeAck(int slot);
+
+// Names the most recently written save (its time and slot), -1 with none.
+long long serverAdminNewestSave();
 
 // Periodic unattended save into the dedicated autosave slot (SLOT11).
 // F2_AUTOSAVE_SECS sets the cadence (default 300; 0 disables); an extra save

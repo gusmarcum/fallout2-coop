@@ -47,6 +47,7 @@
 #include <vector>
 
 #include <SDL.h>
+#include "coop_data.h"
 #include "mainmenu.h"
 #include "map_edge.h"
 #include "script_sound.h"
@@ -56,6 +57,7 @@
 #include "animation.h"
 #include "server_loop.h" // serverFeatureEnabled — features default ON for a server
 #include "object.h" // gDude — the acting player an engine-side input lock is taken for
+#include "server_players.h"
 #include "pres_record.h"
 #include "art.h"
 #include "automap.h"
@@ -1208,18 +1210,25 @@ int interfaceTagGetMax()
     return 4; // only the built-in tags
 }
 
+// The box of whoever the script is running for, kept for that player's game.
+static unsigned int* actingPlayerTags(int tag)
+{
+    int slot = playerActorSlotOf(gDude);
+    return tag >= 0 && tag < 32 && slot >= 0 && slot < kCoopTagSlots ? &gCoopIfaceTags[slot] : nullptr;
+}
+
 bool interfaceTagHide(int tag)
 {
-    (void)tag;
-    serverStubHeadlessOnce("interfaceTagHide");
-    return false;
+    unsigned int* tags = actingPlayerTags(tag);
+    if (tags == nullptr || (*tags & (1u << tag)) == 0) return false;
+    *tags &= ~(1u << tag);
+    return true;
 }
 
 bool interfaceTagIsActive(int tag)
 {
-    (void)tag;
-    serverStubHeadlessOnce("interfaceTagIsActive");
-    return false;
+    unsigned int* tags = actingPlayerTags(tag);
+    return tags != nullptr && (*tags & (1u << tag)) != 0;
 }
 
 void interfaceTagSetText(int tag, const char* text, int color)
@@ -1232,9 +1241,10 @@ void interfaceTagSetText(int tag, const char* text, int color)
 
 bool interfaceTagShow(int tag)
 {
-    (void)tag;
-    serverStubHeadlessOnce("interfaceTagShow");
-    return false;
+    unsigned int* tags = actingPlayerTags(tag);
+    if (tags == nullptr || (*tags & (1u << tag)) != 0) return false;
+    *tags |= 1u << tag;
+    return true;
 }
 
 int interfaceUpdateItems(bool animated, InterfaceItemAction leftItemAction, InterfaceItemAction rightItemAction)

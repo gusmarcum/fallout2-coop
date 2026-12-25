@@ -148,9 +148,10 @@ int mapSetTransition(MapTransition* transition);
 // An exit grid `actor` stepped on: latch the trip and mark the entrance known.
 void mapTakeExit(MapTransition* transition, Object* actor);
 // Asked first, when set (server_exit.cc). True = hold the trip; the gate takes it later.
-using MapExitGate = bool (*)(const MapTransition* transition, Object* actor);
+// `car`: the trip is this car's, taken by using it again.
+using MapExitGate = bool (*)(const MapTransition* transition, Object* actor, Object* car);
 void mapSetExitGate(MapExitGate gate);
-bool mapExitGateHolds(const MapTransition* transition, Object* actor);
+bool mapExitGateHolds(const MapTransition* transition, Object* actor, Object* car = nullptr);
 // Same transition latch with an explicit player initiator. Elevator requests are
 // drained after their ServerActorScope has ended, so they must carry the rider here.
 int mapSetTransitionForActor(MapTransition* transition, Object* actor);
@@ -160,6 +161,10 @@ unsigned int mapTransitionXpAudienceMask();
 void mapSetTransitionSuppressed(bool suppressed);
 bool mapTransitionPending();
 int mapHandleTransition();
+// Called while the current world is still whole, before anything that frees it (a map
+// load, a saved game). The server puts goods that are in nobody's pack back.
+void mapSetBeforeUnloadHook(void (*hook)());
+void mapRunBeforeUnloadHook();
 int _map_save_in_game(bool isLeavingMap);
 bool mapExitScriptsRunning();
 int _map_save(bool isInGame = false);

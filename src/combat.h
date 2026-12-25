@@ -30,6 +30,7 @@ int combatSave(File* stream);
 bool _combat_safety_invalidate_weapon(Object* attacker, Object* weapon, HitMode hitMode, Object* defender, int* safeDistancePtr);
 bool _combatTestIncidentalHit(Object* attacker, Object* defender, Object* attackerFriend, Object* weapon);
 Object* _combat_whose_turn();
+bool combatPartyPairIgnored(Object* a, Object* b);
 // A viewer runs no combat loop, so nothing there sets whose turn it is: it is told
 // (TURN_START) and passes it on here. The one thing a viewer reads it for is the armor
 // class stat, which adds a critter's unspent action points except on its own turn; with

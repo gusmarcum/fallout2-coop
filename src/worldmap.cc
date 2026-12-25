@@ -3812,15 +3812,15 @@ static int wmRndEncounterPick()
     int effectiveLuck = critterGetStat(gDude, STAT_LUCK) - 5;
     int chance = randomBetween(0, totalChance) + effectiveLuck;
 
-    if (perkHasRank(gDude, PERK_EXPLORER)) {
+    if (partyGetBestPerkRank(PERK_EXPLORER) > 0) {
         chance += 2;
     }
 
-    if (perkHasRank(gDude, PERK_RANGER)) {
+    if (partyGetBestPerkRank(PERK_RANGER) > 0) {
         chance += 1;
     }
 
-    if (perkHasRank(gDude, PERK_SCOUT)) {
+    if (partyGetBestPerkRank(PERK_SCOUT) > 0) {
         chance += 1;
     }
 
@@ -4117,7 +4117,7 @@ static int wmSetupCritterObjs(int encounterIndex, Object** critterPtr, int critt
                 }
 
                 if (protoId == ItemProtoTypeId::Money) {
-                    if (perkHasRank(gDude, PERK_FORTUNE_FINDER)) {
+                    if (partyGetBestPerkRank(PERK_FORTUNE_FINDER) > 0) {
                         quantity *= 2;
                     }
                 }
@@ -4227,7 +4227,7 @@ static int wmSetupRndNextTileNum(Encounter* encounter, EncounterEntry* encounter
 
                 distance += critterGetStat(gDude, STAT_PERCEPTION);
 
-                if (perkHasRank(gDude, PERK_CAUTIOUS_NATURE)) {
+                if (partyGetBestPerkRank(PERK_CAUTIOUS_NATURE) > 0) {
                     distance += perkGetCautiousNatureBonus();
                 }
             }
@@ -4424,7 +4424,7 @@ static bool wmGameTimeIncrement(int ticksToAdd)
     }
 
     // SFALL: Fix Pathfinder perk.
-    int pathfinderRank = perkGetRank(gDude, PERK_PATHFINDER);
+    int pathfinderRank = partyGetBestPerkRank(PERK_PATHFINDER);
     double newTicks = static_cast<double>(ticksToAdd) * (1.0 - static_cast<double>(pathfinderRank) * 0.25) * gScriptWorldMapMulti + gameTimeIncRemainder;
     gameTimeIncRemainder = modf(newTicks, &newTicks);
     ticksToAdd = static_cast<int>(newTicks);
@@ -4520,6 +4520,12 @@ static bool wmWorldPosInvalid(int x, int y)
 // 0x4C1E54 wmPartyInitWalking
 void wmPartyInitWalking(int x, int y)
 {
+    // A destination off the map (a client can send anything) would walk past the tile table.
+    if (wmNumHorizontalTiles > 0 && wmMaxTileNum >= wmNumHorizontalTiles) {
+        x = std::clamp(x, 0, WM_TILE_WIDTH * wmNumHorizontalTiles - 1);
+        y = std::clamp(y, 0, WM_TILE_HEIGHT * (wmMaxTileNum / wmNumHorizontalTiles) - 1);
+    }
+
     wmGenData.walkDestinationX = x;
     wmGenData.walkDestinationY = y;
     wmGenData.currentAreaId = CITY_INVALID;
@@ -4772,7 +4778,7 @@ static void wmMarkSubTileRadiusVisited(int x, int y)
 {
     int radius = 1;
 
-    if (perkHasRank(gDude, PERK_SCOUT)) {
+    if (partyGetBestPerkRank(PERK_SCOUT) > 0) {
         radius = 2;
     }
 

@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -489,6 +490,29 @@ char* compat_gzgets(gzFile stream, char* buffer, int maxCount)
     return buffer;
 }
 
+bool compat_sync(const char* path)
+{
+    char nativePath[COMPAT_MAX_PATH];
+    compat_prepare_native_path(nativePath, path);
+#ifdef _WIN32
+    FILE* stream = fopen(nativePath, "r+b");
+    if (stream == nullptr) {
+        return false;
+    }
+
+    bool synced = _commit(_fileno(stream)) == 0;
+    return fclose(stream) == 0 && synced;
+#else
+    int fd = open(nativePath, O_RDONLY);
+    if (fd == -1) {
+        return false;
+    }
+
+    bool synced = fsync(fd) == 0;
+    return close(fd) == 0 && synced;
+#endif
+}
+
 int compat_remove(const char* path)
 {
     compatDirectoryEntryCacheClear();
@@ -499,6 +523,21 @@ int compat_remove(const char* path)
     if (rc == 0) {
         compatDirectoryEntryCacheClear();
     }
+    return rc;
+}
+
+int compat_remove_readonly(const char* path)
+{
+    int rc = compat_remove(path);
+#ifdef _WIN32
+    if (rc != 0) {
+        char nativePath[COMPAT_MAX_PATH];
+        compat_prepare_native_path(nativePath, path);
+        if (_chmod(nativePath, _S_IREAD | _S_IWRITE) == 0) {
+            rc = compat_remove(path);
+        }
+    }
+#endif
     return rc;
 }
 

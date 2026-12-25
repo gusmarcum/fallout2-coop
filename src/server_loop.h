@@ -176,6 +176,9 @@ unsigned int serverTakePresentationCostMs();
 // resets the whole-stream netId domain, so everyone must resync, not just the
 // joiner). Coalesces: N joins in one beat = one rebaseline.
 void serverRequestRebaseline();
+// Installed by f2_server: while it answers true a requested rebaseline waits (a new world
+// closes the screens of two players who are trading).
+void serverSetRebaselineHold(bool (*hold)());
 
 // Install the interlocked server-loop state, run `ticks` server ticks, then
 // restore the previous presenter/scheduler. `intentsDrain` may be empty.

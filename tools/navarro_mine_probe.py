@@ -37,7 +37,7 @@ def prepare():
 
 def start():
     env = dict(os.environ)
-    env.update({"F2_SERVER_LOAD": "9", "F2_SERVER_NET": str(NET), "F2_SERVER_CMD": str(CMD),
+    env.update({"F2_SERVER_LOAD": "9", "F2_SERVER_CLAIM_ANY": "1", "F2_SERVER_NET": str(NET), "F2_SERVER_CMD": str(CMD),
                 "F2_SERVER_PACE_MS": "100", "F2_MOVIES": "0", "F2_AUTOSAVE_SECS": "0",
                 "F2_TRACE_WORLD": "1"})
     srv = subprocess.Popen([exe], cwd=GAMEDIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

@@ -1060,6 +1060,15 @@ void commandDispatch(const Command& command)
             objectSetLocation(actor, actor->tile, static_cast<MapElevation>(command.arg2), nullptr);
         }
         debugPrint("headless-probe: elevate slot=%d elev=%d\n", command.arg, command.arg2);
+    } else if (strcmp(command.name, "elevask") == 0) {
+        // elevask:SLOT:TYPE — ask for the lift panel for player SLOT, by the call the
+        // lift's own map script makes (tools/client_screen_proof.py elevator).
+        Object* actor = playerActorAt(command.arg);
+        if (actor != nullptr) {
+            ServerActorScope scope(actor);
+            scriptsRequestElevator(actor, command.arg2);
+        }
+        debugPrint("headless-probe: elevask slot=%d type=%d\n", command.arg, command.arg2);
     } else if (strcmp(command.name, "giveto") == 0) {
         // giveto:SLOT:PID — one item into player SLOT's inventory (`give` is the host's).
         Object* actor = playerActorAt(command.arg);

@@ -32,6 +32,11 @@ struct PlayerRosterRow {
 // call site that predates this). Read by Presenter::consoleNarration.
 int presenterNarrationAddress();
 
+// accountState: 0 new name, 1 known name, or this: the login found no free character.
+constexpr int kAccountStateWorldFull = 2;
+// Sent to session 0 (nobody's): a game still waiting for its world waits for a trade to end.
+constexpr int kAccountStateTradeWait = 3;
+
 // Render world narration from ONE player's point of view for the lifetime of this
 // scope. Pair it with a ServerActorScope for the same actor: the scope rebinds gDude
 // so vanilla's own "you"/gender/name choices come out right, and this addresses the
@@ -128,6 +133,8 @@ public:
 
     // Scrolling message log (display monitor).
     virtual void consoleMessage(const char* text) {}
+    // Send what is queued now: under a conversation no beat ends to carry it.
+    virtual void flushNow() {}
 
     // Console text addressed to ONE actor: feedback that answers that player's own
     // input and means nothing to anybody else — "you don't have enough action
@@ -197,6 +204,13 @@ public:
     // + inventory art on a late joiner ([[vault-suit-appearance-gap]]). State, not
     // a story beat — rides the baseline, never blocks.
     virtual void movieSeenState(const unsigned char* seen, int count) {}
+
+    // The server's release and which world this is, ahead of every join blob. And the
+    // party's kill counts, which the character sheet's Kills list reads.
+    virtual void serverInfo(const char* release, unsigned int worldIdHigh, unsigned int worldIdLow,
+        unsigned int dataFingerprint, const char* dataName) {}
+    virtual void killCounts(const int* counts, int count) {}
+    virtual void ifaceTags(const unsigned int* tags, int count) {}
 
     // Co-op: tell every viewer to STOP its local movie playback. FIRST ACK RELEASES
     // THE ROOM (game_movie.h) — the server emits this the instant the barrier frees,
@@ -867,7 +881,7 @@ public:
     // does this world already know the name? Broadcast like everything else (the wire
     // has no unicast) and read only by that session, which holds no seat and has no
     // netId yet. Lets the client open the character creation screen only for a new name.
-    virtual void accountState(int sessionId, bool known) {}
+    virtual void accountState(int sessionId, int state) {}
 
     // Rules and labels a mod's scripts set (script_settings.h), for the players' own screens.
     virtual void scriptSettings(const ScriptSettingRow* rows, int rowCount) {}

@@ -405,6 +405,58 @@ static void scriptError(const char* format, ...)
     debugPrint("%s", string);
 }
 
+static bool playerWatches(int slot)
+{
+    return playerActorOnline(slot) && serverSessionForSlot(slot) != 0;
+}
+
+// The server's camera is nobody's screen, so there "on screen" is the original game's view around
+// a player, whichever way their own camera points. Living players count; the dead only when no
+// living one is left. Elevation -1: any floor.
+static bool playersSee(const Rect* rect, int elevation)
+{
+    constexpr int kViewWidth = 640;
+    constexpr int kViewHeight = 380;
+
+    bool anyConnected = false;
+    bool anyLiving = false;
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        if (playerWatches(slot)) {
+            anyConnected = true;
+            anyLiving = anyLiving || !critterIsDead(playerActorAt(slot));
+        }
+    }
+
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* player = playerActorAt(slot);
+        // With nobody connected at all, the first player's body stands for them.
+        if (player == nullptr || (anyConnected ? !playerWatches(slot) : player != gDude)
+            || (anyLiving && critterIsDead(player))
+            || (elevation != -1 && player->elevation != elevation)) {
+            continue;
+        }
+
+        int x;
+        int y;
+        if (tileToScreenXY(player->tile, &x, &y) == -1) {
+            continue;
+        }
+
+        Rect view;
+        view.left = x + 16 - kViewWidth / 2;
+        view.top = y + 8 - kViewHeight / 2;
+        view.right = view.left + kViewWidth - 1;
+        view.bottom = view.top + kViewHeight - 1;
+
+        Rect seen = *rect;
+        if (rectIntersection(&seen, &view, &seen) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // 0x45404C scripts_tile_is_visible
 static int tileIsVisible(int tile)
 {
@@ -415,6 +467,9 @@ static int tileIsVisible(int tile)
     }
 
     Rect tileRect = { tileScreenX, tileScreenY, tileScreenX + 32 - 1, tileScreenY + 16 - 1 };
+    if (serverDedicatedActive()) {
+        return playersSee(&tileRect, -1);
+    }
     Rect screenRect = { 0, 0, screenGetWidth() - 1, screenGetVisibleHeight() - 1 };
 
     return rectIntersection(&tileRect, &screenRect, &tileRect) == 0;
@@ -526,6 +581,167 @@ static void opGiveExpPoints(Program* program)
     // steal sites, which all hold the real actor and must not guess by geometry.
     if (pcAddExperience(xp, nullptr, scriptContextDude(program)) != 0) {
         scriptError("\nScript Error: %s: op_give_exp_points: stat_pc_set failed");
+    }
+}
+
+// Co-op: a map's own script knows one player, so a danger it runs (Sierra's self-destruct,
+// the gas in the Broken Hills mine) found only that one. It is asked again with each of the
+// others as "the player": their floor, their place, their armor. It reads what it likes,
+// harms only them, and whatever else it would do is left out. Its counters count for as long
+// as that lasts (Gecko's reactor pulses on every third) and are put back for the real run.
+static std::vector<std::pair<int, int>> gHarmGlobalVars;
+static std::vector<std::pair<int, ProgramValue>> gHarmMapVars;
+
+static void scriptHarmStoreVar(Program* program, bool isMapVar)
+{
+    ProgramValue value;
+    ProgramValue variable;
+    if (!programStackPeekValue(program, 0, &value) || !programStackPeekValue(program, 1, &variable)
+        || value.opcode != VALUE_TYPE_INT || variable.opcode != VALUE_TYPE_INT) {
+        return;
+    }
+
+    const int index = variable.integerValue;
+    if (isMapVar) {
+        ProgramValue before;
+        if (mapGetGlobalVar(index, before) != -1) {
+            gHarmMapVars.push_back({ index, before });
+            mapSetGlobalVar(index, value);
+        }
+    } else if (index >= 0 && index < gGameGlobalVarsLength) {
+        // Straight into the table: nobody is to be told.
+        gHarmGlobalVars.push_back({ index, gGameGlobalVars[index] });
+        gGameGlobalVars[index] = value.integerValue;
+    }
+}
+
+static ProgramSandboxStep scriptHarmStep(Program* program, int opcode, void* context)
+{
+    int args = 0;
+    int target = -1;
+
+    switch (opcode) {
+    case 0x80EF: // critter_dmg
+        target = 2;
+        args = 3;
+        break;
+    case 0x80FD: // radiation_inc
+    case 0x8122: // poison
+        target = 1;
+        args = 2;
+        break;
+
+    // Questions.
+    case 0x80A4: // obj_name
+    case 0x80AF: // is_success
+    case 0x80B0: // is_critical
+    case 0x80B4: // random
+    case 0x80BA: // obj_is_carrying_obj_pid
+    case 0x80BB: // tile_contains_obj_pid
+    case 0x80BC: // self_obj
+    case 0x80BD: // source_obj
+    case 0x80BE: // target_obj
+    case 0x80BF: // dude_obj
+    case 0x80C1: // local_var
+    case 0x80C3: // map_var
+    case 0x80C5: // global_var
+    case 0x80C8: // obj_type
+    case 0x80C9: // obj_item_subtype
+    case 0x80CA: // get_critter_stat
+    case 0x80CF: // tile_in_tile_rect
+    case 0x80D2: // tile_distance
+    case 0x80D3: // tile_distance_objs
+    case 0x80D4: // tile_num
+    case 0x80D5: // tile_num_in_direction
+    case 0x80EA: // game_time
+    case 0x80EB: // game_time_in_seconds
+    case 0x80EC: // elevation
+    case 0x80F2: // game_ticks
+    case 0x80F3: // has_trait
+    case 0x80F6: // game_time_hour
+    case 0x80F7: // fixed_param
+    case 0x80FB: // critter_state
+    case 0x8100: // obj_pid
+    case 0x8101: // cur_map_index
+    case 0x8105: // message_str
+    case 0x8106: // critter_inven_obj
+    case 0x8118: // get_month
+    case 0x8119: // get_day
+    case 0x8123: // get_poison
+    case 0x8128: // combat_is_initialized
+    case 0x812A: // game_difficulty
+    case 0x814B: // party_member_obj
+        return ProgramSandboxStep::Run;
+    case 0x810B: { // metarule: only "is a game being loaded" is certainly a question
+        ProgramValue rule;
+        return programStackPeekValue(program, 1, &rule) && rule.integerValue == 22
+            ? ProgramSandboxStep::Run
+            : ProgramSandboxStep::Stop;
+    }
+
+    // Deeds, which the real run does.
+    case 0x80B9: // script_overrides
+    case 0x8133: // game_ui_disable
+    case 0x8134: // game_ui_enable
+        break;
+    case 0x80A1: // give_exp_points
+    case 0x80A3: // play_sfx
+    case 0x80B8: // display_msg
+    case 0x80E9: // set_light_level
+    case 0x80F1: // rm_timer_event
+    case 0x8136: // gfade_out
+    case 0x8137: // gfade_in
+    case 0x8154: // debug_msg
+        args = 1;
+        break;
+    case 0x80C4: // set_map_var
+    case 0x80C6: // set_global_var
+        scriptHarmStoreVar(program, opcode == 0x80C4);
+        args = 2;
+        break;
+    case 0x80C2: // set_local_var, which a map's script does not have
+    case 0x80E3: // set_obj_visibility
+        args = 2;
+        break;
+    case 0x80F0: // add_timer_event
+    case 0x810A: // float_msg
+    case 0x811A: // explosion
+        args = 3;
+        break;
+    default:
+        // Constants, and the stack, jumps and arithmetic.
+        if (programOpcodeIsPlain(opcode)) {
+            return ProgramSandboxStep::Run;
+        }
+        debugPrint("\nserver: %s: the danger is not passed on past opcode %x", program->name, opcode);
+        return ProgramSandboxStep::Stop;
+    }
+
+    if (target >= 0) {
+        ProgramValue who;
+        if (programStackPeekValue(program, target, &who) && who.opcode == VALUE_TYPE_PTR
+            && who.pointerValue == context) {
+            return ProgramSandboxStep::Run;
+        }
+    }
+
+    for (int index = 0; index < args; index++) {
+        programStackPopValue(program);
+    }
+    return ProgramSandboxStep::Skipped;
+}
+
+void scriptHarmReplay(Program* program, int procedureIndex, Object* player)
+{
+    ServerActorScope scope(player);
+    gHarmGlobalVars.clear();
+    gHarmMapVars.clear();
+    programRunSandboxed(program, procedureIndex, scriptHarmStep, player);
+    for (auto it = gHarmGlobalVars.rbegin(); it != gHarmGlobalVars.rend(); ++it) {
+        gGameGlobalVars[it->first] = it->second;
+    }
+    for (auto it = gHarmMapVars.rbegin(); it != gHarmMapVars.rend(); ++it) {
+        mapSetGlobalVar(it->first, it->second);
     }
 }
 
@@ -873,7 +1089,7 @@ static void scriptRelocateOtherPlayerActors(Program* program, Object* mover, int
 {
     if (mover == nullptr || !playerActorIs(mover)
         // The boxing ring is the one place meant for a single player (issue 50).
-        || serverMatchFighterFor(program) != nullptr) {
+        || serverMatchMovesAlone(program)) {
         return;
     }
 
@@ -999,6 +1215,17 @@ static void opCreateObject(Program* program)
     } else {
         // SFALL: Prevent a crash when the proto is missing.
         goto out;
+    }
+
+    // A companion made by what a player did is theirs (the repaired K-9).
+    if (object != nullptr && ProtoId(object).objectType() == OBJ_TYPE_CRITTER) {
+        Object* maker = serverActorContext();
+        Script* script;
+        if (maker == nullptr && scriptGetScript(scriptGetSid(program), &script) != -1
+            && script->source != nullptr && playerActorIs(script->source)) {
+            maker = script->source;
+        }
+        serverCompanionNoteOwner(object, maker);
     }
 
     if (sid != -1) {
@@ -2081,7 +2308,11 @@ static void opUseObject(Program* program)
             return;
         }
 
+        // A script using a ladder for a player is not that player's own climb.
+        Object* interaction = playerInteractionActor();
+        playerInteractionActorSet(nullptr);
         _action_use_an_object(actor, object);
+        playerInteractionActorSet(interaction);
     } else {
         objectUse(self, object);
     }
@@ -2177,7 +2408,8 @@ static void opAttackComplex(Program* program)
         return;
     }
 
-    if (_gdialogActive()) {
+    // Nobody on this floor to name: "the dude" is then the absent first player.
+    if (_gdialogActive() || playerActorAway(target)) {
         program->flags &= ~PROGRAM_FLAG_CHILD_CALL;
         return;
     }
@@ -2271,6 +2503,7 @@ static void opStartGameDialog(Program* program)
 
     gGameDialogSid = scriptGetSid(program);
     gGameDialogSpeaker = scriptGetSelf(program);
+    serverDialogNoteOpener(program, gGameDialogSpeaker);
     _gdialogInitFromScript(gGameDialogHeadFrmId, static_cast<HeadFidget>(gGameDialogReactionOrFidget));
 }
 
@@ -2874,6 +3107,13 @@ static void opAddTimerEvent(Program* program)
         return;
     }
 
+    // Only the first player has a script of their own (obj_dude). A timer "on the player" goes
+    // there, or it would be lost (Vault 13 after Gruthar).
+    if (object->sid == -1 && playerActorIs(object)) {
+        object = playerActorAt(0);
+    }
+
+    serverSceneTimerArmed(object->sid, param, delay);
     scriptAddTimerEvent(object->sid, delay, param);
 }
 
@@ -2889,6 +3129,10 @@ static void opRemoveTimerEvent(Program* program)
     }
 
     queueRemoveEvents(object);
+    // The first player's script timers stand in for everybody's (opAddTimerEvent).
+    if (playerActorIs(object) && object != playerActorAt(0)) {
+        queueRemoveEventsByType(playerActorAt(0), EVENT_TYPE_SCRIPT);
+    }
 }
 
 // Converts seconds into game ticks.
@@ -3073,6 +3317,7 @@ static void opGameDialogSystemEnter(Program* program)
     }
 
     gGameDialogSpeaker = scriptGetSelf(program);
+    serverDialogNoteOpener(program, gGameDialogSpeaker);
 }
 
 // action_being_used
@@ -3712,7 +3957,7 @@ static void opMetarule(Program* program)
         result = 0;
         break;
     case METARULE_PARTY_COUNT:
-        result = _getPartyMemberCount();
+        result = _getPartyMemberCount() - serverCompanionsNotForSale(program);
         break;
     case METARULE_AREA_KNOWN:
         result = static_cast<int>(wmAreaVisitedState(static_cast<City>(param.integerValue)));
@@ -3975,7 +4220,7 @@ static void opObjectCarryingObjectByPid(Program* program)
 
     Object* result = nullptr;
     if (object != nullptr) {
-        result = objectGetCarriedObjectByProtoId(object, protoId);
+        result = objectGetCarriedObjectByProtoId(serverPartyCarrier(program, object, protoId), protoId);
     } else {
         scriptPredefinedError(program, "obj_carrying_pid_obj", SCRIPT_ERROR_OBJECT_IS_NULL);
     }
@@ -4240,6 +4485,13 @@ static void opPlayGameMovie(Program* program)
     program->flags |= PROGRAM_FLAG_CHILD_CALL;
 
     GameMovie movie = programStackPopEnum<GameMovie>(program);
+
+    // The rig has blown and the party is dead: the map's script asks again until the reload.
+    if (movie == MOVIE_DERRICK && serverDedicatedActive() && !playerActorAnyAlive()) {
+        program->flags &= ~PROGRAM_FLAG_CHILD_CALL;
+        return;
+    }
+
     GameMovieFlags movieFlags = GameMovieFlags::FadeIn | GameMovieFlags::FadeOut | GameMovieFlags::PauseMusic;
     if (gameMovieIsValid(movie)) {
         movieFlags = flags[movie];
@@ -4587,6 +4839,10 @@ static void opPartyAdd(Program* program)
         return;
     }
 
+    // The companion's owner is the player the script means. partyMemberAdd reads gDude, which
+    // in a critter's own proc is the first player (player 2 married Miria, she joined player 1).
+    Object* owner = serverActorContext() == nullptr ? serverCompanionOwner(program, object) : nullptr;
+    ServerActorScope scope(owner != nullptr ? owner : scriptContextDude(program));
     partyMemberAdd(object);
 }
 
@@ -4598,6 +4854,12 @@ static void opPartyRemove(Program* program)
     if (object == nullptr) {
         scriptPredefinedError(program, "party_remove", SCRIPT_ERROR_OBJECT_IS_NULL);
         return;
+    }
+
+    // Whose it was, in case it puts itself back.
+    int owner = partyMemberOwnerSlot(object);
+    if (owner >= 0) {
+        serverCompanionNoteOwner(object, playerActorAt(owner));
     }
 
     partyMemberRemove(object);
@@ -4825,6 +5087,10 @@ static void opGameUiIsDisabled(Program* program)
     programStackPushInteger(program, gameUiIsDisabled() ? 1 : 0);
 }
 
+// Player slots a script has faded out and not yet back in. A pair often runs in two different
+// procs or scripts (a wedding), which do not agree on who "the player" is.
+static unsigned int gScriptFadedSlots = 0;
+
 // gfade_out
 // 0x45B404 op_gfade_out
 static void opGameFadeOut(Program* program)
@@ -4836,6 +5102,9 @@ static void opGameFadeOut(Program* program)
         // canonical case. Broadcasting it would black out the whole party for one
         // person's shovel work.
         Object* actor = scriptContextDude(program);
+        if (actor != nullptr && playerActorIs(actor)) {
+            gScriptFadedSlots |= 1u << playerActorSlotOf(actor);
+        }
         presenter()->screenFadeOut(actor != nullptr ? actor->netId : 0);
     } else {
         scriptPredefinedError(program, "gfade_out", SCRIPT_ERROR_OBJECT_IS_NULL);
@@ -4850,7 +5119,21 @@ static void opGameFadeIn(Program* program)
 
     if (data != 0) {
         Object* actor = scriptContextDude(program);
-        presenter()->screenFadeIn(actor != nullptr ? actor->netId : 0);
+        int slot = actor != nullptr && playerActorIs(actor) ? playerActorSlotOf(actor) : -1;
+        unsigned int faded = gScriptFadedSlots;
+        // The one acted on if they are in the dark, else whoever is.
+        if (slot >= 0 && (faded & (1u << slot)) != 0) {
+            faded = 1u << slot;
+        }
+        gScriptFadedSlots &= ~faded;
+        if (faded == 0) {
+            presenter()->screenFadeIn(actor != nullptr ? actor->netId : 0);
+        }
+        for (int other = 0; other < playerActorCount(); other++) {
+            if ((faded & (1u << other)) != 0 && playerActorAt(other) != nullptr) {
+                presenter()->screenFadeIn(playerActorAt(other)->netId);
+            }
+        }
     } else {
         scriptPredefinedError(program, "gfade_in", SCRIPT_ERROR_OBJECT_IS_NULL);
     }
@@ -5412,6 +5695,9 @@ static void opGetPartyMember(Program* program)
     const ProtoId protoId = programStackPopProtoId(program);
 
     Object* object = partyMemberFindByProtoId(protoId);
+    if (serverCompanionNotForSale(program, object)) {
+        object = nullptr;
+    }
     programStackPushPointer(program, object);
 }
 
@@ -5460,7 +5746,14 @@ static void opObjectOnScreen(Program* program)
     int result = 0;
 
     if (object != nullptr) {
-        if (gElevation == object->elevation) {
+        if (serverDedicatedActive()) {
+            // Something carried has no tile of its own and is on nobody's screen.
+            if (object->tile != -1) {
+                Rect objectRect;
+                objectGetRect(object, &objectRect);
+                result = playersSee(&objectRect, object->elevation) ? 1 : 0;
+            }
+        } else if (gElevation == object->elevation) {
             Rect screenRect = { 0, 0, screenGetWidth() - 1, screenGetVisibleHeight() - 1 };
 
             Rect objectRect;

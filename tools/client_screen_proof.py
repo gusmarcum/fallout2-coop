@@ -203,7 +203,7 @@ usage: python -u client_screen_proof.py <firstjoin|heldturn|hp|chat|sheet|invhp|
                                         <f2_server.exe> <fallout2-ce.exe> <game dir> <net port>
                                         <cmd port> [--expect-defect] [--keep <dir>]
 """
-import glob, os, re, shutil, socket, struct, subprocess, sys, threading, time
+import glob, os, re, shutil, socket, struct, subprocess, sys, threading, time, zlib
 
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 expect_defect = "--expect-defect" in sys.argv
@@ -392,6 +392,12 @@ def boot():
     env = clean_env()
     if what.startswith("mod"):
         env["F2_SERVER_DEBUG_LOG"] = "1"
+    if what == "otherrelease":
+        env["F2_SERVER_RELEASE"] = "9.9.9"  # test hook: the release the server says it is
+    if what == "otherdata":
+        env["F2_SERVER_GAME_NAME"] = "Restoration Project 2.4.34"  # test hook: another game's files
+    if what == "badworld":
+        env["F2_SERVER_BAD_WORLD"] = "1"  # test hook: a world that does not load
     if what == "corpseloot":
         env.setdefault("F2_SERVER_SEED", "7")  # dice with which the raider does not catch the thief
     env.update({"F2_SERVER_MAP": os.environ.get("PROBE_START", "arvillag.map"), "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
@@ -559,6 +565,145 @@ def prove_chat():
     fixed("chat lines typed during the fight reach the server", said >= 3, "%d lines" % said)
     fixed("the Enter that sends a line does not ask to end combat", ended == 0, "%d requests" % ended)
     drop_screenshots()
+
+
+def picture_size(path):
+    from PIL import Image
+    return Image.open(path).size
+
+
+def box_white(path, box):
+    """White pixels in a box given from the left edge and the bottom of the picture."""
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    left, above, right, below = box
+    crop = im.crop((left, h - above, right, h - below))
+    return [sum(1 for x in range(crop.width) if min(crop.getpixel((x, y))) > 200) for y in range(crop.height)]
+
+
+def prove_saybox():
+    # A draft wider than the screen was not drawn at all, and a chat word wider than the
+    # message log lost everything after its first line.
+    global game
+    KEY_W = 26
+    cfg = os.path.join(gamedir, "fallout2.cfg")
+    original = open(cfg, "rb").read()
+    try:
+        text = original.decode("latin1")
+        for name, value in (("resolution_x", 640), ("resolution_y", 480), ("scale", 1)):
+            text = re.sub(r"(?m)^%s=\d+" % name, "%s=%d" % (name, value), text)
+        open(cfg, "wb").write(text.encode("latin1"))
+        write_keys([(900, KEY_T)] + [(920 + i * 8, KEY_W) for i in range(100)])
+        host = Host()
+        time.sleep(2.5)
+        host.send("login Tester", 3.0)
+        drop_screenshots()
+        game = join({"F2_INPUT_REPLAY": tracepath, "F2_VIEWER_SHOT_EVERY": "120"})
+        time.sleep(10)
+        host.send("say " + "W" * 120, 1.0)
+        time.sleep(30)
+        alive = leave(game)
+        game = None
+        os.remove(tracepath)
+        shots = screenshots()
+        check("the client ran and drew", alive and len(shots) >= 5, "%d screenshots" % len(shots))
+        # the say box is the 20 rows on the interface bar; its text starts right of "Say:"
+        draft = sum(box_white(shots[-1], (40, 120, 640, 100)))
+        fixed("a draft wider than the screen is still drawn", draft > 300, "%d white pixels" % draft)
+        # the message log: rows of white text in it, in the picture that has most (every
+        # screenshot adds its own green line and pushes the chat up)
+        lines = 0
+        for shot in shots:
+            rows = box_white(shot, (20, 80, 195, 10))
+            lines = max(lines, sum(1 for i, n in enumerate(rows) if n and not (i and rows[i - 1])))
+        fixed("a long chat word goes on over several lines of the log", lines >= 4, "%d lines of text" % lines)
+    finally:
+        open(cfg, "wb").write(original)
+        drop_screenshots()
+
+
+def prove_talksay():
+    # While somebody else was in a conversation nobody could type, and what was said went to
+    # the message log the conversation covers. The same on the travel map. The real client
+    # watches the host's conversation, presses Enter and writes "hi" again and again.
+    global game
+    ENTER, H, I = 40, 11, 12
+    write_keys([press for at in range(1500, 9000, 240)
+                for press in ((at, ENTER), (at + 20, H), (at + 40, I), (at + 60, ENTER))])
+    drop_screenshots()
+    host, joined = seat_join(2, env={"F2_VIEWER_SHOT_EVERY": "30", "F2_INPUT_REPLAY": tracepath})
+    said = lambda: len(re.findall(r"control say slot=1 'hi'", logtext()))
+
+    def top():
+        # White pixels in the first rows of the picture, over the 640 columns in the middle.
+        most = 0
+        for shot in screenshots()[-7:-1]:
+            w, h = picture_size(shot)
+            most = max(most, sum(box_white(shot, ((w - 640) // 2, h, (w + 640) // 2, h - 40))))
+        return most
+
+    def typed(start):
+        until = time.time() + 40
+        while said() <= start and time.time() < until:
+            time.sleep(0.5)
+        return said() > start
+
+    admin("gvar %d 3" % GVAR_SMILEY, 0.3)
+    host.send("talk %d" % speaker_beside(0, SMILEY_SCRIPT), 4.0)
+    wrote = typed(said())
+    host.send("say look-at-the-second-answer", 3.0)
+    seen = top()
+    talking = logtext().count("[dialog] ENTER") > logtext().count("[dialog] LEAVE")
+    check("the real client watches the host's conversation", joined and talking)
+    fixed("somebody who watches a conversation can write", wrote, "%d lines" % said())
+    fixed("and what is said stands at the top of the screen", seen > 60, "%d white pixels" % seen)
+    host.send("dend", 3.0)
+    admin("entermap 0", 5.0)
+    fixed("the same on the travel map", typed(said()), "%d lines" % said())
+    seen = top()
+    fixed("where it can be read too", seen > 20, "%d white pixels" % seen)
+    if keep is not None:
+        os.makedirs(keep, exist_ok=True)
+        for shot in screenshots():
+            shutil.copy2(shot, keep)
+    alive = leave(game)
+    game = None
+    os.remove(tracepath)
+    drop_screenshots()
+    check("the client kept running", alive)
+
+
+def prove_chatfight():
+    # A fight starting in the middle of a typed line closed the box: the rest of the word
+    # went to the game as hotkeys and the Enter asked to end the fight.
+    global game
+    write_keys([(300, KEY_T), (330, KEY_H), (360, KEY_E), (3600, KEY_Y), (3660, KEY_ENTER)])
+    host = Host()
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    game = join({"F2_INPUT_REPLAY": tracepath})
+    time.sleep(25)
+    rows = re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=(-?\d+) pid=\S+ tile=(-?\d+)", logtext())
+    mark = len(logtext())
+    asked = time.time()
+    admin("spawn %s 1 %d" % (RAIDER, int(rows[-1][1]) + 3), 2.0)
+    admin("aggro 1", 2.0)
+    early = "control say" in logtext()
+    for _ in range(30):
+        time.sleep(2.0)
+        host.send("cendturn", 0.2)
+        if "control say slot=1" in logtext()[mark:] or "cendcombat" in logtext()[mark:]:
+            break
+    time.sleep(3.0)
+    fight = logtext()[mark:]
+    alive = leave(game)
+    game = None
+    os.remove(tracepath)
+    check("a fight began while the line was half typed",
+          alive and not early and host.fight_started_after(asked) is not None)
+    fixed("the whole line reaches the server", "control say slot=1 'hey'" in fight)
+    fixed("nothing typed asks to end the fight", "cendcombat slot=1" not in fight)
 
 
 def write_keys(presses):
@@ -3582,6 +3727,32 @@ def town_circle(path):
     return (sum(c for c, _ in lit) // len(lit) - 225, sum(r for _, r in lit) // len(lit) - 221)
 
 
+def prove_waitword():
+    # Somebody who joins while the party is on the world map is not sent the world until the
+    # party arrives, and sat on a black screen that said nothing.
+    global game
+    boot()
+    host = Host()
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("entermap 0", 3.0)
+    on_map = "[wmsrv] driver enter" in logtext()
+    game = join({})
+    time.sleep(14.0)
+    told = "waiting for the server, said so on screen" in client_stderr()
+    check("the party is on the world map and a second player's game is started",
+          on_map and game.poll() is None and "slot 1" not in logtext(), "")
+    fixed("that player is told on screen to wait", told, "")
+    host.send("wmenter", 1.0)
+    until = time.time() + 40
+    while time.time() < until and not re.search(r"account 'Brother' -> slot 1", logtext()):
+        time.sleep(1.0)
+    check("and gets in when the party arrives",
+          re.search(r"account 'Brother' -> slot 1", logtext()) is not None and game.poll() is None, "")
+    leave(game)
+    game = None
+
+
 def prove_mapview():
     global game
     # GitHub issue 47: "Leave the map with exit grid. Expected result: every player sees the
@@ -3645,6 +3816,376 @@ def prove_invitebox():
           re.search(r"yes/no box \d+ CLOSED rc=-?\d+ \(dismissed by the server\)", debug) is not None)
 
 
+def client_waits(seconds=20.0):
+    """True when the client printed a notice and is still there, waiting on its box."""
+    until = time.time() + seconds
+    while time.time() < until and game.poll() is None and "client-viewer: notice:" not in client_stderr():
+        time.sleep(0.5)
+    time.sleep(3.0)
+    return game.poll() is None and "client-viewer: notice:" in client_stderr()
+
+
+def notice():
+    found = re.findall(r"client-viewer: notice: (.*)", client_stderr())
+    return found[-1][:150] if found else "no notice (client %s)" % ("running" if game.poll() is None else "gone")
+
+
+def prove_lostbox():
+    global game
+    # A lost connection closed the window without a word. F2_CLIENT_NOTICE asks for the box
+    # although this client has no window; F12 in it takes the picture.
+    env = {"F2_CLIENT_NOTICE": "1", "F2_TRACE_EVENTS": "1"}
+    second = Host()  # somebody already playing under the real client's name
+    time.sleep(2.5)
+    second.send("login Brother", 3.0)
+    game = join(env)
+    fixed("a name already playing is said so", client_waits() and "would not let you in" in notice(), notice())
+    leave(game)
+    second.s.close()
+    time.sleep(3.0)
+
+    game = join(env)
+    time.sleep(14)
+    stop = game.poll() is None
+    check("the real client is in the game", stop)
+    srv.kill()
+    fixed("a server that stops is said so", client_waits() and "Lost the connection" in notice(), notice())
+    leave(game)
+
+    game = join({"F2_TRACE_EVENTS": "1"})  # no server now
+    until = time.time() + 30
+    while time.time() < until and game.poll() is None:
+        time.sleep(0.5)
+    check("a client with no window is never held up by the box", game.poll() is not None)
+    game = None
+
+
+def prove_lostmap():
+    global game
+    # The travel map only asks the server when Esc closes it, so without one it never closed.
+    game = join({"F2_CLIENT_NOTICE": "1", "F2_TRACE_EVENTS": "1"})
+    time.sleep(14)
+    admin("entermap 0", 10.0)
+    check("the party is on the travel map", game.poll() is None and "wm-pump bail" not in logtext())
+    srv.kill()
+    fixed("a server that stops while the travel map is open is said so",
+          client_waits() and "Lost the connection" in notice(), notice())
+    leave(game)
+    game = None
+
+
+def prove_lostbarter():
+    global game
+    # A barter and a trade between players close when the server says so, so without one they
+    # stayed on the screen for good. The real client watches the barter; one of its own runs
+    # in the same loop. For the trade its key is Y, to accept.
+    host = Host()
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    game = join({"F2_CLIENT_NOTICE": "1", "F2_TRACE_EVENTS": "1"})
+    time.sleep(10)
+    admin("entermap 6", 12.0)  # the Den, business district
+    admin("movdone", 1.0)
+    admin("dtalk 47", 4.0)  # Tubby (scripts.lst line 48)
+    host.send("dbarter", 6.0)
+    check("the barter with Tubby is open", "[barter] SEND begin" in logtext() and "[barter] SEND end" not in logtext())
+    srv.kill()
+    fixed("a server that stops during a barter is said so",
+          client_waits() and "Lost the connection" in notice(), notice())
+    leave(game)
+
+    boot()
+    host = Host()
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    write_keys([(at, KEY_Y) for at in range(900, 3000, 60)])
+    game = join({"F2_CLIENT_NOTICE": "1", "F2_TRACE_EVENTS": "1", "F2_INPUT_REPLAY": tracepath})
+    time.sleep(14)
+    brother = re.findall(r"\[actors\] srv slot=1 obj=\S+ netId=(\d+) ", logtext())
+    host.send("talk %s" % (brother[-1] if brother else "2"), 8.0)
+    check("the two players trade", "trade OPEN" in logtext())
+    srv.kill()
+    fixed("and during a trade between players", client_waits() and "Lost the connection" in notice(), notice())
+    leave(game)
+    game = None
+    os.remove(tracepath)
+
+
+def prove_otherrelease():
+    global game
+    boot()
+    game = join({"F2_CLIENT_NOTICE": "1"})
+    fixed("a server of another release is said so", client_waits() and "another version" in notice(), notice())
+    leave(game)
+    game = None
+
+
+def prove_otherdata():
+    global game
+    # A friend without the host's mod joined to a black screen, or without a word and
+    # played with other data. The host here says it runs another game.
+    boot()
+    game = join({"F2_CLIENT_NOTICE": "1", "F2_PLAYER_CREATE": "ask"})
+    ok = client_waits() and "game files differ" in notice()
+    fixed("another game's files are said before a character is made", ok, notice())
+    fixed("the box names both games", "Restoration Project" in notice() and "plain Fallout 2" in notice(), notice())
+    time.sleep(2.0)
+    fixed("the server says why", "its game files differ" in logtext())
+    leave(game)
+    game = join({"F2_CLIENT_NOTICE": "1", "F2_ANY_GAME_DATA": "1", "F2_VIEWER_SHOT_EVERY": "60"})
+    time.sleep(12.0)
+    fixed("F2_ANY_GAME_DATA lets the player in anyway, and they are told", "game files differ" not in notice()
+          and screenshots() and "client-viewer: told:" in client_stderr(), notice())
+    leave(game)
+    game = None
+
+
+def archived(name):
+    """A game file as the archives have it, the patch before the master."""
+    for archive in ("mods/rpu.dat", "patch000.dat", "master.dat"):
+        path = os.path.join(gamedir, archive)
+        if not os.path.exists(path):
+            continue
+        with open(path, "rb") as f:
+            f.seek(-8, 2)
+            tree = struct.unpack("<II", f.read(8))[0]
+            f.seek(-(tree + 8), 2)
+            data = f.read(tree)
+            at = 4
+            for _ in range(struct.unpack_from("<I", data)[0]):
+                length = struct.unpack_from("<I", data, at)[0]
+                entry = data[at + 4:at + 4 + length].decode("cp1252").lower()
+                at += 4 + length
+                packed, real, size, offset = struct.unpack_from("<BIII", data, at)
+                at += 13
+                if entry == name:
+                    f.seek(offset)
+                    body = f.read(size if packed else real)
+                    return zlib.decompress(body) if packed else body
+    return None
+
+
+def prove_otherfiles():
+    global game
+    # The same game with one script more: the player gets in and is told, once.
+    listing = os.path.join(gamedir, "data", "scripts", "scripts.lst")
+    check("this folder has no script list of its own to overwrite", not os.path.exists(listing))
+    if os.path.exists(listing):
+        return
+    original = archived("scripts\\scripts.lst")
+    game = join({"F2_CLIENT_NOTICE": "1"})
+    time.sleep(14)
+    check("the same files: in, and nothing said", game.poll() is None and "game files" not in client_stderr())
+    leave(game)
+    time.sleep(3.0)
+    try:
+        os.makedirs(os.path.dirname(listing), exist_ok=True)
+        with open(listing, "wb") as out:
+            out.write(original.rstrip() + b"\r\nnewscr.int ; one more\r\n")
+        game = join({"F2_CLIENT_NOTICE": "1", "F2_VIEWER_SHOT_EVERY": "60"})
+        time.sleep(16)
+        told = client_stderr().count("client-viewer: told:")
+        fixed("one script more: the player is in", game.poll() is None and bool(screenshots())
+              and "client-viewer: notice:" not in client_stderr(), notice())
+        fixed("and is told once", told == 1, "%d lines" % told)
+        said = re.findall(r"plays with game files that differ \(theirs: .*", logtext())
+        fixed("the server names both", bool(said), str(said[-1:]))
+        leave(game)
+    finally:
+        os.remove(listing)
+    game = None
+
+
+def prove_badworld():
+    global game
+    boot()
+    game = join({"F2_CLIENT_NOTICE": "1"})
+    fixed("a world that does not load ends in a box", client_waits() and "did not load" in notice(), notice())
+    leave(game)
+    game = None
+
+
+def prove_rpuboxes():
+    global game
+    # The Restoration Project's "crippled" box: its script runs on the server, which drew
+    # nothing, and then only ever saw the host in its party list. Run with the Restoration
+    # Project's folder; elsewhere there is no such script.
+    if not os.path.exists(os.path.join(gamedir, "mods", "rpu.dat")):
+        check("not the Restoration Project's folder, nothing to see", True)
+        return
+
+    # The second player drinks until addicted, leaves, and comes back as the real client.
+    host = Host()
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    drinker = Host()
+    time.sleep(2.0)
+    drinker.send("login Brother", 3.0)
+    beer = 124
+    admin(NL.join(["giveto 1 %d" % beer] * 60), 1.0)
+    for _ in range(60):  # each one in ten or so to addict
+        drinker.send("useitem %d" % beer, 0.25)
+    drinker.s.close()
+    time.sleep(3.0)
+    game = join({"F2_TRACE_EVENTS": "1", "F2_VIEWER_SHOT_EVERY": "60"})
+    time.sleep(14)
+
+    def boxes():
+        found = re.findall(r"\[tags\] slot=(\d+) tags=([0-9A-F]+) addicted=(\d)", client_stderr())
+        return (int(found[-1][0]), int(found[-1][1], 16), int(found[-1][2])) if found else (-1, 0, 0)
+
+    check("the real client is the second player", boxes()[0] == 1, str(boxes()))
+    fixed("the second player's addiction box is theirs", boxes()[2] == 1, str(boxes()))
+    admin("cripple 1 4", 8.0)
+    fixed("the second player crippled, the host healthy: their box shows", boxes()[1] & 0x20 != 0, str(boxes()))
+    admin("cripple 1 0", 8.0)
+    fixed("healed, the box goes", boxes()[1] & 0x60 == 0, str(boxes()))
+    admin("cripple 0 4", 8.0)
+    check("the host crippled, the second player healthy: no box for them", boxes()[1] & 0x60 == 0, str(boxes()))
+    admin("cripple 0 0", 2.0)
+    leave(game)
+    game = None
+    host.s.close()
+
+
+def start_movie(number):
+    """The server shows a movie; the list gets the time its wait for the players ended."""
+    released = []
+    s = socket.create_connection(("127.0.0.1", cmdport), timeout=5)
+    s.sendall(("movie %d" % number + NL).encode())
+
+    def read():
+        s.settimeout(120)
+        out = b""
+        try:
+            while b"barrier released" not in out:
+                chunk = s.recv(65536)
+                if not chunk:
+                    return
+                out += chunk
+            released.append(time.time())
+        except OSError:
+            pass
+        finally:
+            s.close()
+
+    threading.Thread(target=read, daemon=True).start()
+    return released
+
+
+def movies_seen():
+    """What the real client played: (movie, rc, milliseconds)."""
+    return [tuple(int(v) for v in m) for m in
+            re.findall(r"\[movie\] (\d+) rc=(-?\d+) ran (\d+) ms", client_stderr())]
+
+
+def wait_movie(label, released, count, seconds):
+    until = time.time() + seconds
+    while time.time() < until and (not released or len(movies_seen()) < count):
+        time.sleep(0.5)
+    seen = movies_seen()
+    ok = bool(released) and len(seen) == count and seen[-1][1] == 0 and game.poll() is None
+    fixed(label, ok, "server released: %s, client played %s" % (bool(released), seen[-1:] or "nothing"))
+
+
+def prove_movies():
+    global game
+    # A movie is kept for the client's main loop to play, so that the connection stays
+    # served under it. It must still play wherever the player is, and the server's wait
+    # must end. No server line says who ended it, so the client's own trace is read too.
+    host, seated = seat_join(2, keys=[(1500, KEY_I)])  # the inventory, some 25 s in
+    check("the real client joined a session another player hosts", seated)
+
+    started = time.time()
+    released = start_movie(0)
+    wait_movie("a movie plays and the client's answer ends the server's wait", released, 1, 100)
+    check("it was the client that ended it, not the server's timeout", time.time() - started < 100)
+
+    released = start_movie(1)  # the long one
+    time.sleep(5)
+    host.send("movdone", 1.0)
+    wait_movie("another player's skip ends it", released, 2, 15)
+    check("and it was cut short", bool(movies_seen()) and movies_seen()[-1][2] < 20000, str(movies_seen()[-1:]))
+
+    until = time.time() + 40
+    while time.time() < until and "inventory: screen up" not in client_debug_log():
+        time.sleep(0.5)
+    check("the player is in the inventory", "inventory: screen up" in client_debug_log()
+          and "inventory: closed" not in client_debug_log())
+    released = start_movie(0)
+    wait_movie("a movie plays for a player who is in the inventory", released, 3, 100)
+
+    admin("dtalk 10", 4.0)
+    released = start_movie(0)
+    wait_movie("a movie plays for a player who is in a conversation", released, 4, 100)
+    admin("dend", 3.0)
+
+    host.send("wmenter", 8.0)
+    released = start_movie(0)
+    wait_movie("a movie plays for a player who is on the world map", released, 5, 100)
+    leave(game)
+    game = None
+    host.s.close()
+
+
+def prove_elevator():
+    global game
+    # The elevator panel waits in a loop of its own. It did not keep the connection going,
+    # so a player with it open missed everything, a change of map included.
+    # `elevask` asks for the panel the way the lift's map script does.
+    seat_join(1)
+    admin("elevask 0 0", 6.0)
+    check("the lift panel is offered to the player", "offered to slot 0" in logtext())
+    time.sleep(3.0)
+    mark, seen = len(logtext()), len(client_stderr())
+    admin("entermap 6", 12.0)
+    closed = "elevcancel" in logtext()[mark:]
+    fixed("a change of map closes the panel and the player goes along", closed,
+          client_stderr()[seen:][-200:].replace("\n", " | "))
+    leave(game)
+    game = None
+
+
+def recorded(map_index):
+    """The automap files of the sandbox that have something for this map."""
+    found = []
+    for path in glob.glob(os.path.join(gamedir, "data", "MAPS", "*.db")):
+        data = open(path, "rb").read()
+        at = 5 + 4 * 3 * map_index
+        if len(data) >= at + 4 and struct.unpack_from(">i", data, at)[0] > 0:
+            found.append(os.path.basename(path))
+    return sorted(found)
+
+
+def prove_automapkeep():
+    global game
+    ARVILLAG, DEN = 4, 6
+    for path in glob.glob(os.path.join(gamedir, "data", "MAPS", "*.db")):
+        os.remove(path)
+    seat_join(1)
+    admin("entermap %d" % DEN, 8.0)
+    first = recorded(ARVILLAG)
+    check("leaving the village records its map", len(first) == 1, str(first))
+    leave(game)
+    game = join({"F2_TRACE_EVENTS": "1"})
+    time.sleep(14)
+    check("the real client is back in the game", game.poll() is None)
+    fixed("the village is still on the automap after a restart", recorded(ARVILLAG) == first and first != [],
+          str(recorded(ARVILLAG)))
+    leave(game)
+    game = None
+    admin("quit", 1)
+    time.sleep(2.0)
+    boot()  # another world
+    seat_join(1)
+    admin("entermap %d" % DEN, 8.0)
+    both = recorded(ARVILLAG)
+    fixed("another world gets its own automap and leaves the first one's alone",
+          len(both) == 2 and first != [] and first[0] in both, str(both))
+    leave(game)
+    game = None
+
+
 for path in glob.glob(os.path.join(gamedir, "data", "SAVEGAME", "SLOT*")):
     shutil.rmtree(path, ignore_errors=True)
 for path in glob.glob(os.path.join(gamedir, "data", "MAPS", "*.SAV")):
@@ -3653,12 +4194,18 @@ if os.path.exists(os.path.join(gamedir, "debug.log")):
     os.remove(os.path.join(gamedir, "debug.log"))
 
 try:
-    if what not in ("firstjoin", "oldsave"):  # those start the server their own way
+    if what not in ("firstjoin", "oldsave", "otherrelease", "otherdata", "badworld"):  # those start the server their own way
         boot()
     if what == "hp":
         prove_hp()
     elif what == "chat":
         prove_chat()
+    elif what == "saybox":
+        prove_saybox()
+    elif what == "talksay":
+        prove_talksay()
+    elif what == "chatfight":
+        prove_chatfight()
     elif what == "sheet":
         prove_sheet()
     elif what == "invhp":
@@ -3751,14 +4298,38 @@ try:
         prove_reviewbox()
     elif what == "mapview":
         prove_mapview()
+    elif what == "waitword":
+        prove_waitword()
     elif what == "deadlight":
         prove_deadlight()
     elif what == "bonuswalk":
         prove_bonuswalk()
+    elif what == "lostbox":
+        prove_lostbox()
+    elif what == "lostbarter":
+        prove_lostbarter()
+    elif what == "lostmap":
+        prove_lostmap()
+    elif what == "otherrelease":
+        prove_otherrelease()
+    elif what == "otherdata":
+        prove_otherdata()
+    elif what == "badworld":
+        prove_badworld()
+    elif what == "otherfiles":
+        prove_otherfiles()
+    elif what == "rpuboxes":
+        prove_rpuboxes()
+    elif what == "movies":
+        prove_movies()
+    elif what == "elevator":
+        prove_elevator()
+    elif what == "automapkeep":
+        prove_automapkeep()
     else:
         raise SystemExit("unknown proof '%s' (firstjoin, heldturn, hp, chat, sheet, invhp, clock, hands,"
                          " fidget, cancelui, createui, npcloot, corpseloot, lvlup, dialogdots, stealgear, lookclick, earlyspace, reloads, hpcount, armorview, nightmap, tradeunload, acturn, syncwalk, auditwatch, syncwalk2, doorsync, doorsync2, fightprobe, corpsesync, corpsesync2, oldsave, nightmap2, hpcount2, musicline or"
-                         " tradescroll, deadlight, bonuswalk, reviewbox, mapview)" % what)
+                         " tradescroll, deadlight, bonuswalk, reviewbox, mapview, waitword)" % what)
 finally:
     if game is not None and game.poll() is None:
         game.kill()

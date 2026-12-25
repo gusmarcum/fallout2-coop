@@ -1994,8 +1994,8 @@ int objectGetLightIntensity(Object* obj)
     int ambientIntensity = lightGetAmbientIntensity(obj->elevation);
     int tileIntensity = lightGetTrueTileIntensity(obj->elevation, obj->tile);
 
-    if (obj == gDude) {
-        tileIntensity -= gDude->lightIntensity;
+    if (playerActorIs(obj)) {
+        tileIntensity -= obj->lightIntensity;
     }
 
     if (tileIntensity >= ambientIntensity) {
@@ -3724,7 +3724,8 @@ static int _obj_load_obj(File* stream, Object** objectPtr, MapElevation elevatio
 
     if (obj->sid != -1) {
         Script* script;
-        if (scriptGetScript(obj->sid, &script) == -1) {
+        if (scriptGetScript(obj->sid, &script) == -1
+            || (serverDedicatedActive() && script->ownerId != obj->id)) { // another item's (partyOtherPlayersRepairItemScripts)
             obj->sid = -1;
         } else {
             script->owner = obj;

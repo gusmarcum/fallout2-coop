@@ -274,6 +274,8 @@ set(FALLOUT_CORE_SOURCES
     "src/trait.cc"
     "src/trait.h"
     "src/trait_defs.h"
+    "src/coop_data.cc"
+    "src/coop_data.h"
     "src/version.cc"
     "src/version.h"
     "src/worldmap.cc"

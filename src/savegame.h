@@ -85,6 +85,8 @@ int lsgLoadGameInSlot(int slot);
 int lsgSaveHeaderInSlot(File* stream, int slot);
 int lsgLoadHeaderInSlot(File* stream, int slot);
 int savegameEraseSlot();
+// Put back the previous save of a slot whose writing was cut off (crash, power cut).
+void savegameRecoverSlot(int slot);
 
 bool _isLoadingGame();
 int MapDirErase(const char* relativePath, const char* extension);

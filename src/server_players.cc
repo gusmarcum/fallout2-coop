@@ -4,6 +4,7 @@
 
 #include <cstdlib> // getenv — the action-gate kill switch
 #include <cstring> // strcmp
+#include <vector>
 
 #include "critter.h"
 #include "game_dialog.h" // _gdialogActive
@@ -11,6 +12,8 @@
 #include "input.h" // getTicks / getTicksBetween — wall-clock busy window (feature A)
 #include "inventory.h" // HAND_LEFT / HAND_RIGHT — the active-hand default
 #include "object.h"
+#include "proto.h" // protoGetProto — is this scenery a door
+#include "proto_instance.h" // objectIsLocked
 #include "scripts.h" // scriptGetSelf — the O3 nearest-player anchor
 #include "server_script_rules.h" // serverMatchFighterFor
 #include "server_loop.h" // serverDedicatedActive — O3 is server-only
@@ -282,13 +285,28 @@ void playerActorSetOnline(int slot, bool online)
     gPlayerActorOffline[slot] = !online;
 }
 
+bool playerActorAway(Object* obj)
+{
+    if (!serverDedicatedActive() || obj == nullptr || obj != playerActorAt(0) || serverSessionForSlot(0) != 0) {
+        return false;
+    }
+
+    for (int slot = 1; slot < playerActorCount(); slot++) {
+        if (playerActorOnline(slot) && serverSessionForSlot(slot) != 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool playerActorAnyAlive()
 {
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* actor = playerActorAt(slot);
         // An offline body is not a combatant: a fight must not stay open (or
         // "players still alive" hold) on someone who left the game.
-        if (!playerActorOnline(slot)) {
+        if (!playerActorOnline(slot) || playerActorAway(actor)) {
             continue;
         }
         if (actor != nullptr && !critterIsDead(actor)) {
@@ -303,7 +321,7 @@ bool playerActorOnFloor(int elevation)
 {
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* actor = playerActorAt(slot);
-        if (actor != nullptr && playerActorOnline(slot) && actor->elevation == elevation && !critterIsDead(actor)) {
+        if (actor != nullptr && playerActorOnline(slot) && actor->elevation == elevation && !critterIsDead(actor) && !playerActorAway(actor)) {
             return true;
         }
     }
@@ -324,20 +342,74 @@ bool playerActorMayTransit(Object* actor)
     return playerActorIs(actor);
 }
 
-int playerActorFindFreeTileNear(int center, int elevation)
+// Can a player walk over this hex? Walls and scenery stop him, a door that is not
+// locked does not, and neither does a critter: it takes the hex, it does not
+// close the way past it.
+static bool placementTilePassable(int tile, MapElevation elevation)
 {
-    // Same primitives the AI flee path uses. Conservative by design: a spawn or
-    // a post-transition placement inside a wall leaves an actor unable to move,
-    // which is worse than co-locating two bodies on one tile.
-    for (int dist = 1; dist <= 6; dist++) {
-        for (int rot = 0; rot < ROTATION_COUNT; rot++) {
-            int tile = tileGetTileInDirection(center, static_cast<Rotation>(rot), dist);
-            if (tile == -1 || tile == center) {
+    // The hex itself, then the neighbours for multihex objects that reach into it.
+    for (int side = -1; side < ROTATION_COUNT; side++) {
+        int at = side == -1 ? tile : tileGetTileInDirection(tile, static_cast<Rotation>(side), 1);
+        if (!hexGridTileIsValid(at)) {
+            continue;
+        }
+
+        for (Object* obj = objectFindFirstAtLocation(elevation, at); obj != nullptr; obj = objectFindNextAtLocation()) {
+            if ((side != -1 && (obj->flags & OBJECT_MULTIHEX) == OBJECT_NONE)
+                || (obj->flags & OBJECT_HIDDEN) != OBJECT_NONE
+                || (obj->flags & OBJECT_NO_BLOCK) != OBJECT_NONE) {
                 continue;
             }
 
+            ObjectType type = FrmId(obj).objectType();
+            if (type == OBJ_TYPE_WALL) {
+                return false;
+            }
+
+            if (type == OBJ_TYPE_SCENERY) {
+                Proto* proto;
+                if (protoGetProto(obj, &proto) == -1 || proto->scenery.type != SCENERY_TYPE_DOOR || objectIsLocked(obj)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+int playerActorFindFreeTileNear(int center, int elevation)
+{
+    if (!hexGridTileIsValid(center)) {
+        return -1;
+    }
+
+    // Outward from `center` one step at a time, only over hexes one can walk, so the
+    // first free one is the nearest that is not behind a wall.
+    std::vector<bool> seen(HEX_GRID_SIZE);
+    std::vector<int> queue { center };
+    seen[center] = true;
+
+    for (size_t head = 0; head < queue.size(); head++) {
+        int from = queue[head];
+        // Walking over an exit grid leaves the map: nothing lies "past" one.
+        if (from != center && isExitGridAt(from, static_cast<MapElevation>(elevation))) {
+            continue;
+        }
+
+        for (int rot = 0; rot < ROTATION_COUNT; rot++) {
+            int tile = tileGetTileInDirection(from, static_cast<Rotation>(rot), 1);
+            if (!hexGridTileIsValid(tile) || seen[tile]) {
+                continue;
+            }
+            seen[tile] = true;
+
             if (_obj_blocking_at(nullptr, tile, static_cast<MapElevation>(elevation)) == nullptr) {
                 return tile;
+            }
+
+            if (placementTilePassable(tile, static_cast<MapElevation>(elevation))) {
+                queue.push_back(tile);
             }
         }
     }
@@ -348,6 +420,11 @@ int playerActorFindFreeTileNear(int center, int elevation)
 // The innermost held scope's actor, or nullptr when no scope is active. Depth is
 // tracked purely to assert the nesting bound the design allows.
 static Object* gContextActor = nullptr;
+
+Object* serverActorContext()
+{
+    return gContextActor;
+}
 static int gScopeDepth = 0;
 
 ServerActorScope::ServerActorScope(Object* actor)
@@ -449,7 +526,7 @@ Object* scriptContextDude(Program* program)
     int nearestDistance = 0;
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* actor = playerActorAt(slot);
-        if (actor == nullptr || critterIsDead(actor) || !playerActorOnline(slot)) {
+        if (actor == nullptr || critterIsDead(actor) || !playerActorOnline(slot) || playerActorAway(actor)) {
             continue;
         }
 
@@ -482,6 +559,8 @@ void playerActorDied(Object* actor)
     // The contract this must honor is in the header; the reasoning is
     // MP_PROPOSAL.md Ch 9.5. Policy lives behind the hook: nothing installed
     // (single-player, the client, the golden probe) keeps the v1 no-op.
+    serverMatchPlayerDied(actor);
+
     if (gPlayerActorDiedHook != nullptr) {
         gPlayerActorDiedHook(actor);
     }

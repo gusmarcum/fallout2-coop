@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <vector>
 
 #include "animation.h"
@@ -573,6 +574,71 @@ int partyMembersSave(File* stream)
     return 0;
 }
 
+// Co-op: what the other players carry. The original keeps the scripts of the items the
+// dude and the companions have over a map change (below, and _partyMemberItemRecover).
+// Those of players 2 and up went with the map: Dr. Henry's serum did nothing any more, and
+// the number left on the item could be that of another item's script on the next map.
+
+// Items such a world gave a dead number, to get a new script once the next map is there.
+static std::vector<Object*> gOtherPlayersScriptlessItems;
+
+template <typename Fn>
+static void forEachItemInside(Object* holder, Fn fn)
+{
+    Inventory* inventory = &(holder->data.inventory);
+    for (int index = 0; index < inventory->length; index++) {
+        fn(inventory->items[index].item);
+        forEachItemInside(inventory->items[index].item, fn);
+    }
+}
+
+template <typename Fn>
+static void forEachOtherPlayer(Fn fn)
+{
+    if (!serverDedicatedActive()) {
+        return;
+    }
+    for (int slot = 1; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor != nullptr && actor != gPartyMembers[0].object) {
+            fn(actor);
+        }
+    }
+}
+
+static void otherPlayersDropDeadScripts(bool loaded)
+{
+    gOtherPlayersScriptlessItems.clear();
+    forEachOtherPlayer([loaded](Object* actor) {
+        forEachItemInside(actor, [loaded](Object* item) {
+            Script* script;
+            bool dead = item->sid != -1 && (scriptGetScript(item->sid, &script) == -1 || script->ownerId != item->id);
+            if (dead) {
+                item->sid = -1;
+            }
+            if (dead || (loaded && item->sid == -1)) { // the loader itself drops one that leads nowhere
+                gOtherPlayersScriptlessItems.push_back(item);
+            }
+        });
+    });
+}
+
+static void otherPlayersRemakeScripts()
+{
+    for (Object* item : gOtherPlayersScriptlessItems) {
+        if (item->sid == -1 && objectSetScriptFromProto(item, &(item->sid)) == -1) {
+            objectSetScript(item, SCRIPT_TYPE_ITEM, item->scriptIndex);
+        }
+    }
+    gOtherPlayersScriptlessItems.clear();
+}
+
+void partyOtherPlayersRepairItemScripts()
+{
+    otherPlayersDropDeadScripts(true);
+    otherPlayersRemakeScripts();
+}
+
 // 0x4947AC partyMemberPrepLoad
 int _partyMemberPrepLoad()
 {
@@ -588,6 +654,14 @@ int _partyMemberPrepLoad()
             return -1;
         }
     }
+
+    otherPlayersDropDeadScripts(false);
+    forEachOtherPlayer([](Object* actor) {
+        Inventory* inventory = &(actor->data.inventory);
+        for (int index = 0; index < inventory->length; index++) {
+            _partyMemberItemSave(inventory->items[index].item);
+        }
+    });
 
     return 0;
 }
@@ -691,6 +765,8 @@ int _partyMemberRecoverLoad()
 
         v6 = _itemSaveListHead;
     }
+
+    otherPlayersRemakeScripts();
 
     _partyStatePrepped = 0;
 
@@ -1587,6 +1663,13 @@ int _partyMemberPrepItemSaveAll()
         }
     }
 
+    forEachOtherPlayer([](Object* actor) {
+        Inventory* inventory = &(actor->data.inventory);
+        for (int index = 0; index < inventory->length; index++) {
+            _partyMemberPrepItemSave(inventory->items[index].item);
+        }
+    });
+
     return 0;
 }
 
@@ -1642,6 +1725,7 @@ static int _partyMemberItemSave(Object* object)
         }
 
         memcpy(node->script, script, sizeof(*script));
+        object->scriptIndex = script->index; // it is saved with the item: enough to make the script again
 
         if (script->localVarsCount != 0 && script->localVarsOffset != -1) {
             node->vars = (int*)internal_malloc(sizeof(*node->vars) * script->localVarsCount);
@@ -1863,6 +1947,24 @@ int partyGetBestSkillValue(Skill skill)
     }
 
     return bestValue;
+}
+
+// GROUP scope for a travel perk: the best rank among the living players who are here.
+int partyGetBestPerkRank(Perk perk)
+{
+    int count = playerActorCount();
+    if (count < 2) {
+        return perkGetRank(gDude, perk);
+    }
+
+    int best = 0;
+    for (int slot = 0; slot < count; slot++) {
+        Object* actor = playerActorAt(slot);
+        if (partySkillPlayerEligible(actor, slot)) {
+            best = std::max(best, perkGetRank(actor, perk));
+        }
+    }
+    return best;
 }
 
 // SOLO scope: companions + ONE player. A trade is between a merchant and the player who
@@ -2375,8 +2477,28 @@ static int _partyMemberCopyLevelInfo(Object* critter, const ProtoId& stagedProto
 // until healed" option).
 //
 // 0x496058 partyMemberNeedsHealing
+// Co-op: the most hit points another player is short of. Only the living and connected
+// who do heal: waiting for anybody else would never end.
+static int otherPlayersMaxWound()
+{
+    int maxWound = 0;
+    for (int slot = 0; playerActorCount() > 1 && slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor == gDude || !partySkillPlayerEligible(actor, slot)
+            || critterGetStat(actor, STAT_HEALING_RATE) <= 0) {
+            continue;
+        }
+        maxWound = std::max(maxWound, critterGetStat(actor, STAT_MAXIMUM_HIT_POINTS) - critterGetHitPoints(actor));
+    }
+    return maxWound;
+}
+
 bool partyIsAnyoneCanBeHealedByRest()
 {
+    if (otherPlayersMaxWound() > 0) {
+        return true;
+    }
+
     for (int index = 1; index < gPartyMembersLength; index++) {
         PartyMemberListItem* ptr = &(gPartyMembers[index]);
         Object* object = ptr->object;
@@ -2402,7 +2524,7 @@ bool partyIsAnyoneCanBeHealedByRest()
 // 0x4960DC partyMemberMaxHealingNeeded
 int partyGetMaxWoundToHealByRest()
 {
-    int maxWound = 0;
+    int maxWound = otherPlayersMaxWound();
 
     for (int index = 1; index < gPartyMembersLength; index++) {
         PartyMemberListItem* ptr = &(gPartyMembers[index]);

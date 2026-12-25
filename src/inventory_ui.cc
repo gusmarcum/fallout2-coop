@@ -5106,7 +5106,9 @@ static Object* _steal_find_item_by_pid(Object* owner, int pid)
     Inventory* inventory = &(owner->data.inventory);
     for (int index = 0; index < inventory->length; index++) {
         Object* item = inventory->items[index].item;
-        if (item != nullptr && item->pid == pid && !stealItemOffLimits(item)) {
+        // Planting never moves what the thief is wearing or holding, only a spare.
+        if (item != nullptr && item->pid == pid && !stealItemOffLimits(item)
+            && !(owner == gStealSession.thief && (item->flags & OBJECT_EQUIPPED) != OBJECT_NONE)) {
             return item;
         }
     }

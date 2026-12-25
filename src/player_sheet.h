@@ -70,6 +70,10 @@ int playerSheetBlockRead(File* stream);
 // magic; EOF means a vanilla-shaped save with no appendix".
 int playerActorAppendixSave(File* stream);
 
+// Which world this is, for what a client keeps about it on its own disk (the automap).
+// Made the first time it is asked for, carried in the save appendix from then on.
+void coopWorldId(unsigned int* high, unsigned int* low);
+
 // Reconstruct the extras written by playerActorAppendixSave, in registry slot
 // order, and apply the sheet block. Call at the tail of a load, AFTER the map is
 // present (extras are placed on it) and the host + slot-0 sheet are restored.

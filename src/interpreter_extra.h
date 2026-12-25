@@ -22,6 +22,10 @@ void _initIntExtra();
 void intExtraUpdate();
 void intExtraRemoveProgramReferences(Program* program);
 
+// Runs a map script's procedure for one more player before its real run, letting through
+// nothing but what hurts that player.
+void scriptHarmReplay(Program* program, int procedureIndex, Object* player);
+
 } // namespace fallout
 
 #endif /* INTERPRETER_EXTRA_H */

@@ -25,6 +25,9 @@ client in the host's seat, the same three with a 2 on the end with it in the sea
 player who joins, and `oldsave`, which loads a save made by each released server it finds
 in the game folder (f2_server-v142.exe, -v141, -v140, -v132, -v131: keep copies there).
 
+Not in the lists, because they need a game folder with a mod in it: the `mod...` modes of both
+proofs, and `lostgame`, `invasion` and `ettuitems` of the wire proof (Fallout Et Tu).
+
 Nothing here touches a live world: point it at a sandbox copy. Needs Pillow.
 
 usage: python -u release_proofs.py <f2_server.exe> <fallout2-ce.exe> <game dir> <net port>
@@ -50,20 +53,29 @@ if "--again" in sys.argv:
 server_exe, client_exe, gamedir, port, cmdport = args[0], args[1], args[2], args[3], args[4]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCREEN = ["firstjoin", "heldturn", "hp", "chat", "sheet", "invhp", "clock", "hands", "fidget", "cancelui",
-          "createui", "npcloot", "corpseloot", "lvlup", "dialogdots", "stealgear", "musicline", "lookclick", "earlyspace", "reloads", "tradescroll",
-          "hpcount", "armorview", "nightmap", "tradeunload", "acturn",
-          "syncwalk", "syncwalk2", "doorsync", "doorsync2", "corpsesync", "corpsesync2", "oldsave",
-          "nightmap2", "hpcount2", "combatheal", "bonusdots", "invitebox",
-          "deadlight", "bonuswalk", "reviewbox", "mapview"]
-WIRE = ["timer", "templexp", "rest", "cancel", "create", "reach", "retry", "lvlsfx", "ownline",
-        "joinfreeze", "entryring", "sneakrun", "hostplace", "companions", "dogs", "rocks", "orders",
-        "armoroff", "bess", "bunload", "gestures", "pronekill", "trap", "orderspages", "healcap",
-        "deadentry", "vaultsuit", "horrigan", "cartracks", "rotkeys", "drugtravel",
-        "renocar", "renotheft", "caveladder", "cavestuck", "askexit", "exitplain",
-        "floorlight", "chestclose", "skinning", "templechest", "laddie", "gangwar", "scenelock",
-        "reviewpick", "brahminnight", "twofloors", "stealalone", "stealends", "stealcaught",
-        "boxring", "boxear", "boxdeath"]
+SCREEN = ["firstjoin", "heldturn", "hp", "chat", "chatfight", "saybox", "talksay", "sheet",
+        "invhp", "clock", "hands", "fidget", "cancelui", "createui", "npcloot", "corpseloot",
+        "lvlup", "dialogdots", "stealgear", "musicline", "lookclick", "earlyspace", "reloads",
+        "tradescroll", "hpcount", "armorview", "nightmap", "tradeunload", "acturn", "syncwalk",
+        "syncwalk2", "doorsync", "doorsync2", "corpsesync", "corpsesync2", "oldsave", "nightmap2",
+        "hpcount2", "combatheal", "bonusdots", "invitebox", "deadlight", "bonuswalk", "reviewbox",
+        "mapview", "lostbox", "lostmap", "lostbarter", "otherrelease", "automapkeep", "elevator",
+        "waitword", "otherdata", "otherfiles", "badworld", "rpuboxes", "movies"]
+WIRE = ["hostaway", "ghostlight", "placewalk", "slavesale", "timer", "templexp", "rest", "cancel",
+        "create", "reach", "retry", "lvlsfx", "ownline", "joinfreeze", "entryring", "sneakrun",
+        "hostplace", "companions", "dogs", "rocks", "orders", "armoroff", "bess", "bunload",
+        "gestures", "pronekill", "trap", "orderspages", "healcap", "deadentry", "vaultsuit",
+        "horrigan", "cartracks", "rotkeys", "drugtravel", "drugdeath", "renocar", "renotheft",
+        "caveladder", "cavestuck", "askexit", "exitplain", "askcar", "floorlight", "chestclose",
+        "skinning", "templechest", "laddie", "gangwar", "scenelock", "reviewpick", "brahminnight",
+        "twofloors", "stealalone", "stealends", "stealcaught", "boxring", "boxear", "boxdeath",
+        "teamhit", "charge", "boxdrop", "boxaway", "wornput", "lootgear", "lockedbox",
+        "tradekeep", "talkdriver", "gruthar", "wedding", "kills", "townexit", "rideparty",
+        "travelperk", "askladder", "rigblows", "duel", "dupkick", "wipesave", "failsave",
+        "pendinglogin", "claimowned", "flood", "perkdrop", "wmclamp", "cmdlocal", "powercut",
+        "staleback", "talkchat", "itemscript", "quitwait", "abandoned", "geck", "useline",
+        "restparty", "restbusy", "cartcharge", "mapharm", "onscreen", "dogowner", "lenny",
+        "boxsave", "joinwait"]
 
 runs = []
 for mode in SCREEN:

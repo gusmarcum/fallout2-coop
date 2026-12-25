@@ -762,9 +762,26 @@ int mapLoadById(Map map)
     return rc;
 }
 
+static void (*gMapBeforeUnloadHook)() = nullptr;
+
+void mapSetBeforeUnloadHook(void (*hook)())
+{
+    gMapBeforeUnloadHook = hook;
+}
+
+void mapRunBeforeUnloadHook()
+{
+    if (gMapBeforeUnloadHook != nullptr) {
+        gMapBeforeUnloadHook();
+    }
+}
+
 // 0x482B74 map_load_file
 int mapLoad(File* stream)
 {
+    // Before the emissions stop: what the hook does has to reach the players.
+    mapRunBeforeUnloadHook();
+
     presenterSetEmissionsSuppressed(true);
     // A new world is being built: every object is torn down and rebuilt (with
     // netId 0) regardless of whether the map INDEX changes. Consumers rebaseline
@@ -1372,9 +1389,9 @@ void mapSetExitGate(MapExitGate gate)
     gMapExitGate = gate;
 }
 
-bool mapExitGateHolds(const MapTransition* transition, Object* actor)
+bool mapExitGateHolds(const MapTransition* transition, Object* actor, Object* car)
 {
-    return gMapExitGate != nullptr && !gMapTransitionSuppressed && gMapExitGate(transition, actor);
+    return gMapExitGate != nullptr && !gMapTransitionSuppressed && gMapExitGate(transition, actor, car);
 }
 
 void mapTakeExit(MapTransition* transition, Object* actor)

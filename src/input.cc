@@ -183,6 +183,13 @@ void inputExit()
     tickersFree();
 }
 
+static KeyCaptureProc* gKeyCapture = nullptr;
+
+void inputSetKeyCapture(KeyCaptureProc* proc)
+{
+    gKeyCapture = proc;
+}
+
 // 0x4C8B78
 int inputGetInput()
 {
@@ -245,6 +252,9 @@ void _process_bk()
         if (v1 == KEY_ESCAPE && dialogBoxTraceActiveTag() != nullptr) {
             fprintf(stderr, "[%s] ESC produced by _kb_getch (a REAL keystroke out of the SDL queue)\n",
                 dialogBoxTraceActiveTag());
+        }
+        if (gKeyCapture != nullptr && v1 != gScreenshotKeyCode && gKeyCapture(v1)) {
+            return;
         }
         enqueueInputEvent(v1);
         return;

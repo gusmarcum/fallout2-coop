@@ -2,9 +2,16 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
+#include "client_barter.h"
+#include "client_dialog.h"
 #include "client_net.h"
+#include "client_trade.h"
 #include "color.h"
+#include "game.h"
+#include "input.h"
 #include "interface.h"
 #include "kb.h"
 #include "svga.h"
@@ -31,10 +38,52 @@ static bool gSayActive = false;
 static int gSayWindow = -1;
 static char gSayBuffer[kMaxSayLength + 1];
 static int gSayLength = 0;
+static int gSayWindowY = 0;
+
+// What was said while a screen covers the message log (a conversation, a trade, the travel
+// map, the Pip-Boy, the character sheet): the last rows, at the top of the screen for a
+// while. The log has them too, for afterwards.
+struct HeardRow {
+    std::string text;
+    unsigned int at;
+};
+static constexpr int kHeardWidth = 640;
+static constexpr size_t kHeardRows = 3;
+static constexpr unsigned int kHeardMs = 12000;
+static std::vector<HeardRow> gHeard;
+static int gHeardWindow = -1;
+static int gHeardWindowY = 0;
+static bool gHeardChanged = false;
+static unsigned int gSayTouchedAt = 0;
+
+// A box the game closed swallows what the player is still typing for a moment, so the
+// rest of a word is not read as hotkeys.
+static constexpr unsigned int kSayGuardMs = 1000;
+static constexpr unsigned int kSayIdleMs = 4000;
+static bool gSayGuard = false;
+static unsigned int gSayGuardAt = 0;
 
 bool clientSayActive()
 {
     return gSayActive;
+}
+
+// While the box is open it takes the keyboard from whatever screen is up: a trade, a
+// travel map or a yes/no box that opens under a typing player gets none of the letters.
+static bool sayKeyCapture(int keyCode)
+{
+    if (gSayActive) {
+        clientSayHandleKey(keyCode);
+        clientSayRender();
+        return true;
+    }
+
+    if (gSayGuard && getTicksSince(gSayGuardAt) < kSayGuardMs) {
+        return true;
+    }
+
+    gSayGuard = false;
+    return false;
 }
 
 static void sayDestroyWindow()
@@ -45,6 +94,78 @@ static void sayDestroyWindow()
     }
 }
 
+static bool sayLogCovered()
+{
+    return clientDialogActive() || clientBarterActive() || clientTradeActive()
+        || (GameMode::getCurrentGameMode() & (GameMode::kWorldmap | GameMode::kPipboy | GameMode::kEditor)) != 0;
+}
+
+void clientSayHeard(const char* line)
+{
+    int oldFont = fontGetCurrent();
+    fontSetCurrent(SAY_FONT);
+
+    int room = kHeardWidth - kSayTextInsetX * 2;
+    std::string rest = line;
+    while (!rest.empty()) {
+        // As much as fits, up to a space where there is one.
+        size_t fits = rest.size();
+        while (fits > 1 && fontGetStringWidth(rest.substr(0, fits).c_str()) > room) {
+            fits--;
+        }
+        if (fits < rest.size()) {
+            size_t space = rest.rfind(' ', fits);
+            if (space != std::string::npos && space > 0) {
+                fits = space;
+            }
+        }
+        gHeard.push_back({ rest.substr(0, fits), getTicks() });
+        rest.erase(0, fits);
+        rest.erase(0, rest.find_first_not_of(' ') == std::string::npos ? rest.size() : rest.find_first_not_of(' '));
+    }
+    fontSetCurrent(oldFont);
+
+    if (gHeard.size() > kHeardRows) {
+        gHeard.erase(gHeard.begin(), gHeard.end() - kHeardRows);
+    }
+    gHeardChanged = true;
+}
+
+static void sayHeardRender()
+{
+    while (!gHeard.empty() && getTicksSince(gHeard.front().at) >= kHeardMs) {
+        gHeard.erase(gHeard.begin());
+        gHeardChanged = true;
+    }
+
+    int y = gSayActive ? kSayBoxHeight : 0;
+    bool wanted = !gHeard.empty() && sayLogCovered();
+    if (gHeardWindow != -1 && (!wanted || gHeardChanged || y != gHeardWindowY)) {
+        windowDestroy(gHeardWindow);
+        gHeardWindow = -1;
+    }
+    gHeardChanged = false;
+    if (!wanted || gHeardWindow != -1) {
+        return;
+    }
+
+    int oldFont = fontGetCurrent();
+    fontSetCurrent(SAY_FONT);
+    int rowHeight = fontGetLineHeight() + 1;
+    int height = rowHeight * static_cast<int>(gHeard.size()) + 6;
+    gHeardWindowY = y;
+    gHeardWindow = windowCreate((screenGetWidth() - kHeardWidth) / 2, y, kHeardWidth, height, _colorTable[0], WINDOW_MOVE_ON_TOP);
+    if (gHeardWindow != -1) {
+        windowFill(gHeardWindow, 0, 0, kHeardWidth, height, _colorTable[0]);
+        for (size_t row = 0; row < gHeard.size(); row++) {
+            windowDrawText(gHeardWindow, gHeard[row].text.c_str(), 0, kSayTextInsetX, 3 + rowHeight * static_cast<int>(row),
+                _colorTable[kSayColorIndex] | DRAW_TEXT_FLAG_NONE);
+        }
+        windowRefresh(gHeardWindow);
+    }
+    fontSetCurrent(oldFont);
+}
+
 void clientSayOpen()
 {
     if (gSayActive) {
@@ -53,6 +174,17 @@ void clientSayOpen()
     gSayActive = true;
     gSayBuffer[0] = '\0';
     gSayLength = 0;
+    gSayTouchedAt = getTicks();
+    inputSetKeyCapture(sayKeyCapture);
+}
+
+void clientSayFightStarted()
+{
+    if (gSayActive && gSayLength == 0 && getTicksSince(gSayTouchedAt) >= kSayIdleMs) {
+        clientSayCancel();
+        gSayGuard = true;
+        gSayGuardAt = getTicks();
+    }
 }
 
 void clientSayCancel()
@@ -70,6 +202,8 @@ bool clientSayHandleKey(int keyCode)
     if (!gSayActive) {
         return false;
     }
+
+    gSayTouchedAt = getTicks();
 
     switch (keyCode) {
     case KEY_RETURN:
@@ -108,6 +242,8 @@ bool clientSayHandleKey(int keyCode)
 
 void clientSayRender()
 {
+    sayHeardRender();
+
     if (!gSayActive) {
         sayDestroyWindow(); // covers a cancel that came from anywhere but our own key path
         return;
@@ -117,9 +253,16 @@ void clientSayRender()
     // log it feeds. Placed from the live screen size so the hi-res modes are fine.
     int width = screenGetWidth();
     int x = 0;
+    // Under a screen that covers the log, at the top: below are its answers and buttons.
     int y = screenGetHeight() - INTERFACE_BAR_HEIGHT - kSayBoxHeight;
-    if (y < 0) {
+    if (y < 0 || sayLogCovered()) {
         y = 0;
+        width = kHeardWidth;
+        x = (screenGetWidth() - width) / 2;
+    }
+    if (y != gSayWindowY) {
+        sayDestroyWindow();
+        gSayWindowY = y;
     }
 
     if (gSayWindow == -1) {
@@ -145,7 +288,17 @@ void clientSayRender()
     // A blinking caret would need a clock; a static one is honest and cheap.
     char line[kMaxSayLength + 2];
     snprintf(line, sizeof(line), "%s_", gSayBuffer);
-    windowDrawText(gSayWindow, line, 0, kSayTextInsetX + promptWidth, kSayTextInsetY,
+    // windowDrawText draws nothing at all when the text is too wide, so a long draft
+    // shows its end, after dots for what is off to the left.
+    int room = width - kSayTextInsetX * 2 - promptWidth;
+    const char* tail = line;
+    bool cut = fontGetStringWidth(line) > room;
+    while (cut && *tail != '\0' && fontGetStringWidth(tail) > room - fontGetStringWidth("...")) {
+        tail++;
+    }
+    char shown[kMaxSayLength + 5];
+    snprintf(shown, sizeof(shown), "%s%s", cut ? "..." : "", tail);
+    windowDrawText(gSayWindow, shown, 0, kSayTextInsetX + promptWidth, kSayTextInsetY,
         _colorTable[kSayColorIndex] | DRAW_TEXT_FLAG_NONE);
 
     fontSetCurrent(oldFont);

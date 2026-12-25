@@ -2,6 +2,8 @@
 
 #include <stdio.h> // TEMP [psht]: stderr trace of the sheet-delta emit
 #include <stdlib.h> // getenv — sheet-delta temp-file path
+#include <time.h>
+#include <random> // the world id
 #include <vector> // std::vector<unsigned char> below; MinGW pulls it in transitively, libc++ (Android/macOS) does not
 
 #include "critter.h"
@@ -82,6 +84,11 @@ static constexpr int kPlayerActorOwnersMagic = 0x50414F57; // 'PAOW'
 // host's table is in the vanilla part of the save). Same rule again: absent in an older
 // save (the extras start the day fresh), ignored by an older server.
 static constexpr int kPlayerActorSkillUsageMagic = 0x50415355; // 'PASU'
+// Tail section after the skill uses: this world's id (coopWorldId). Absent in an older
+// save: the world gets a new one.
+static constexpr int kWorldIdMagic = 0x57524944; // 'WRID'
+static unsigned int gWorldIdHigh = 0;
+static unsigned int gWorldIdLow = 0;
 
 // Per-slot "sheet row changed this beat" bits, set by playerSheetMarkDirty and
 // drained by playerSheetDeltaEmit. A runtime sheet mutation (drug, level-up,
@@ -358,11 +365,34 @@ int playerActorAppendixSave(File* stream)
         }
     }
 
+    // This world's id, once a client has been told one. Last, behind its own magic.
+    if (gWorldIdHigh != 0 || gWorldIdLow != 0) {
+        if (fileWriteInt32(stream, kWorldIdMagic) == -1
+            || fileWriteInt32(stream, static_cast<int>(gWorldIdHigh)) == -1
+            || fileWriteInt32(stream, static_cast<int>(gWorldIdLow)) == -1) {
+            return -1;
+        }
+    }
+
     return 0;
+}
+
+void coopWorldId(unsigned int* high, unsigned int* low)
+{
+    if (gWorldIdHigh == 0 && gWorldIdLow == 0) {
+        std::random_device random;
+        gWorldIdHigh = random() ^ static_cast<unsigned int>(time(nullptr));
+        gWorldIdLow = random() | 1;
+    }
+    *high = gWorldIdHigh;
+    *low = gWorldIdLow;
 }
 
 int playerActorAppendixLoad(File* stream)
 {
+    gWorldIdHigh = 0; // the loaded save says which world this is, or none
+    gWorldIdLow = 0;
+
     // ►►►► DO NOT USE fileReadInt32 TO DETECT EOF HERE, AND THAT IS NOT A STYLE
     // PREFERENCE — IT COST EVERY SOLO SAVE ON DISK. fileReadInt32 tests
     // `xfileRead(...) == -1` (db.cc), but xfileRead returns a size_t COUNT OF
@@ -492,6 +522,8 @@ int playerActorAppendixLoad(File* stream)
         }
     }
 
+    partyOtherPlayersRepairItemScripts();
+
     // Applied AFTER the registry is populated: the block is keyed by slot, and
     // slot 0's row is gDudeProto itself, so a misread here corrupts the live
     // host — fail loud, never half-apply.
@@ -566,6 +598,21 @@ int playerActorAppendixLoad(File* stream)
             fprintf(stderr, "player_sheet: appendix skill use row %d read failed\n", slot);
             return -1;
         }
+    }
+
+    // The world's id. EOF = a save from before the section existed. A COUNTED read.
+    unsigned char worldBytes[12];
+    if (fileRead(worldBytes, 1, sizeof(worldBytes), stream) != sizeof(worldBytes)) {
+        return 0;
+    }
+    unsigned int words[3];
+    for (int i = 0; i < 3; i++) {
+        words[i] = (static_cast<unsigned int>(worldBytes[i * 4]) << 24) | (worldBytes[i * 4 + 1] << 16)
+            | (worldBytes[i * 4 + 2] << 8) | worldBytes[i * 4 + 3];
+    }
+    if (words[0] == static_cast<unsigned int>(kWorldIdMagic)) {
+        gWorldIdHigh = words[1];
+        gWorldIdLow = words[2];
     }
 
     return 0;

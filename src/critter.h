@@ -86,6 +86,7 @@ int radiationEventRead(File* stream, void** dataPtr);
 int radiationEventWrite(File* stream, void* data);
 DamageType critterGetDamageType(Object* critter);
 int killsIncByType(KillType killType);
+void killsSetAll(const int* counts, int count); // a co-op client takes the server's
 int killsGetByType(KillType killType);
 int killsLoad(File* stream);
 int killsSave(File* stream);

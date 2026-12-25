@@ -1,6 +1,7 @@
 #include "server_worldmap.h"
 #include "script_settings.h"
 #include "server_loop.h"
+#include "server_players.h" // playerActorAnyAlive
 
 #include <cstdio>
 #include <vector>
@@ -258,7 +259,8 @@ int worldmapServerDriver()
     gWorldmapServerDriverActive = true;
 
     while (true) {
-        if (_game_user_wants_to_quit != 0) {
+        // Nobody left to travel (the story was lost on the road): the wipe rules take over.
+        if (_game_user_wants_to_quit != 0 || !playerActorAnyAlive()) {
             break;
         }
 
@@ -351,6 +353,10 @@ int worldmapServerDriver()
                 sfall_gl_scr_process_server(true);
                 scriptSettingsSendChanges();
                 haveIntent = worldmapIntentPeek(&intent);
+                if (!playerActorAnyAlive()) {
+                    haveIntent = false;
+                    break;
+                }
             }
         }
 
@@ -533,6 +539,8 @@ int worldmapServerDriver()
         if (localMapEnter) {
             wmRunLocalMapEnterHook(&map);
         }
+        // The next line already frees the map's objects, ahead of mapLoad's hook.
+        mapRunBeforeUnloadHook();
         wmTransitionSaveMap();
         wmTransitionSuspendScripts();
         

@@ -1,6 +1,7 @@
 #include "script_request_handler_server.h"
 
 #include <cstdio>
+#include <optional>
 #include "critter.h"
 #include "endgame.h"
 #include "elevator.h" // elevatorResolveStartLevel — where the rider's gauge starts
@@ -12,11 +13,13 @@
 #include "game_dialog.h"
 #include "game_movie.h" // gameMovieServerBarrierForAll
 #include "script_request_handler.h"
+#include "server_loop.h" // serverDedicatedActive
 #include "server_control.h" // dialog DRIVE ownership — who started this conversation
 #include "server_players.h" // ServerActorScope / playerActorAt
 #include "server_script_rules.h" // serverMatchTalk — who the talk after a boxing match is for
 #include "server_trade.h" // serverTradeCancel — a parked modal ends an open player trade
 #include "server_worldmap.h"
+#include "tile.h"
 
 namespace fallout {
 
@@ -38,6 +41,43 @@ namespace fallout {
 // no way to enter Sierra, Navarro, the Military Base, Vault City's vault, Vault 15,
 // the Shi Temple or the Wanamingo Mine. When a vanilla feature "just doesn't
 // happen" in co-op, look here first (docs/COOP_COVERAGE.md).
+static bool severalPlayers()
+{
+    return serverDedicatedActive() && playerActorCount() >= 2;
+}
+
+// ►► THE ONE RULE FOR WHO ANSWERS A CONVERSATION. The player whose own action opened it (talk,
+// use, skill, item, stepping on a trigger); otherwise the living, connected player nearest to
+// the speaker on its floor, or on any floor. That player is `dude_obj`, barters, and is the one
+// the page names, for the whole conversation. nullptr: nobody can.
+static Object* conversationPlayer(Object* speaker, Object* opener)
+{
+    if (opener != nullptr && serverControlCanAnswer(playerActorSlotOf(opener))) {
+        return opener;
+    }
+
+    Object* nearest = nullptr;
+    int nearestDistance = 0;
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        if (!serverControlCanAnswer(slot)) {
+            continue;
+        }
+
+        Object* actor = playerActorAt(slot);
+        int distance = 1000000; // another floor
+        if (speaker != nullptr && speaker->tile != -1 && actor->elevation == speaker->elevation) {
+            distance = tileDistanceBetween(actor->tile, speaker->tile);
+        }
+
+        if (nearest == nullptr || distance < nearestDistance) {
+            nearest = actor;
+            nearestDistance = distance;
+        }
+    }
+
+    return nearest;
+}
+
 class ServerScriptRequestHandler : public ScriptRequestHandler {
 public:
     void dialogDriveBegin() override
@@ -47,17 +87,15 @@ public:
         if (serverControlDialogDriveActive()) {
             return;
         }
-        // ►► WHO MAY ANSWER A CONVERSATION A SCRIPT OPENED BY ITSELF (GitHub issue 53,
-        // bugs/083). The page is sent with one player named as the one being asked:
-        // `gDude` at that moment, which under a floor trigger is whoever stepped on it
-        // (the stolen car's parking spot in New Reno). The server took its idea of who
-        // may answer from a note that only the talk and use verbs leave, and nobody
-        // had left one: the answer fell to "the host", or to whoever had last used
-        // something. So the player shown the lines was refused, the host was shown
-        // none, and the server waited on the page with the whole world stopped behind
-        // it. The player the page names is the player who answers it.
-        serverControlSetPendingDialogRequester(playerActorSlotOf(gDude));
-        serverControlBeginDialogDrive();
+        // A script opened a conversation by itself (GitHub issue 53, bugs/083): the player
+        // the page names is the player who answers it, and is `dude_obj` until it closes.
+        Object* opener = serverDialogTakeOpener(gGameDialogSpeaker);
+        Object* driver = severalPlayers() ? conversationPlayer(gGameDialogSpeaker, opener) : gDude;
+        serverControlBeginDialogDrive(playerActorSlotOf(driver));
+        if (severalPlayers() && driver != nullptr) {
+            _scriptedScope.emplace(driver);
+            serverDialogSetPlayer(driver);
+        }
         _scriptedDrive = true;
     }
 
@@ -65,6 +103,8 @@ public:
     {
         if (_scriptedDrive) {
             _scriptedDrive = false;
+            serverDialogSetPlayer(nullptr);
+            _scriptedScope.reset();
             serverControlEndDialogDrive();
         }
     }
@@ -90,43 +130,58 @@ public:
         // written for it: an inner verb scope must not re-anchor the rest of the
         // conversation onto the host on its way out.
         //
-        // A null driver (slot -1: nobody asked, i.e. the NPC opened the conversation
-        // itself) leaves the scope DISENGAGED, so gDude keeps whatever the enclosing
-        // context set. That is today's behavior verbatim, which is what keeps every
-        // golden and the single-actor case byte-identical.
+        // Who that is: conversationPlayer above. With one player nothing changes: no name
+        // means no scope, which keeps every golden byte-identical.
         // Stuart Little's talk after a boxing match opens by itself, for the one who boxed.
+        Object* opener = serverDialogTakeOpener(speaker);
         Object* boxer = serverMatchTalk(speaker);
-        if (boxer != nullptr && !serverControlDialogRequested()) {
-            serverControlSetPendingDialogRequester(playerActorSlotOf(boxer));
+        if (opener == nullptr) {
+            opener = boxer;
         }
-        int driverSlot = serverControlBeginDialogDrive();
+        if (Object* lenny = serverLennyTalk(speaker)) {
+            opener = lenny;
+        }
+        if (severalPlayers()) {
+            opener = conversationPlayer(speaker, opener);
+        }
+        int driverSlot = opener != nullptr ? playerActorSlotOf(opener) : -1;
+        serverControlBeginDialogDrive(driverSlot);
 
-        // Tell the OTHER players why the world just stopped. A conversation parks
-        // the tick in the dialog barrier exactly like a trade does, so from every
-        // other seat the game freezes with no explanation -- and an unexplained
-        // freeze reads as a crash. Same treatment, same reason, as the trade line.
-        //
-        // Emitted BEFORE gameDialogEnter: consoleMessageStyled only buffers, and
-        // the flush comes from the first dialogEmitNode inside the barrier. After
-        // that call we are already blocked.
+        // Who the others are told about, once there is a conversation to wait for: a
+        // talk_p_proc that only floats a line opens none (dialogNodeComing).
         Object* driver = driverSlot >= 0 ? playerActorAt(driverSlot) : nullptr;
-        if (driver != nullptr) {
-            for (int slot = 0; slot < playerActorCount(); slot++) {
-                Object* other = playerActorAt(slot);
-                if (other == nullptr || other == driver) {
-                    continue;
-                }
-                char line[256];
-                snprintf(line, sizeof(line), "%s is talking to %s. Please wait.",
-                    critterGetName(driver), objectGetName(speaker));
-                presenter()->consoleMessageStyled(other->netId, kMsgChannelSystem, line);
-            }
-        }
+        _waitDriver = driver;
+        _waitSpeaker = speaker;
         {
-            ServerActorScope scope(driverSlot >= 0 ? playerActorAt(driverSlot) : nullptr);
+            ServerActorScope scope(driver);
+            serverDialogSetPlayer(driver);
             gameDialogEnter(speaker, 0);
+            serverDialogSetPlayer(nullptr);
         }
+        _waitDriver = nullptr;
         serverControlEndDialogDrive();
+    }
+
+    // Tell the OTHER players why the world just stopped. A conversation parks the tick in the
+    // dialog barrier exactly like a trade does, so from every other seat the game freezes with
+    // no explanation -- and an unexplained freeze reads as a crash. Called before each node is
+    // sent (the node's flush carries the line); said once per conversation.
+    void dialogNodeComing() override
+    {
+        if (_waitDriver == nullptr) {
+            return;
+        }
+        for (int slot = 0; slot < playerActorCount(); slot++) {
+            Object* other = playerActorAt(slot);
+            if (other == nullptr || other == _waitDriver) {
+                continue;
+            }
+            char line[256];
+            snprintf(line, sizeof(line), "%s is talking to %s. Please wait.",
+                critterGetName(_waitDriver), objectGetName(_waitSpeaker));
+            presenter()->consoleMessageStyled(other->netId, kMsgChannelSystem, line);
+        }
+        _waitDriver = nullptr;
     }
 
     // ENDGAME. The script that ends the game (leaving the oil rig) asks for the
@@ -161,6 +216,13 @@ public:
     }
 
     void worldMap() override
+    {
+        worldmapServerDriver();
+    }
+
+    // An exit marked "town map". This engine's town map is the world map with the party on the
+    // spot, where a click on the town shows its districts (wmTownMap runs the same screen).
+    void townMap() override
     {
         worldmapServerDriver();
     }
@@ -230,7 +292,10 @@ public:
     }
 
 private:
+    Object* _waitDriver = nullptr; // whom the "Please wait" line still has to name
+    Object* _waitSpeaker = nullptr;
     bool _scriptedDrive = false; // drive begun by dialogDriveBegin, ended by dialogDriveEnd
+    std::optional<ServerActorScope> _scriptedScope;
 };
 
 static ServerScriptRequestHandler gServerScriptRequestHandler;

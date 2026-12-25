@@ -1,45 +1,69 @@
-Fallout 2 Co-op v2.0.1 (https://github.com/gusmarcum/fallout2-coop)
+Fallout 2 Co-op v2.0.2 (https://github.com/gusmarcum/fallout2-coop)
 
 You need your own Fallout 2 (Steam or GOG, US 1.02d) and Windows 10 or 11,
-64-bit. Everyone must run the same release of this project with identical game
+64-bit. Everybody uses the same release of this project and the same game
 files.
-
-UPDATING FROM 1.4.3 OR OLDER
-Extract the whole zip over the old files: ce.dat is new and the game needs it.
-Everybody has to update. An older game cannot join a 2.0 server, and it does
-not say why. Your saves load, but copy your world folder first anyway.
 
 HOST
 1. Copy your Fallout 2 folder somewhere new, for example D:\Games\Fallout2Coop.
    That copy is the co-op world. Use it for co-op only: never start the
    original game from it.
 2. Extract this zip into that folder, next to master.dat.
-3. Double-click start-server.cmd. The first time, press Enter for a new game.
-   After that, Enter continues the newest co-op save.
-4. Double-click join.cmd, pick your character name, and leave the address
-   empty.
+3. Double-click start-server.cmd and press Enter. The first time this starts a
+   new game. After that, Enter continues the newest co-op save.
+   Leave the window open while you play.
+4. Double-click join.cmd, type a character name, and leave the address empty.
 
 OTHER PLAYERS
-Extract this zip into your own Fallout 2 folder, double-click join.cmd, pick
-your character name, and enter the host's address (for example their ZeroTier
-IP). Your answers are saved in join-settings.cmd; delete it to change them.
-
-BIG MODS
-The Restoration Project, Fallout Et Tu and Fallout Sonora can be played in
-co-op. Install the mod first, then extract this zip over it, and let it replace
-ce.dat. Everybody needs the same mod and version. The README on the project
-page has the details ("With a big mod").
+1. Copy your own Fallout 2 folder somewhere new and extract this zip into it.
+2. Double-click join.cmd, type a character name, then type the host's address
+   (for example their ZeroTier IP).
 
 Your name is your character: use the same one every time, and a different one
-from your friends. Letters, digits, - and _ only.
+from your friends. Letters, digits, - and _ only. join.cmd remembers your
+answers in join-settings.cmd. Delete that file to change them.
 
-Keys: T chat, TAB automap, F6/F7 quicksave/quickload (rewinds everyone),
-click a player to trade, Use on a dead player to revive them.
-Cutscenes play for everyone; the first player to skip one ends it for all.
-Experience is shared: every award pays every connected player in full.
+BIG MODS
+Everybody installs the same mod, in the same version, on their own PC. The mod
+goes in first and this zip goes in second. Let Windows replace files. One
+folder is for one game: do not add a mod to a world you already started.
 
-Play over a VPN such as ZeroTier. Never forward the game port (9300) to the
-internet. If a friend can't connect, check that Windows Firewall on the host
-allows f2_server.exe. Windows may warn about an unsigned exe the first time:
-More info, then Run anyway.
-To stop the server, press F6 in game to quicksave, then close the server window.
+Restoration Project (tested with RPU 2.4.34)
+1. Copy your Fallout 2 folder and extract the mod's zip into the copy.
+2. Double-click rpu-install.bat there. Afterwards there is a folder backup\rpu.
+3. Extract this zip into the same folder, next to master.dat.
+It worked if the server window says "21 of the mods' always-running scripts
+started".
+
+Fallout Et Tu (tested with 2.0, needs Fallout 1 as well)
+1. Copy your Fallout 2 folder and extract the mod's zip into the copy. You get
+   a folder Fallout1in2.
+2. Run undat.exe in Fallout1in2. Choose the MASTER.DAT of your Fallout 1, and
+   Fallout1in2 as the target.
+3. Extract this zip INTO Fallout1in2, not into the folder around it.
+4. Start start-server.cmd and join.cmd from inside Fallout1in2.
+It worked if the server window says "a new game starts on V13ent.map".
+
+Fallout: Sonora (tested with the English 1.16.4, a complete game of its own)
+1. Extract the game to a new folder. Do not mix it with Fallout 2.
+2. Extract this zip into it, next to its master.dat.
+3. Open extras\sonora, copy the data folder in there, and paste it into the
+   game folder. Say yes when Windows asks to merge.
+It worked if the Pip-Boy says the year is 2167.
+
+KEYS
+T chat (Enter on the travel map), TAB automap, P Pip-Boy, F6 quicksave,
+F7 quickload (takes everybody back), talk to a player to trade, use a dead
+player to revive them.
+
+UPDATING
+Everybody updates at the same time. Copy your world folder first as a backup,
+then extract the whole zip over the old files. Saves from 1.4.2 and later load.
+
+IF A FRIEND CAN'T CONNECT
+Play over a VPN such as ZeroTier, and never forward the game port (9300) to the
+internet. Check that Windows Firewall on the host allows f2_server.exe. Windows
+may warn about an unknown program the first time: More info, then Run anyway.
+
+To stop the server, press F6 in the game to quicksave, then close the server
+window.

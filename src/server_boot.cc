@@ -33,6 +33,7 @@
 #include "scripts.h"
 #include "server_players.h"
 #include "server_anim.h" // serverAnimPackRuleInstall
+#include "server_admin.h" // serverAdminNewestSave
 #include "server_script_rules.h"
 #include "settings.h"
 #include "sfall_arrays.h"
@@ -361,28 +362,6 @@ static int serverLoadMap(const char* mapName)
     return rc;
 }
 
-// First unblocked tile in a growing ring around `center` on `elevation`, or -1.
-// Same primitives the AI flee path uses (tileGetTileInDirection + the blocking
-// probe); deliberately conservative — a spawn that lands inside a wall would
-// leave an actor unable to move, which is worse than failing the boot.
-static int serverFindFreeTileNear(int center, MapElevation elevation)
-{
-    for (int dist = 1; dist <= 6; dist++) {
-        for (Rotation rot = ROTATION_FIRST; rot < ROTATION_COUNT; rot++) {
-            int tile = tileGetTileInDirection(center, rot, dist);
-            if (tile == -1 || tile == center) {
-                continue;
-            }
-
-            if (_obj_blocking_at(nullptr, tile, elevation) == nullptr) {
-                return tile;
-            }
-        }
-    }
-
-    return -1;
-}
-
 // All six sheet classes for ONE slot, in the same order the bulk seeders run.
 // ⚠ SEED ALL SIX OR THE ACTOR IS A CHIMERA (PLAYER_SHEET_DESIGN.md stage 2):
 // seeding skills but not level is not cosmetic — the level a player stands at
@@ -441,10 +420,9 @@ int serverSpawnPlayerActor(int slot)
 
     // _obj_copy inserted the copy at the SOURCE's tile (it never places),
     // so without this every actor stands inside the host.
-    int tile = serverFindFreeTileNear(gDude->tile, gDude->elevation);
+    int tile = playerActorFindFreeTileNear(gDude->tile, gDude->elevation);
     if (tile == -1) {
-        debugPrint("server-boot: no free tile near the host for actor %d\n", slot);
-        return -1;
+        tile = gDude->tile; // co-locate rather than refuse the player (map.cc's rule)
     }
 
     objectSetLocation(extra, tile, gDude->elevation, nullptr);
@@ -535,7 +513,16 @@ int serverBootSubsystems(int argc, char** argv)
     // visited maps in is shared with every game client started there (bugs/032).
     mapStateGuardEnable();
 
-    return serverInitSubsystems(argc, argv) != 0 ? -1 : 0;
+    if (serverInitSubsystems(argc, argv) != 0) {
+        return -1;
+    }
+
+    // Saves that were cut off go back before anything lists them or picks the newest.
+    for (int slot = 0; slot < kSaveSlotSpace; slot++) {
+        savegameRecoverSlot(slot);
+    }
+
+    return 0;
 }
 
 int serverBootNewWorld(const char* mapName)
@@ -717,6 +704,7 @@ int serverBootFinish(bool spawnExtras)
     // only — policy never goes in the interpreter, and no other binary installs
     // these, so client/probe/golden script behavior is untouched.
     serverScriptRulesInstall();
+    serverScriptRulesSetNewestSave(serverAdminNewestSave);
     serverAnimPackRuleInstall();
 
     // Player bodies other than the host start PARKED (offline). A persisted co-op

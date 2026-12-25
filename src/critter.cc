@@ -853,6 +853,13 @@ int killsGetByType(KillType killType)
 }
 
 // 0x42D8C0 critter_kill_count_load
+void killsSetAll(const int* counts, int count)
+{
+    for (int type = 0; type < count && type < KILL_TYPE_DEFAULT_COUNT; type++) {
+        gKillsByType[type] = counts[type];
+    }
+}
+
 int killsLoad(File* stream)
 {
     if (fileReadInt32List(stream, gKillsByType, KILL_TYPE_DEFAULT_COUNT) == -1) {
@@ -1054,8 +1061,12 @@ void critterKill(Object* critter, AnimationType anim, bool refreshRect)
 
     combatForgetKnockdownFall(critter);
 
-    _critterClearObj = critter;
-    queueClearByEventType(EVENT_TYPE_DRUG, _critterClearObjDrugs);
+    if (serverDedicatedActive() && playerActorIs(critter)) {
+        drugEffectEventsEndForDeath(critter);
+    } else {
+        _critterClearObj = critter;
+        queueClearByEventType(EVENT_TYPE_DRUG, _critterClearObjDrugs);
+    }
 
     itemDestroyAllHidden(critter);
 
@@ -1716,7 +1727,7 @@ int critterSetWhoHitMe(Object* critter, Object* hitMe)
     }
 
     if (ProtoId(critter).objectType() == OBJ_TYPE_CRITTER) {
-        if (hitMe == nullptr || critter->data.critter.combat.team != hitMe->data.critter.combat.team || (rollIsFailure(statRoll(critter, STAT_INTELLIGENCE, -1, nullptr)) && (!objectIsPartyMember(critter) || !objectIsPartyMember(hitMe)))) {
+        if (hitMe == nullptr || critter->data.critter.combat.team != hitMe->data.critter.combat.team || (rollIsFailure(statRoll(critter, STAT_INTELLIGENCE, -1, nullptr)) && (!objectIsPartyMember(critter) || !objectIsPartyMember(hitMe)) && !combatPartyPairIgnored(critter, hitMe))) {
             critter->data.critter.combat.whoHitMe = hitMe;
             if (hitMe == gDude) {
                 reactionSetValue(critter, -3);

@@ -14,6 +14,8 @@
 #include "skilldex.h"
 #include "animation.h"
 #include "art.h"
+#include "wire_defs.h" // kCoopRelease
+#include "coop_data.h"
 #include "automap.h" // automapShow — the Motion Sensor opens OUR automap
 #include "autorun.h"
 #include "barter_intent.h"
@@ -1064,6 +1066,10 @@ static void viewerPlayPartyWipe(ClientConnection& conn)
             alive = false;
             break;
         }
+        clientViewerPlayPendingMovie(); // the server holds the new world until it is seen
+        if (conn.blobDeferred()) {
+            conn.applyDeferredBlob();
+        }
         inputGetInput(); // keeps the window serviced; no modal is up, so nothing acts on keys
         scheduler.finishUpdate();
     }
@@ -1396,6 +1402,10 @@ static void viewerHoldForNewWorld(ClientConnection& conn)
             alive = false;
             break;
         }
+        clientViewerPlayPendingMovie(); // the server holds the new world until it is seen
+        if (conn.blobDeferred()) {
+            conn.applyDeferredBlob();
+        }
         inputGetInput(); // keeps the window serviced; no modal is up, so nothing acts on keys
         scheduler.finishUpdate();
     }
@@ -1408,6 +1418,114 @@ static void viewerHoldForNewWorld(ClientConnection& conn)
     }
     tileWindowRefresh();
     paletteFadeTo(_cmap);
+}
+
+// Say in a box why the game is about to close. The window is a GUI program's, so what
+// goes to stderr is seen by nobody. A client with no window (the checks) has nobody to
+// press the button and is not stopped, unless F2_CLIENT_NOTICE asks for the box.
+static void viewerTellPlayer(const char* title, const char* first, const char* second, const char* third)
+{
+    fprintf(stderr, "client-viewer: notice: %s | %s | %s | %s\n", title, first, second, third);
+    debugPrint("client-viewer: notice: %s | %s | %s | %s\n", title, first, second, third);
+
+    const char* driver = SDL_GetCurrentVideoDriver();
+    if (driver != nullptr && (strcmp(driver, "dummy") == 0 || strcmp(driver, "offscreen") == 0)
+        && getenv("F2_CLIENT_NOTICE") == nullptr) {
+        return;
+    }
+
+    colorPaletteLoad("color.pal");
+    paletteFadeTo(_cmap);
+    mouseShowCursor();
+    gameMouseSetCursor(MOUSE_CURSOR_ARROW);
+    keyboardReset();
+    inputEventQueueReset();
+    const char* body[] = { first, second, third };
+    showDialogBox(title, body, 3, 169, 116, _colorTable[32328], nullptr, _colorTable[32328], DialogBoxOptions::Large);
+}
+
+// The box for a game whose files are not the host's. The server is told first, so
+// whoever runs it can see why the friend never arrived.
+static void viewerTellOtherData(ClientConnection& conn)
+{
+    char line[96];
+    snprintf(line, sizeof(line), "otherdata %s", coopDataName());
+    conn.sendLine(line);
+
+    std::string host = conn.serverDataName();
+    if (host == coopDataName()) {
+        char same[64];
+        snprintf(same, sizeof(same), "Both are %.30s,", host.c_str());
+        viewerTellPlayer("Your game files differ from the host's.", same,
+            "but the version or options differ.", "Install exactly what the host has.");
+    } else {
+        char theirs[64];
+        char ours[64];
+        snprintf(theirs, sizeof(theirs), "Host: %.33s", host.c_str());
+        snprintf(ours, sizeof(ours), "You: %.34s", coopDataName());
+        viewerTellPlayer("Your game files differ from the host's.", theirs, ours,
+            "Install what the host has, then join.");
+    }
+}
+
+// While a login is held the world on screen belongs to the first player, HUD and all, so it
+// is covered and the wait is said. Returns the cover, or -1 once there is nothing to say.
+static void viewerDrawHeld(int win, bool fight)
+{
+    const char* lines[] = { fight ? "A fight is going on." : "Waiting to join.",
+        fight ? "You will join when the fight is over." : "You will join in a moment." };
+    windowFill(win, 0, 0, screenGetWidth(), screenGetHeight(), _colorTable[0]);
+    fontSetCurrent(101);
+    for (int line = 0; line < 2; line++) {
+        windowDrawText(win, lines[line], 0, (screenGetWidth() - fontGetStringWidth(lines[line])) / 2,
+            screenGetHeight() / 2 + line * (fontGetLineHeight() + 4), COLOR_GREEN | DRAW_TEXT_FLAG_NO_BG);
+    }
+    windowRefresh(win);
+    fprintf(stderr, "client-viewer: held at the door, said so on screen: %s %s\n", lines[0], lines[1]);
+}
+
+// One line in the message window for a player who got in with other files.
+static void viewerTellOtherFiles(ClientConnection& conn)
+{
+    char line[96];
+    snprintf(line, sizeof(line), "otherfiles %s", coopDataName());
+    conn.sendLine(line);
+
+    char text[192];
+    snprintf(text, sizeof(text), "Your game files are not exactly the host's (host: %.40s). If things look wrong, install the same files.",
+        conn.serverDataName().c_str());
+    fprintf(stderr, "client-viewer: told: %s\n", text);
+    displayMonitorAddMessage(text);
+}
+
+static void viewerTellWhyItEnded(ClientConnection& conn)
+{
+    if (conn.otherData()) {
+        viewerTellOtherData(conn);
+    } else if (conn.loadFailed()) {
+        viewerTellPlayer("The host's world did not load.", "Your game files may differ from the",
+            "host's. Install the same game, mods", "and co-op release, then join again.");
+    } else if (conn.otherRelease()) {
+        char versions[64];
+        std::string server = conn.serverRelease();
+        snprintf(versions, sizeof(versions), "Server: %s. This game: %s.",
+            server.empty() ? "older" : server.c_str(), kCoopRelease);
+        viewerTellPlayer("The server runs another version.", versions,
+            "Everyone needs the same release.", "Update, then start join.cmd again.");
+    } else if (conn.worldFull()) {
+        viewerTellPlayer("The server would not let you in.", "This world already has 8 characters.",
+            "Join with one of their names (delete", "join-settings.cmd) or ask the host.");
+    } else if (conn.blobLoaded() && !conn.everBoundToSlot()) {
+        // Sent the world and never given a character: the server refused the login.
+        char who[64];
+        const char* name = getenv("F2_PLAYER_NAME");
+        snprintf(who, sizeof(who), "Is %.31s already playing?", name != nullptr ? name : "that name");
+        viewerTellPlayer("The server would not let you in.", who,
+            "Close that game, or use another name", "(delete join-settings.cmd). Then retry.");
+    } else {
+        viewerTellPlayer("Lost the connection to the server.", "It may have stopped, or the network",
+            "dropped. Start join.cmd again", "to get back in.");
+    }
 }
 
 static int mainClientViewer(const char* connectSpec)
@@ -1458,6 +1576,12 @@ static int mainClientViewer(const char* connectSpec)
                         break;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                // Said now, not after the friend has made a character for nothing.
+                if (probe.otherData() || probe.otherRelease()) {
+                    viewerTellWhyItEnded(probe);
+                    probe.close();
+                    return 1;
                 }
                 accountKnownOnServer = state == kAccountKnown;
                 debugPrint("client-viewer: account '%s' is %s on this server; %s\n", nameEarly,
@@ -1594,6 +1718,8 @@ static int mainClientViewer(const char* connectSpec)
     if (!conn.connect(host, port)) {
         debugPrint("client-viewer: connect to %s:%d failed\n", host, port);
         windowDestroy(win);
+        viewerTellPlayer("Could not reach the server.", "Is it running, and is the address",
+            "right? It is in join-settings.cmd.", "Then start join.cmd again.");
         main_unload_new();
         return 1;
     }
@@ -1601,11 +1727,46 @@ static int mainClientViewer(const char* connectSpec)
 
     // Block (while keeping the window alive) until the join snapshot has been
     // received and loaded — the world becomes present via the decoder's mapLoad.
+    // A server that is on the world map (or in a scene) sends nothing until that is over.
+    unsigned int waitStart = getTicks();
+    bool waitTold = false;
+    bool tradeTold = false;
     while (conn.blobLoaded() == false) {
+        if (!tradeTold && conn.tradeWait()) {
+            tradeTold = true;
+            waitTold = true;
+            const char* lines[] = { "Two players are trading.", "You will join when the trade is over." };
+            windowFill(win, 0, 0, screenGetWidth(), screenGetHeight(), _colorTable[0]);
+            fontSetCurrent(101);
+            for (int line = 0; line < 2; line++) {
+                windowDrawText(win, lines[line], 0, (screenGetWidth() - fontGetStringWidth(lines[line])) / 2,
+                    screenGetHeight() / 2 + line * (fontGetLineHeight() + 4), COLOR_GREEN | DRAW_TEXT_FLAG_NO_BG);
+            }
+            windowRefresh(win);
+            fprintf(stderr, "client-viewer: held at the door, said so on screen: %s %s\n", lines[0], lines[1]);
+            const char* name = getenv("F2_PLAYER_NAME");
+            if (name != nullptr && name[0] != '\0') {
+                char waiting[96];
+                snprintf(waiting, sizeof(waiting), "waiting %s", name);
+                conn.sendLine(waiting);
+            }
+        }
+        if (!waitTold && getTicksSince(waitStart) > 5000) {
+            waitTold = true;
+            const char* lines[] = { "Waiting for the server.", "If the party is travelling, talking or watching a movie, you will join after that." };
+            fontSetCurrent(101);
+            for (int line = 0; line < 2; line++) {
+                windowDrawText(win, lines[line], 0, (screenGetWidth() - fontGetStringWidth(lines[line])) / 2,
+                    screenGetHeight() / 2 + line * (fontGetLineHeight() + 4), COLOR_GREEN | DRAW_TEXT_FLAG_NO_BG);
+            }
+            windowRefresh(win);
+            fprintf(stderr, "client-viewer: waiting for the server, said so on screen\n");
+        }
         if (!conn.pump()) {
             debugPrint("client-viewer: stream error before snapshot\n");
-            conn.close();
             windowDestroy(win);
+            viewerTellWhyItEnded(conn);
+            conn.close();
             main_unload_new();
             return 1;
         }
@@ -1767,6 +1928,13 @@ static int mainClientViewer(const char* connectSpec)
         conn.sendLine(handCmd);
     }
 
+    // A login the server holds: see viewerDrawHeld. Only on the way in, never once we stood
+    // in the world.
+    bool gotIn = playerName == nullptr || playerName[0] == '\0';
+    int heldWin = -1;
+    bool heldFight = false;
+    unsigned int heldSince = getTicks();
+
     // Combat presentation gate (COMBAT_CLIENT_DESIGN.md §3.c). While the viewer owes
     // combat animation — it is not our turn, an attack replay is playing/queued, or
     // we just committed an action the server hasn't answered yet — vanilla shows the
@@ -1797,6 +1965,8 @@ static int mainClientViewer(const char* connectSpec)
     // STARTS, not for as long as it lasts (see the chat block in the loop).
     bool sayWasInCombat = false;
 
+    bool lostServer = false;
+    bool toldOtherFiles = false;
     while (viewerKeepRunning()) {
 
         // ►► RECONCILE DIALOG WINDOWS TO THE LATCHED WIRE STATE (viewer-modal I2/I6).
@@ -1879,6 +2049,29 @@ static int mainClientViewer(const char* connectSpec)
         // viewer can never mutate the sim; the standard mouse pump still runs harmlessly.
         int keyCode = inputGetInput();
 
+        if (!gotIn) {
+            if (conn.bodyPlaced()) {
+                gotIn = true;
+                if (heldWin != -1) {
+                    windowDestroy(heldWin);
+                    heldWin = -1;
+                    tileWindowRefresh();
+                }
+            } else if (getTicksSince(heldSince) > 2000) {
+                if (heldWin == -1) {
+                    heldWin = windowCreate(0, 0, screenGetWidth(), screenGetHeight(), _colorTable[0], WINDOW_NONE);
+                    heldFight = conn.inCombat();
+                    viewerDrawHeld(heldWin, heldFight);
+                } else if (heldFight != conn.inCombat()) {
+                    heldFight = conn.inCombat();
+                    viewerDrawHeld(heldWin, heldFight);
+                }
+                if (keyCode != KEY_ESCAPE) {
+                    keyCode = -1; // the server takes nothing from us yet; Esc still leaves
+                }
+            }
+        }
+
         // LALT toggles the highlight-lootables overlay. Safe in the viewer: it only
         // sets client-side outlines (rendering), never touches the sim.
         lootHighlightUpdate();
@@ -1888,25 +2081,20 @@ static int mainClientViewer(const char* connectSpec)
         // modal of its own (viewer-modal design of record: a new screen copies
         // DIALOG's flag+dispatch shape, never barter's blocking loop). Order matters:
         //
-        // 1. THE START OF A FIGHT FORCE-CLOSES IT, before any key is read. Combat entry
-        //    clears the screen of UI, and a box left open from peacetime would otherwise
-        //    keep eating the keys that drive the fight, the RETURN that ends combat
-        //    included. The draft is discarded: it was written for a peacetime room.
-        //    On the edge, not for as long as the fight lasts: this test used to run on
-        //    every frame of a fight, so the box that 'T' opens in combat (rule 3) was
-        //    closed again by the very next frame and nobody could talk mid-fight
-        //    (bugs/034). A box opened DURING the fight is the player's own doing and
-        //    stays until they send or cancel it.
+        // 1. THE START OF A FIGHT LEAVES IT OPEN. A player typing at that moment keeps the
+        //    draft and ends it with Enter or Esc, as in a box opened during the fight
+        //    (bugs/034). Closing it sent the rest of the word to the game as hotkeys and
+        //    their Enter asked to end the fight. Only a box left empty for a few seconds
+        //    closes. Keyboard keys reach the box before any screen (client_say.cc).
         // 2. While it IS open it gets first refusal on every key, so typing cannot
         //    leak into the gameplay dispatch below ("a" toggling combat mid-sentence).
-        // 3. RETURN opens it, but only OUT of combat and only when no dialog owns the
-        //    screen — in combat RETURN already means "attempt to end combat", and that
+        // 3. RETURN opens it, but only OUT of combat: in combat RETURN already means "attempt to end combat", and that
         //    binding is load-bearing (it is also what the interface-bar button posts).
         //    'T' opens it anywhere.
         {
             bool inCombatNow = conn.inCombat();
-            if (inCombatNow && !sayWasInCombat && clientSayActive()) {
-                clientSayCancel();
+            if (inCombatNow && !sayWasInCombat) {
+                clientSayFightStarted();
             }
             sayWasInCombat = inCombatNow;
         }
@@ -1926,7 +2114,7 @@ static int mainClientViewer(const char* connectSpec)
             wasDead = dead;
         }
         bool sayConsumedKey = false;
-        if (clientSayActive()) {
+        if (clientSayActive() && keyCode != KEY_ESCAPE) {
             sayConsumedKey = clientSayHandleKey(keyCode);
         } else if (keyCode == KEY_RETURN && !conn.inCombat() && !clientDialogActive()) {
             clientSayOpen();
@@ -1935,6 +2123,13 @@ static int mainClientViewer(const char* connectSpec)
             // 'T' opens chat in AND out of combat. Enter cannot in combat: there it
             // is vanilla's end-combat key (the in-combat block below), so players had
             // no way to talk mid-fight.
+            clientSayOpen();
+            sayConsumedKey = true;
+        } else if (clientDialogActive()
+            && (clientDialogWatching() ? keyCode == KEY_RETURN || keyCode == KEY_LOWERCASE_T || keyCode == KEY_UPPERCASE_T
+                                       : keyCode == KEY_RETURN && !clientBarterActive())) {
+            // Under a conversation too: those who watch have no other use for the keys, and
+            // for the one who talks 'T' is the way back from a trade.
             clientSayOpen();
             sayConsumedKey = true;
         }
@@ -2346,6 +2541,7 @@ static int mainClientViewer(const char* connectSpec)
                 MessageListItem messageListItem;
                 char title[128];
                 strcpy(title, getmsg(&gMiscMessageList, &messageListItem, 7));
+                ScopedGameMode gm(GameMode::kQuitConfirmation); // keeps the wire serviced
                 showDialogBox(title, nullptr, 0, 192, 116, _colorTable[32328], nullptr, _colorTable[32328], DialogBoxOptions::None);
             } else {
                 soundPlayFile("ib1p1xx1");
@@ -2608,8 +2804,15 @@ static int mainClientViewer(const char* connectSpec)
             int elevator;
             int startLevel;
             if (conn.takeElevatorPrompt(&elevator, &startLevel)) {
-                int level = elevatorPickLevel(elevator, startLevel);
-                if (level >= 0) {
+                int level;
+                clientViewerTakeForcedScreenClose(); // forget one left over from an earlier screen
+                {
+                    // A screen like the others: the wire is serviced under it, and a
+                    // fight, a new map, a death or a wipe closes it.
+                    ScopedGameMode gm(GameMode::kElevator);
+                    level = elevatorPickLevel(elevator, startLevel);
+                }
+                if (level >= 0 && !clientViewerTakeForcedScreenClose()) {
                     clientViewerElevatorRide(level);
                 } else {
                     // Escaped (or the screen could not open): release the offer, or the
@@ -2721,7 +2924,7 @@ static int mainClientViewer(const char* connectSpec)
         // Apply the live wire: decode every frame that has arrived and mutate the
         // local sim (pure state setters). objectSetLocation etc. invalidate the
         // tile rects, so the next renderPresent redraws the moved objects.
-        if (!conn.pump()) {
+        if (!conn.pump() || conn.worldFull()) {
             debugPrint("client-viewer: server disconnected\n");
             // ►► SAY WHY, ON STDERR. If we were never bound to a slot, the server refused
             // our login and closed the socket rather than leave us connected-but-unbound —
@@ -2729,7 +2932,9 @@ static int mainClientViewer(const char* connectSpec)
             // IN (the server kicks the second attempt; see server_control.cc). The wire has
             // no per-session channel to carry a reason, so this is reported from our side
             // rather than quoted from the server; the server prints the authoritative line.
-            if (!conn.everBoundToSlot()) {
+            if (conn.worldFull()) {
+                fprintf(stderr, "client-viewer: the world has no free character.\n");
+            } else if (!conn.everBoundToSlot()) {
                 const char* who = getenv("F2_PLAYER_NAME");
                 fprintf(stderr, "client-viewer: disconnected WITHOUT ever being bound to a player"
                                 " slot — the server refused this login.\n");
@@ -2740,7 +2945,13 @@ static int mainClientViewer(const char* connectSpec)
             } else {
                 fprintf(stderr, "client-viewer: server disconnected.\n");
             }
+            lostServer = true;
             break;
+        }
+        clientViewerPlayPendingMovie();
+        if (!toldOtherFiles && conn.otherFiles() && conn.everBoundToSlot()) {
+            toldOtherFiles = true;
+            viewerTellOtherFiles(conn);
         }
 
         // A rebaseline blob was applied mid-run (another viewer joined, or a map
@@ -2969,6 +3180,16 @@ static int mainClientViewer(const char* connectSpec)
     }
 
     clientViewerRemoveServiceTicker(); // unregister the modal ticker before conn is destroyed
+    clientSayCancel(); // the keyboard is the box's only while the session lasts
+    if (heldWin != -1) {
+        windowDestroy(heldWin);
+    }
+    if (conn.everBoundToSlot() && !conn.loadFailed()) {
+        automapSaveCurrent(); // the map we are on, too
+    }
+    if (lostServer && _game_user_wants_to_quit == 0) {
+        viewerTellWhyItEnded(conn);
+    }
     conn.close();
     scriptsDisable();
     presReset(); // end any in-flight replay/door reg_anim before the world unloads

@@ -4,6 +4,8 @@
 
 #include "server_control.h"
 
+#include "coop_data.h"
+
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -213,33 +215,52 @@ static void serverControlRefuseActor(Object* actor, const char* fmt, ...)
     va_end(args);
 }
 
-// Dialog DRIVE ownership (server_control.h). Two values, both registry slots:
-// the requester is a one-tick handoff from the TALK verb to the dialog entry
-// point; the driver is live for the conversation's whole life.
-static int gPendingDialogRequesterSlot = -1;
+// Dialog DRIVE ownership (server_control.h): the registry slot of the player who answers, live
+// for the conversation's whole life, and the session they held when it began.
 static int gDialogDriverSlot = -1;
+static int gDialogDriverSession = kNoSessionId;
 
-void serverControlSetPendingDialogRequester(int slot)
+void serverControlBeginDialogDrive(int slot)
 {
-    gPendingDialogRequesterSlot = slot;
-}
-
-bool serverControlDialogRequested()
-{
-    return gPendingDialogRequesterSlot >= 0;
-}
-
-int serverControlBeginDialogDrive()
-{
-    gDialogDriverSlot = gPendingDialogRequesterSlot;
-    gPendingDialogRequesterSlot = -1; // consumed: never attribute the NEXT one
-    return gDialogDriverSlot;
+    gDialogDriverSlot = slot;
+    gDialogDriverSession = slot >= 0 ? serverControlSessionForSlot(slot) : kNoSessionId;
 }
 
 void serverControlEndDialogDrive()
 {
     gDialogDriverSlot = -1;
-    gPendingDialogRequesterSlot = -1;
+    gDialogDriverSession = kNoSessionId;
+}
+
+bool serverControlCanAnswer(int slot)
+{
+    Object* actor = slot >= 0 ? playerActorAt(slot) : nullptr;
+    return actor != nullptr && !critterIsDead(actor) && playerActorOnline(slot)
+        && serverControlSessionForSlot(slot) != kNoSessionId;
+}
+
+// Has the open conversation lost the one who answers it? A debug command port does not
+// make up for that: the world would stand until somebody typed into it.
+bool serverControlDialogDriverLost()
+{
+    if (!serverDedicatedActive() || playerActorCount() < 2) {
+        return false;
+    }
+
+    if (gDialogDriverSlot >= 0) {
+        Object* actor = playerActorAt(gDialogDriverSlot);
+        return actor == nullptr || critterIsDead(actor)
+            || (gDialogDriverSession != kNoSessionId
+                && serverControlSessionForSlot(gDialogDriverSlot) == kNoSessionId);
+    }
+
+    // Nobody was named: lost if players are connected and none of them can speak.
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        if (serverControlCanAnswer(slot)) {
+            return false;
+        }
+    }
+    return serverControlHasClaimant();
 }
 
 bool serverControlDialogDriveActive()
@@ -518,6 +539,30 @@ static int interactionCarriedQty(Object* actor, int pid)
 // the outcome: a console line printed meanwhile (a door script's "You failed to pick the
 // lock", the engine's "That door is locked") is that player's, and everyone else used to
 // read it as their own (GitHub issue 25). playerInteractionActor, server_players.h.
+// The original never lets time pass under a conversation or a trade: there is only the
+// one player. Here another could, so they are told why not.
+static bool refusedWhileOthersBusy(int sessionId, Object* actor, const char* what)
+{
+    if (_gdialogActive() || serverControlDialogDriveActive()) {
+        Object* talker = playerActorAt(gDialogDriverSlot > 0 ? gDialogDriverSlot : 0);
+        serverControlRefuse(sessionId, "You can't %s while %s is talking.", what,
+            talker != nullptr ? critterGetName(talker) : "someone");
+        presenter()->flushNow();
+        return true;
+    }
+    if (serverTradeActive()) {
+        for (int slot = 0; slot < playerActorCount(); slot++) {
+            Object* other = playerActorAt(slot);
+            if (other != nullptr && other != actor && serverTradeInvolves(other)) {
+                serverControlRefuse(sessionId, "You can't %s while %s is trading.", what,
+                    critterGetName(other));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void interactionFireBody(int verb, Object* actor, Object* target, int arg);
 
 static void interactionFire(int verb, Object* actor, Object* target, int arg)
@@ -538,12 +583,6 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
     int rc = 0;
     switch (verb) {
     case kInteractUse:
-        // Scenery with a use_p_proc that opens a conversation (the Gecko power
-        // plant terminals, consoles) never passes through the TALK request, so
-        // the drive stayed unowned (host-only) and every non-host dsay/dend was
-        // refused: the terminal printed its description and went dead. Attribute
-        // a conversation the script opens to this player, exactly as TALK does.
-        serverControlSetPendingDialogRequester(playerActorSlotOf(actor));
         rc = _action_use_an_object(actor, target); // scenery: routes doors/ladders/stairs
         fprintf(stderr, "f2_server: interact FIRE use netId=%d rc=%d actorTile=%d targetTile=%d\n",
             target->netId, rc, actor->tile, target->tile);
@@ -587,9 +626,8 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
         // server-no-op reg_anim callback (actions.cc:2076-2077).
         //
         // Latch WHO asked, beside the request itself, because the conversation that
-        // opens from it is theirs to drive. The two travel together: this runs at
-        // the arrival of the approach walk the same player started, and the request
-        // is drained the same tick.
+        // opens from it is theirs to drive. The two travel together, and stay until
+        // the request is served, after any conversation that is open now.
         //
         // Keyed off the ACTOR rather than the session that sent the verb: this is a
         // deferred outcome, so the actor is the identity that survived the walk (the
@@ -606,7 +644,7 @@ static void interactionFireBody(int verb, Object* actor, Object* target, int arg
             serverTradePropose(actor, target);
             break;
         }
-        serverControlSetPendingDialogRequester(playerActorSlotOf(actor));
+        serverDialogNoteOpener(nullptr, target, actor);
         scriptsRequestDialog(target);
         break;
     case kInteractLoot:
@@ -898,6 +936,23 @@ static void serverControlTakeArmorOff(Object* armor)
         objectSetFrmId(gDude, FrmId(bareFid), nullptr);
         objectSetFrame(gDude, 0, nullptr);
     }
+}
+
+// itemMove for the loot verbs. Armor worn by a player's body (a dead player's) leaves
+// its protection behind unless it is taken off the sheet here, and the body it was
+// drawn in with it (the anim stays: they are still lying there).
+static int serverControlLootMove(Object* from, Object* to, Object* item, int quantity)
+{
+    bool worn = playerActorIs(from) && (item->flags & OBJECT_WORN) != 0;
+    int rc = itemMove(from, to, item, quantity);
+    if (rc == 0 && worn) {
+        adjustCritterStatsOnArmorChange(from, item, nullptr);
+        int fid = (from->fid & ~0xFFF) | (protoPlayerActorBareFrmId(from) & 0xFFF);
+        if (artExists(fid)) {
+            objectSetFrmId(from, FrmId(fid), nullptr);
+        }
+    }
+    return rc;
 }
 
 // What the acting player wears, its protection and the body they are drawn in, for the
@@ -1478,6 +1533,16 @@ bool serverControlHasClaimant()
 // standing (claimable premades, and the control/wire gates claim them).
 static std::vector<int> gPendingDespawns;
 
+struct PendingLogin {
+    int sessionId;
+    char name[kAccountNameMaxLength];
+    char token[kAccountTokenMaxLength];
+    bool hasCreateSpec;
+    PlayerCreateSpec createSpec;
+};
+
+static std::vector<PendingLogin> gPendingLogins;
+
 void serverControlBeginDrain(const std::function<bool(int)>& liveSession)
 {
     // Feature A: a combat phase change or a map load ends every actor's busy window —
@@ -1501,6 +1566,12 @@ void serverControlBeginDrain(const std::function<bool(int)>& liveSession)
     // because pollInbound's onLine must not observe the client set — and doing it
     // BEFORE this beat's lines means a session that dropped last beat frees its
     // slot in time for a new claimant this beat.
+    for (size_t i = gPendingLogins.size(); liveSession && i-- > 0;) {
+        if (!liveSession(gPendingLogins[i].sessionId)) {
+            gPendingLogins.erase(gPendingLogins.begin() + i);
+        }
+    }
+
     bool changed = false;
     for (int slot = 0; slot < playerActorCount(); slot++) {
         int sessionId = gBindings[slot];
@@ -1527,6 +1598,7 @@ void serverControlBeginDrain(const std::function<bool(int)>& liveSession)
                     stealSessionCancel("you left the game");
                 }
                 serverMatchPlayerLeft(leaver);
+                sheetEditAbandon(leaver); // a Tag!/Mutate! choice they can no longer make
             }
 
             gBindings[slot] = kNoSessionId;
@@ -1858,15 +1930,6 @@ static const char* serverHostAccountName()
 // of re-minting netIds under a barrier that is holding raw pointers
 // (gGameDialogSpeaker is the documented casualty). Combat is refused explicitly
 // below for the same class of reason.
-struct PendingLogin {
-    int sessionId;
-    char name[kAccountNameMaxLength];
-    char token[kAccountTokenMaxLength];
-    bool hasCreateSpec;
-    PlayerCreateSpec createSpec;
-};
-
-static std::vector<PendingLogin> gPendingLogins;
 
 // Character-creation specs supplied by `create`, held per SESSION until that
 // session's `login` spawns a NEW account (ACCOUNT_IDENTITY_DESIGN.md stage 2).
@@ -1885,6 +1948,32 @@ static std::unordered_map<int, PlayerCreateSpec> gPendingCreateSpecs;
 // about to change. One beat late, correctly addressed.
 static std::vector<std::pair<int, ClaimDisposition>> gPendingGreets;
 
+// A ninth name has no character to take. It is told why, then closed a moment later:
+// closing at once could lose the answer in a queue the fight is still pacing.
+static std::vector<std::pair<int, unsigned int>> gFullKicks;
+
+static void serverControlRefuseFull(int sessionId, const char* name)
+{
+    fprintf(stderr, "f2_server: login '%s' from session %d denied (registry full, %d max)\n",
+        name, sessionId, kMaxPlayerActors);
+    presenter()->accountState(sessionId, kAccountStateWorldFull);
+    gFullKicks.push_back({ sessionId, getTicks() });
+}
+
+// The others are told once who is waiting at the door and for what.
+static void serverControlAnnounceWaiting(const char* name)
+{
+    char line[128];
+    snprintf(line, sizeof(line), "%s is waiting and will join when %s.", name,
+        isInCombat() ? "the fight is over" : serverTradeActive() ? "the trade is over" : "you are done");
+    presenter()->consoleMessageStyled(0, kMsgChannelSystem, line);
+}
+
+bool serverControlLoginPending()
+{
+    return !gPendingLogins.empty();
+}
+
 void serverControlDrainPendingLogins()
 {
     // Greets owed from an earlier beat: the rebaseline has happened, netIds are
@@ -1894,6 +1983,15 @@ void serverControlDrainPendingLogins()
     }
     gPendingGreets.clear();
 
+    for (size_t i = gFullKicks.size(); i-- > 0;) {
+        if (getTicksSince(gFullKicks[i].second) >= 2000) {
+            if (gSessionKicker) {
+                gSessionKicker(gFullKicks[i].first);
+            }
+            gFullKicks.erase(gFullKicks.begin() + i);
+        }
+    }
+
     if (gPendingLogins.empty()) {
         return;
     }
@@ -1902,7 +2000,9 @@ void serverControlDrainPendingLogins()
     // an initiative roster that a new body would not be in, and a rebaseline
     // during combat already costs every client its combat mirror (server_loop.cc).
     // The intent keeps waiting — the player joins when the fight ends.
-    if (isInCombat()) {
+    // A trade between two players holds it too: the join reloads the world and would close
+    // their screens. serverTradeTick bounds a trade (leaver, death, fight, time limit).
+    if (isInCombat() || serverTradeActive()) {
         return;
     }
 
@@ -1937,8 +2037,7 @@ void serverControlDrainPendingLogins()
 
         slot = playerActorCount();
         if (slot >= kMaxPlayerActors) {
-            fprintf(stderr, "f2_server: login '%s' from session %d denied (registry full, %d max)\n",
-                p.name, p.sessionId, kMaxPlayerActors);
+            serverControlRefuseFull(p.sessionId, p.name);
             continue;
         }
 
@@ -2004,6 +2103,14 @@ void serverControlDrainPendingLogins()
 // event, no netId special-casing.
 void serverControlDrainPresence()
 {
+    // Not in an empty game: Stuart's closing talk wants somebody to hear it.
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        if (gBindings[slot] != kNoSessionId) {
+            serverMatchCloseLeft(slot);
+            break;
+        }
+    }
+
     // Never mutate the world mid-fight (the combat roster iterates player
     // bodies) or while a map transition is latched for this beat's tail. The
     // queue and the bound-but-offline state both just wait for the next beat.
@@ -2022,6 +2129,10 @@ void serverControlDrainPresence()
             }
             Object* actor = playerActorAt(slot);
             if (actor == nullptr || !playerActorOnline(slot)) {
+                continue;
+            }
+            if (serverMatchHoldsBody(slot)) {
+                gPendingDespawns.push_back(slot);
                 continue;
             }
             _obj_disconnect(actor, nullptr);
@@ -2106,7 +2217,7 @@ void serverControlPrepareForWorldReload()
     gInventoryOpenSlots.clear();
     gPendingDespawns.clear(); // the bodies they name are about to be destroyed
     gPendingCombatStartSlot = -1;
-    gPendingDialogRequesterSlot = -1;
+    serverScriptRulesForget();
     for (int slot = 0; slot < kMaxPlayerActors; slot++) {
         serverControlSetPendingElevator(slot, -1); // -1 clears the offer
     }
@@ -2186,6 +2297,18 @@ static constexpr int kMaxRestMinutes = 24 * 60;
 // construction and needs no initialisation path to be right.
 static bool gHasPendingElevator[kMaxPlayerActors];
 static int gPendingElevator[kMaxPlayerActors];
+// Where the rider stood when the panel was offered. A pick is only good from there.
+static unsigned int gElevatorMap[kMaxPlayerActors];
+static int gElevatorTile[kMaxPlayerActors];
+static int gElevatorElevation[kMaxPlayerActors];
+
+static bool elevatorOfferLeftBehind(int slot)
+{
+    Object* actor = playerActorAt(slot);
+    return actor == nullptr || gElevatorMap[slot] != mapGetLoadGeneration() || mapTransitionPending()
+        || actor->elevation != gElevatorElevation[slot]
+        || tileDistanceBetween(actor->tile, gElevatorTile[slot]) > 5; // a car is a few hexes across
+}
 
 void serverControlSetPendingElevator(int slot, int elevator)
 {
@@ -2200,12 +2323,17 @@ void serverControlSetPendingElevator(int slot, int elevator)
 
     gHasPendingElevator[slot] = true;
     gPendingElevator[slot] = elevator;
+
+    Object* actor = playerActorAt(slot);
+    gElevatorMap[slot] = mapGetLoadGeneration();
+    gElevatorTile[slot] = actor != nullptr ? actor->tile : 0;
+    gElevatorElevation[slot] = actor != nullptr ? actor->elevation : 0;
 }
 
 bool serverControlElevatorOfferPending(int slot, int elevator)
 {
     return slot >= 0 && slot < kMaxPlayerActors
-        && gHasPendingElevator[slot] && gPendingElevator[slot] == elevator;
+        && gHasPendingElevator[slot] && gPendingElevator[slot] == elevator && !elevatorOfferLeftBehind(slot);
 }
 
 // The character-sheet edit intents, as ONE list. They are exempt from both the
@@ -2285,6 +2413,39 @@ void serverControlLine(int sessionId, const char* line)
             fprintf(stderr, "f2_server: account '%s' is %s (asked by session %d)\n",
                 name, known ? "known" : "new", sessionId);
         }
+        return;
+    }
+
+    if (strcmp(verb, "waiting") == 0) {
+        // `waiting <name>`: a game told that a trade holds the world back from it, so the
+        // players can be told who is at the door.
+        // Once per connection: nobody has logged in with that name yet.
+        static int saidFor = 0;
+        char name[kAccountNameMaxLength];
+        name[0] = '\0';
+        if (sessionId > saidFor && serverTradeActive() && serverControlSlotForSession(sessionId) < 0
+            && sscanf(line, "%*s %31s", name) == 1) {
+            saidFor = sessionId;
+            serverControlAnnounceWaiting(name);
+        }
+        return;
+    }
+
+    if (strcmp(verb, "otherdata") == 0) {
+        // `otherdata <name>`: a game that found its files are not ours, on its way out.
+        const char* theirs = line + strlen(verb);
+        while (*theirs == ' ') theirs++;
+        fprintf(stderr, "f2_server: session %d turned away: its game files differ (theirs: %.60s, ours: %s)\n",
+            sessionId, theirs, coopDataName());
+        return;
+    }
+
+    if (strcmp(verb, "otherfiles") == 0) {
+        // `otherfiles <name>`: the same game with other files. They play on.
+        const char* theirs = line + strlen(verb);
+        while (*theirs == ' ') theirs++;
+        fprintf(stderr, "f2_server: session %d plays with game files that differ (theirs: %.60s, ours: %s)\n",
+            sessionId, theirs, coopDataName());
         return;
     }
 
@@ -2560,14 +2721,19 @@ void serverControlLine(int sessionId, const char* line)
                 // arrive inside the dialog/movie/barter pump, where re-minting
                 // netIds would pull the rug out from under a live barrier).
                 if (playerActorCount() >= kMaxPlayerActors) {
-                    fprintf(stderr, "f2_server: login '%s' from session %d denied (registry full, %d max)\n",
-                        name, sessionId, kMaxPlayerActors);
+                    serverControlRefuseFull(sessionId, name);
                     return;
                 }
 
                 for (const PendingLogin& p : gPendingLogins) {
                     if (p.sessionId == sessionId) {
                         return; // already queued; a resend must not spawn twice
+                    }
+                }
+                // Somebody who reconnected while waiting: the newest try stands.
+                for (size_t i = gPendingLogins.size(); i-- > 0;) {
+                    if (compat_stricmp(gPendingLogins[i].name, name) == 0) {
+                        gPendingLogins.erase(gPendingLogins.begin() + i);
                     }
                 }
 
@@ -2591,6 +2757,9 @@ void serverControlLine(int sessionId, const char* line)
 
                 fprintf(stderr, "f2_server: login '%s' from session %d queued (spawn pending)\n",
                     name, sessionId);
+                if (isInCombat() || serverTradeActive() || GameMode::isInGameMode(GameMode::kDialog | GameMode::kBarter) || gameMovieIsPlaying()) {
+                    serverControlAnnounceWaiting(name);
+                }
                 return;
             }
             accountAssign(slot, name, token[0] != '\0' ? token : nullptr);
@@ -2680,6 +2849,13 @@ void serverControlLine(int sessionId, const char* line)
             return;
         }
 
+        // A character that belongs to a name is for `login` alone. The variable is
+        // for test tools that drive saves with accounts in them.
+        static const bool claimAny = getenv("F2_SERVER_CLAIM_ANY") != nullptr;
+        auto claimable = [](int slot) {
+            return gBindings[slot] == kNoSessionId && (claimAny || !accountSlotOwned(slot));
+        };
+
         int want = -1;
         if (n >= 2) {
             if (arg < 0 || arg >= playerActorCount()) {
@@ -2687,10 +2863,10 @@ void serverControlLine(int sessionId, const char* line)
                     arg, playerActorCount() - 1);
                 return;
             }
-            want = gBindings[arg] == kNoSessionId ? arg : -1;
+            want = claimable(arg) ? arg : -1;
         } else {
             for (int slot = 0; slot < playerActorCount(); slot++) {
-                if (gBindings[slot] == kNoSessionId) {
+                if (claimable(slot)) {
                     want = slot;
                     break;
                 }
@@ -2746,6 +2922,7 @@ void serverControlLine(int sessionId, const char* line)
             || serverControlIsSheetVerb(verb) // sheet bookkeeping, no world footprint
             || strcmp(verb, "cancel") == 0 // aborting your own pending walk is not an action
             || strcmp(verb, "selfrevive") == 0 // answered with a refusal, but answered
+            || strcmp(verb, "elev") == 0 // answered with a refusal, and the offer forgotten
             || strcmp(verb, "wipeack") == 0 // "my death screen is done": everyone is dead when this is sent
             || strcmp(verb, "quickload") == 0; // ...and F7, the other way back from a death
         // (`claim` needs no entry — it is answered above, before an actor is resolved.)
@@ -3353,13 +3530,8 @@ void serverControlLine(int sessionId, const char* line)
                 serverControlRefuse(sessionId, "You don't have that item.");
                 return;
             }
-            // Explosives have their own arm-and-drop semantics (useitem_armexplosive);
-            // keep this verb to plain use-on and reject them at the trust boundary.
-            if (explosiveIsExplosive(ProtoId(item))) {
-                fprintf(stderr, "f2_server: control useitemon pid=%d rejected (explosive; use arm path)\n", itemPid);
-                serverControlRefuse(sessionId, "Arm the explosive and drop it instead.");
-                return;
-            }
+            // Dynamite and plastic go too: the object's own script takes them (the Military
+            // Base's mine cart), and using them on something never opens the timer.
             serverControlArmInteraction(sessionId, actor, kInteractUseItemOn, target, itemPid);
             return;
         }
@@ -3758,6 +3930,9 @@ void serverControlLine(int sessionId, const char* line)
             serverControlRefuse(sessionId, "You cannot rest at this location!");
             return;
         }
+        if (refusedWhileOthersBusy(sessionId, actor, "rest")) {
+            return;
+        }
         if (n < 2 || arg < 0) {
             return;
         }
@@ -3836,6 +4011,15 @@ void serverControlLine(int sessionId, const char* line)
         // One offer, one answer, whatever the answer: a refusal that kept the offer
         // would leave the repeat-offer guard silencing this panel for good (bugs/028).
         gHasPendingElevator[slot] = false;
+        const char* why = critterIsDead(actor) ? "You are dead."
+            : isInCombat()                     ? "Not during a fight."
+            : elevatorOfferLeftBehind(slot)    ? "You have left that elevator."
+                                               : nullptr;
+        if (why != nullptr) {
+            fprintf(stderr, "f2_server: control elev refused, slot=%d: %s\n", slot, why);
+            serverControlRefuse(sessionId, "%s", why);
+            return;
+        }
         if (n < 2 || arg < 0 || arg >= elevatorLevelCount(elevator)) {
             fprintf(stderr, "f2_server: control elev bad level=%d (elevator %d has %d)\n",
                 n >= 2 ? arg : -1, elevator, elevatorLevelCount(elevator));
@@ -4007,6 +4191,10 @@ void serverControlLine(int sessionId, const char* line)
             // that budget is the hard bound.
         }
 
+        // What these print (a flare, a holodisk, a drug, an item's script) is this player's:
+        // the others read it under their name, as with a map interaction.
+        PlayerInteractionNameScope named(gDude);
+
         // invunwield <hand>: 0 = left, 1 = right, 2 = armor. No pid — the slot
         // identifies the item. inventoryUnequip covers the hands (clears the in-hand
         // flag + puts the weapon away); armor has no engine unwield fn, so mirror
@@ -4140,6 +4328,12 @@ void serverControlLine(int sessionId, const char* line)
             if (explosiveIsExplosive(ProtoId(item))) {
                 fprintf(stderr, "f2_server: control useitem pid=%d rejected (explosive timer modal not wired)\n", pid);
                 serverControlRefuse(sessionId, "Set the timer from the inventory to arm that.");
+                return;
+            }
+            int bookMessage;
+            Skill bookSkill;
+            if (booksGetInfo(ProtoId(item), &bookMessage, &bookSkill)
+                && refusedWhileOthersBusy(sessionId, gDude, "read")) {
                 return;
             }
             if (itemGetType(item) == ITEM_TYPE_DRUG) {
@@ -4514,6 +4708,13 @@ void serverControlLine(int sessionId, const char* line)
             return;
         }
 
+        // Vanilla never opens a locked container, so nothing moves in or out of one.
+        if (isContainer && objectIsLocked(container)) {
+            fprintf(stderr, "f2_server: control %s target netId=%d is locked\n", verb, netId);
+            serverControlRefuse(sessionId, "It is locked.");
+            return;
+        }
+
         if (strcmp(verb, "takeall") == 0) {
             // Move every stack the dude can carry from the container into the dude.
             // itemMove removes the moved stack from the container (its inventory
@@ -4523,17 +4724,23 @@ void serverControlLine(int sessionId, const char* line)
             Inventory* inv = &container->data.inventory;
             int moved = 0;
             int i = 0;
+            int refused = 0;
             while (i < inv->length) {
                 Object* it = inv->items[i].item;
                 int qty = inv->items[i].quantity;
-                if (it != nullptr && itemMove(container, gDude, it, qty) == 0) {
+                // A robot's or creature's built-in weapons are not loot: vanilla puts
+                // them out of sight before the screen opens (lootTargetDetach).
+                if (it == nullptr || itemIsHidden(it)) {
+                    i++;
+                } else if (serverControlLootMove(container, gDude, it, qty) == 0) {
                     moved++;
                 } else {
+                    refused++;
                     i++;
                 }
             }
             fprintf(stderr, "f2_server: control takeall netId=%d moved=%d left=%d\n", netId, moved, inv->length);
-            if (inv->length > 0) {
+            if (refused > 0) {
                 // itemMove refused these on the weight/size caps. Vanilla's TAKE-ALL
                 // leaves them behind just as silently, but here the player is looking
                 // at a REMOTE mirror of the container and a leftover stack reads as a
@@ -4550,7 +4757,9 @@ void serverControlLine(int sessionId, const char* line)
         {
             Inventory* inv = &from->data.inventory;
             for (int i = 0; i < inv->length; i++) {
-                if (inv->items[i].item != nullptr && inv->items[i].item->pid == pid) {
+                // What you wear or hold is not on the loot screen, so `put` means a spare.
+                if (inv->items[i].item != nullptr && inv->items[i].item->pid == pid
+                    && (from != gDude || (inv->items[i].item->flags & OBJECT_EQUIPPED) == 0)) {
                     item = inv->items[i].item;
                     stackQty = inv->items[i].quantity;
                     break;
@@ -4570,7 +4779,7 @@ void serverControlLine(int sessionId, const char* line)
         if (qty <= 0 || qty > stackQty) {
             qty = stackQty;
         }
-        int rc = itemMove(from, to, item, qty);
+        int rc = serverControlLootMove(from, to, item, qty);
         fprintf(stderr, "f2_server: control %s netId=%d pid=%d qty=%d rc=%d\n", verb, netId, pid, qty, rc);
         if (rc != 0) {
             // itemMove enforces the weight/size caps and returns -1 when the

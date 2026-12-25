@@ -26,9 +26,14 @@ bool clientSayActive();
 // Open the box (no-op if already open). Clears any previous draft.
 void clientSayOpen();
 
-// Close and DISCARD the draft. Idempotent — this is the force-close path used
-// when combat starts, so it must be safe to call unconditionally.
+// Close and DISCARD the draft. Idempotent, so safe to call unconditionally.
 void clientSayCancel();
+
+// A fight began: an open box stays, except one left empty for a few seconds.
+void clientSayFightStarted();
+
+// Somebody said this. Shown over any screen that covers the message log.
+void clientSayHeard(const char* line);
 
 // Feed one keycode from inputGetInput(). Returns true if the key was consumed
 // (the caller must then not treat it as a gameplay key).

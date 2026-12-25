@@ -40,10 +40,13 @@
 #include "item.h" // itemAdd
 #include "path.h" // _make_path — stress spawns must be REACHABLE, not merely unblocked
 #include "server_players.h"
+#include "server_script_rules.h" // serverMatchInRing
 #include "server_boot.h" // serverReloadSlot — the live load (F7 / `load` while running)
 #include "server_control.h" // serverControlPrepareForWorldReload / RebindAfterWorldReload
+#include "server_script_rules.h" // serverMatchHoldsThings
 #include "server_trade.h" // serverTradeActive — never save or reload around an open trade
 #include "server_loop.h" // serverDedicatedActive — the wipe rule is the dedicated server's
+#include "server_script_rules.h" // serverCountdownAfterWipe
 #include "wire_defs.h" // kNoSessionId - which slots have a client to ack the death screen
 #include "settings.h" // master_patches_path — where the save slots live on disk
 #include <sys/stat.h> // stat — the newest save is the most recently WRITTEN slot
@@ -106,6 +109,29 @@ struct LiveLoadRequest {
 
 static LiveLoadRequest gLiveLoad;
 
+// Somebody connected is dead and nobody connected is alive. A living player who has left
+// does not count: the dead would wait for them for ever.
+static bool connectedAllDead()
+{
+    bool anyDead = false;
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor == nullptr || serverControlSessionForSlot(slot) == kNoSessionId) {
+            continue;
+        }
+        if (!critterIsDead(actor)) {
+            return false;
+        }
+        anyDead = true;
+    }
+    return anyDead;
+}
+
+static bool partyWiped()
+{
+    return !playerActorAnyAlive() || connectedAllDead();
+}
+
 // Skip leading blanks and return the rest, or nullptr when the line is spent.
 static const char* skipBlanks(const char* p)
 {
@@ -160,6 +186,8 @@ static bool readSlotHeader(int slot, LoadSaveSlotData& dataOut)
 {
     char path[COMPAT_MAX_PATH];
     snprintf(path, sizeof(path), "%s\\%s%.2d\\%s", "SAVEGAME", "SLOT", slot + 1, "SAVE.DAT");
+
+    savegameRecoverSlot(slot); // a save cut off by a crash left its files under backup names
 
     int fileSize;
     if (dbGetFileSize(path, &fileSize) != 0) {
@@ -316,11 +344,13 @@ void serverAutosaveTick()
     }
 
     // Refuse while the world is unsettled; the trigger stays latched (lastSave/
-    // lastGeneration only advance on a successful attempt below).
-    if (isInCombat() || mapTransitionPending()
+    // lastGeneration only advance on a successful attempt below). A party that is
+    // all dead is never saved: it would be the save the wipe goes back to.
+    if (partyWiped() || isInCombat() || mapTransitionPending()
         || GameMode::isInGameMode(GameMode::kDialog | GameMode::kBarter | GameMode::kWorldmap)
         || gameDialogServerNodeActive() || gameMovieIsPlaying()
-        || serverTradeActive()) { // a player trade's tables would be missing from the save
+        || serverTradeActive() // a player trade's tables would be missing from the save
+        || serverMatchHoldsThings()) {
         return;
     }
 
@@ -333,16 +363,6 @@ void serverAutosaveTick()
     // every map entry now; on a transient map the checkpoint captures the persistent
     // state, which is the sensible reload point.
     int slot = autosavePickSlot();
-
-    // ►► EMPTY THE TARGET BEFORE WRITING IT. lsgPerformSaveGame mkdirs its slot but
-    // never cleans it, and a recycled slot still holds the PREVIOUS autosave's
-    // MAPS *.SAV working copies. mapLoadSaved resolves those by map NAME out of the
-    // slot, so a leftover from an unrelated map is not clutter — it is a map the
-    // next load of this slot could actually pick up. savegameEraseSlot is vanilla's
-    // own primitive for exactly this (SAVE.DAT + every *.SAV + AUTOMAP.DB.SAV).
-    savegameRefreshPatchesPath();
-    savegameSetSlot(slot);
-    savegameEraseSlot();
 
     bool ok = adminWriteSave(slot, "autosave");
     fprintf(stderr, "f2_server: autosave -> slot %d (window %d-%d) %s%s\n",
@@ -1127,6 +1147,55 @@ bool serverAdminLine(const char* line,
         return true;
     }
 
+
+    if (strcmp(verb, "itemscript") == 0) {
+        // `itemscript <slot> [<pid> <script>]` — tests: give a player an item with a script of
+        // its own (scripts.lst number, from 1), as a script's create_object_sid does. Lists
+        // the scripted items they carry: "pid:script", 0 where the script is gone or another's.
+        int slot = -1;
+        int pid = 0;
+        int scriptNumber = 0;
+        int given = worldLoaded && rest != nullptr ? sscanf(rest, "%d %d %d", &slot, &pid, &scriptNumber) : 0;
+        Object* actor = given >= 1 ? playerActorAt(slot) : nullptr;
+        if (actor == nullptr) {
+            reply("usage: itemscript <slot> [<pid> <script>]");
+            return true;
+        }
+        Object* item = nullptr;
+        if (given == 3 && objectCreateWithProtoId(&item, ProtoId(pid)) != -1) {
+            objectSetScript(item, SCRIPT_TYPE_ITEM, scriptNumber - 1);
+            _obj_disconnect(item, nullptr);
+            itemAdd(actor, item, 1);
+        }
+        std::string line = "itemscript:";
+        Inventory* inventory = &(actor->data.inventory);
+        for (int index = 0; index < inventory->length; index++) {
+            item = inventory->items[index].item;
+            Script* script;
+            if (item->sid != -1 || static_cast<int>(item->pid) == pid) {
+                bool own = scriptGetScript(item->sid, &script) != -1 && script->ownerId == item->id;
+                line += " " + std::to_string(static_cast<int>(item->pid)) + ":" + std::to_string(own ? script->index + 1 : 0);
+            }
+        }
+        reply(line.c_str());
+        return true;
+    }
+
+    if (strcmp(verb, "cripple") == 0) {
+        // `cripple <slot> <bits>` — tests: cripple (or heal, with 0) a player's limbs and eyes.
+        int slot = -1;
+        int bits = 0;
+        Object* actor = worldLoaded && rest != nullptr && sscanf(rest, "%d %d", &slot, &bits) == 2 ? playerActorAt(slot) : nullptr;
+        if (actor == nullptr) {
+            reply("usage: cripple <slot> <bits>");
+            return true;
+        }
+        int crippled = DAM_CRIP_LEG_ANY | DAM_CRIP_ARM_ANY | DAM_BLIND;
+        int results = actor->data.critter.combat.results;
+        actor->data.critter.combat.results = static_cast<Dam>((results & ~crippled) | (bits & crippled));
+        reply("cripple: done");
+        return true;
+    }
 
     if (strcmp(verb, "kill") == 0) {
         // `kill <slot>` — the operator's test hammer for the death rules: drops a
@@ -2107,8 +2176,16 @@ bool serverAdminLine(const char* line,
         // movie is in flight. Say so instead of failing.
         if (isInCombat() || mapTransitionPending()
             || GameMode::isInGameMode(GameMode::kDialog | GameMode::kBarter | GameMode::kWorldmap)
-            || gameDialogServerNodeActive() || gameMovieIsPlaying()) {
+            || gameDialogServerNodeActive() || gameMovieIsPlaying() || serverTradeActive()) {
             reply("save: not now (combat, dialogue, worldmap travel or a map change is in progress) - try again in a moment");
+            return true;
+        }
+        if (serverMatchHoldsThings()) {
+            reply("save: not now (a player's things are put away for a fight) - try again when it is over");
+            return true;
+        }
+        if (partyWiped()) {
+            reply("save: not now (everybody is dead)");
             return true;
         }
         if (!adminWriteSave(slot, label)) {
@@ -2284,14 +2361,18 @@ static void performQuickSave(int requesterSlot)
         return;
     }
 
+    if (serverMatchHoldsThings()) {
+        refuseSlot(requesterSlot, "You cannot save while a player's things are put away for a fight.");
+        return;
+    }
+
+    if (partyWiped()) {
+        refuseSlot(requesterSlot, "You cannot save when everybody is dead.");
+        return;
+    }
+
     char who[64];
     copyActorName(requesterSlot, who, sizeof(who));
-
-    // Same discipline as the autosave: empty the slot first, so no MAPS *.SAV from
-    // an earlier quicksave survives into this one.
-    savegameRefreshPatchesPath();
-    savegameSetSlot(kQuickSlot);
-    savegameEraseSlot();
 
     if (!adminWriteSave(kQuickSlot, "quicksave")) {
         fprintf(stderr, "f2_server: quicksave -> slot %d FAILED (error %d)\n",
@@ -2309,6 +2390,18 @@ static void performQuickSave(int requesterSlot)
 
 static bool gWipeWaiting = false; // party wipe: the death screens are up; the reload is held (see below)
 
+// The countdown that starts when the last living player leaves (watchForAbandonedDead).
+struct AbandonedWatch {
+    unsigned int living = 0; // slots connected and alive at the last beat
+    bool counting = false;
+    bool saidSoon = false;
+    std::chrono::steady_clock::time_point due;
+    bool aloneSeen[32] = {}; // dead with nobody to revive them, since aloneSince
+    bool aloneTold[32] = {};
+    std::chrono::steady_clock::time_point aloneSince[32];
+};
+static AbandonedWatch gAbandoned;
+
 static void performLiveLoad(int slot, int requesterSlot, const char* announce = nullptr)
 {
     LoadSaveSlotData data;
@@ -2323,6 +2416,7 @@ static void performLiveLoad(int slot, int requesterSlot, const char* announce = 
         slot + 1, data.description, who, requesterSlot);
 
     gWipeWaiting = false; // whatever this load is for, the world it replaces is gone
+    gAbandoned = AbandonedWatch(); // nobody has left THIS world yet
     serverControlPrepareForWorldReload();
     combatSessionEndForLoad();
     if (serverReloadSlot(slot) != 0) {
@@ -2407,7 +2501,7 @@ void serverAdminNotePlayerDied(Object* actor)
 // header's game clock: an operator who loads an older save and plays on makes the
 // abandoned timeline's saves the ones with the biggest clock, and those are exactly
 // the ones a wipe must not go back to.
-static int newestSaveSlot()
+static int newestSaveSlot(time_t* time = nullptr)
 {
     int best = -1;
     time_t bestTime = 0;
@@ -2429,7 +2523,17 @@ static int newestSaveSlot()
             bestTime = st.st_mtime;
         }
     }
+    if (time != nullptr) {
+        *time = bestTime;
+    }
     return best;
+}
+
+long long serverAdminNewestSave()
+{
+    time_t time = 0;
+    int slot = newestSaveSlot(&time);
+    return slot < 0 ? -1 : static_cast<long long>(time) * 100 + slot;
 }
 
 // No save to fall back on (a fresh world that has not autosaved yet): the party
@@ -2464,7 +2568,7 @@ static void announcePartyWipe()
 
 static void performPartyWipeReload()
 {
-    if (playerActorAnyAlive()) {
+    if (!partyWiped()) {
         fprintf(stderr, "f2_server: party wipe cancelled — someone is alive again\n");
         return;
     }
@@ -2484,7 +2588,7 @@ static void performPartyWipeReload()
     fprintf(stderr, "f2_server: party wipe -> reload slot %d ('%.30s', the newest on disk)\n",
         slot + 1, data.description);
     performLiveLoad(slot, -1, announce);
-    if (!playerActorAnyAlive()) {
+    if (partyWiped()) {
         // A save with nobody alive cannot normally exist (this very rule reloads
         // before one could be written), but a wipe that loops forever is the one
         // outcome worse than any other, so break it here.
@@ -2492,17 +2596,138 @@ static void performPartyWipeReload()
     }
 }
 
+// How long the dead are given for somebody alive to come back. F2_WIPE_ABANDONED_SECS
+// shortens it for tests.
+static int abandonedSeconds()
+{
+    const char* env = getenv("F2_WIPE_ABANDONED_SECS");
+    int seconds = env != nullptr ? atoi(env) : 0;
+    return seconds > 0 ? seconds : 120;
+}
+
+static void tellDeadPlayers(const char* text)
+{
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor != nullptr && serverControlSessionForSlot(slot) != kNoSessionId && critterIsDead(actor)) {
+            presenter()->consoleMessageStyled(actor->netId, kMsgChannelSystem, text);
+        }
+    }
+    fprintf(stderr, "f2_server: to the dead: %s\n", text);
+}
+
+// A death latches the wipe by itself (serverAdminNotePlayerDied). This is for the case
+// with no death left to come: the last living player leaves. The dead are told, and the
+// wipe runs if nobody alive is back in time (a dropped connection needs a while to get
+// back in). A dead player who is merely the first to come back starts nothing: they wait,
+// or every return would load the same save under them again.
+static void watchForAbandonedDead()
+{
+    unsigned int living = 0;
+    bool anyConnected = false;
+    int left = -1; // a slot that was living and connected last beat and is gone now
+    for (int slot = 0; slot < playerActorCount() && slot < 32; slot++) {
+        Object* actor = playerActorAt(slot);
+        if (serverControlSessionForSlot(slot) == kNoSessionId) {
+            if ((gAbandoned.living & (1u << slot)) != 0) {
+                left = slot;
+            }
+            continue;
+        }
+        anyConnected = true;
+        if (actor != nullptr && !critterIsDead(actor)) {
+            living |= 1u << slot;
+        }
+    }
+    gAbandoned.living = living;
+
+    if (!anyConnected || gWipePending || gWipeWaiting) {
+        gAbandoned = AbandonedWatch(); // whoever comes next starts afresh
+        return;
+    }
+
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+
+    if (!connectedAllDead()) {
+        if (gAbandoned.counting) {
+            gAbandoned.counting = false;
+            const char* text = "Somebody alive is here again. The last save is not loaded.";
+            presenter()->consoleMessageStyled(0, kMsgChannelSystem, text);
+            fprintf(stderr, "f2_server: %s\n", text);
+        }
+        for (int slot = 0; slot < 32; slot++) {
+            gAbandoned.aloneSeen[slot] = gAbandoned.aloneTold[slot] = false;
+        }
+        return;
+    }
+
+    if (!gAbandoned.counting && left >= 0) {
+        int seconds = abandonedSeconds();
+        gAbandoned.counting = true;
+        gAbandoned.saidSoon = seconds <= 30;
+        gAbandoned.due = now + std::chrono::seconds(seconds);
+
+        char who[64];
+        copyActorName(left, who, sizeof(who));
+        char span[32];
+        if (seconds >= 60 && seconds % 60 == 0) {
+            snprintf(span, sizeof(span), "%d minute%s", seconds / 60, seconds == 60 ? "" : "s");
+        } else {
+            snprintf(span, sizeof(span), "%d seconds", seconds);
+        }
+        char text[256];
+        snprintf(text, sizeof(text), "%s has left. Nobody is left to revive you: the last save is loaded in %s unless somebody alive comes back.", who, span);
+        tellDeadPlayers(text);
+    }
+
+    if (gAbandoned.counting) {
+        // Held, not restarted, while a new player waits to be spawned, during a map
+        // change, or while a boxer is in the ring (the match settles its own loss).
+        if (!gAbandoned.saidSoon && gAbandoned.due - now <= std::chrono::seconds(30)) {
+            gAbandoned.saidSoon = true;
+            tellDeadPlayers("The last save is loaded in 30 seconds unless somebody alive comes back.");
+        }
+        if (now >= gAbandoned.due && !mapTransitionPending() && !serverControlLoginPending() && !serverMatchInRing()) {
+            gAbandoned.counting = false;
+            gWipePending = true;
+            fprintf(stderr, "f2_server: PARTY WIPE — nobody connected is left standing\n");
+        }
+        return;
+    }
+
+    // Dead, alone, and nothing counting down: say once what can be done. A few seconds
+    // late, so a player who has just logged in has the world to read it in.
+    for (int slot = 0; slot < playerActorCount() && slot < 32; slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor == nullptr || serverControlSessionForSlot(slot) == kNoSessionId || !critterIsDead(actor)) {
+            gAbandoned.aloneSeen[slot] = gAbandoned.aloneTold[slot] = false;
+            continue;
+        }
+        if (!gAbandoned.aloneSeen[slot]) {
+            gAbandoned.aloneSeen[slot] = true;
+            gAbandoned.aloneSince[slot] = now;
+        } else if (!gAbandoned.aloneTold[slot] && now - gAbandoned.aloneSince[slot] >= std::chrono::seconds(3)) {
+            gAbandoned.aloneTold[slot] = true;
+            presenter()->consoleMessageStyled(actor->netId, kMsgChannelSystem,
+                "Nobody here can revive you. A living teammate has to join and revive you, or the host can load another save.");
+            fprintf(stderr, "f2_server: slot %d is dead with nobody to revive them\n", slot);
+        }
+    }
+}
+
 void serverAdminDrainWorldRequests()
 {
+    watchForAbandonedDead();
+
     if (gWipePending) {
         gWipePending = false;
-        if (!playerActorAnyAlive()) {
+        if (partyWiped()) {
             announcePartyWipe();
         }
         return;
     }
     if (gWipeWaiting) {
-        if (playerActorAnyAlive()) {
+        if (!partyWiped()) {
             gWipeWaiting = false; // the operator revived someone: no reload
             fprintf(stderr, "f2_server: party wipe cancelled — someone is alive again\n");
             return;
@@ -2515,6 +2740,7 @@ void serverAdminDrainWorldRequests()
         }
         gWipeWaiting = false;
         performPartyWipeReload();
+        serverCountdownAfterWipe();
         return; // the world was just replaced; other latched requests wait a beat
     }
 
@@ -2534,6 +2760,11 @@ void serverAdminDrainWorldRequests()
         gLiveLoad = LiveLoadRequest {};
         performLiveLoad(slot, requesterSlot);
     }
+}
+
+bool serverAdminQuitPending()
+{
+    return gPendingRequest.kind == ServerAdminRequest::kQuit;
 }
 
 bool serverAdminTakeRequest(ServerAdminRequest& out)

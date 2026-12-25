@@ -108,6 +108,11 @@ bool playerActorAnyAlive();
 // online (the host body anchors the passive sim and never despawns).
 bool playerActorOnline(int slot);
 
+// The first player's body cannot be parked like the others', so while that player is gone
+// and somebody else is connected it is left out: nobody targets or hurts it, and it counts
+// for nothing in a fight.
+bool playerActorAway(Object* obj);
+
 // Is a living player who is in the game on that floor of the map? A floor without one
 // is asleep: nobody there joins a fight, and a fight does not go on because of them.
 bool playerActorOnFloor(int elevation);
@@ -119,7 +124,7 @@ void playerActorSetOnline(int slot, bool online);
 // not a slot test at the call sites — see the body for why.
 bool playerActorMayTransit(Object* actor);
 
-// First unblocked tile in a growing ring around `center`, or -1. Shared by boot
+// Nearest free tile one can walk to from `center` (player 1), or -1. Shared by login
 // spawn placement and post-transition placement so both put extras beside the
 // host the same way.
 int playerActorFindFreeTileNear(int center, int elevation);
@@ -144,6 +149,9 @@ int playerActorFindFreeTileNear(int center, int elevation);
 // (XP, skill points, sneak state, kill counts, gDudeName) hit the one PC record
 // regardless; and anything running OUTSIDE a scope — critter heartbeats, timer
 // events, AI turns — still sees the passive-sim anchor (Ch 10).
+// The player a ServerActorScope names right now, nullptr outside every scope.
+Object* serverActorContext();
+
 class ServerActorScope {
 public:
     explicit ServerActorScope(Object* actor);
@@ -282,6 +290,23 @@ void playerActorSetDiedHook(void (*hook)(Object* actor));
 // issue 25). Lives here, in core, because the presenter cannot link server-only symbols.
 Object* playerInteractionActor();
 void playerInteractionActorSet(Object* actor);
+
+// Names a player (nullptr: nobody) for the lifetime of the scope.
+class PlayerInteractionNameScope {
+public:
+    explicit PlayerInteractionNameScope(Object* actor)
+        : _previous(playerInteractionActor())
+    {
+        playerInteractionActorSet(actor);
+    }
+    ~PlayerInteractionNameScope() { playerInteractionActorSet(_previous); }
+
+    PlayerInteractionNameScope(const PlayerInteractionNameScope&) = delete;
+    PlayerInteractionNameScope& operator=(const PlayerInteractionNameScope&) = delete;
+
+private:
+    Object* _previous;
+};
 
 } // namespace fallout
 

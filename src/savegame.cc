@@ -81,6 +81,10 @@ static int _SlotMap2Game(File* stream);
 static int _mygets(char* dest, File* stream);
 static int _copy_file(const char* existingFileName, const char* newFileName);
 static int _SaveBackup();
+static void slotPath(char* path, size_t size, const char* name);
+static bool slotDropBackups();
+static void slotPutBackBackups();
+static bool slotSync();
 static int _RestoreSave();
 static int _LoadObjDudeCid(File* stream);
 static int _SaveObjDudeCid(File* stream);
@@ -152,8 +156,6 @@ static LoadGameHandler* _master_load_list[LOAD_SAVE_HANDLER_COUNT] = {
 
 static const char* _patches = nullptr;
 static int _slot_cursor = 0;
-static int _map_backup_count = -1;
-
 // The slot's two proto folders (party-member and party-item protos). Vanilla's save
 // backup covers SAVE.DAT, the map .SAVs and the automap, and NOT these, although
 // _GameMap2Slot writes them before the step that can fail. A failed save therefore
@@ -164,7 +166,6 @@ static const char* const kSlotProtoDirs[2] = {
     PROTO_DIR_NAME "\\" ITEMS_DIR_NAME,
 };
 static const char* const kSlotProtoBackupExt = "prb";
-static int _proto_backup_count[2] = { -1, -1 };
 
 // Rename every SAVEGAME\SLOTxx\<dir>\*.<fromExt> to .<toExt>; returns how many, or -1.
 static int slotProtoRenameAll(int dirIndex, const char* fromExt, const char* toExt)
@@ -214,9 +215,14 @@ static int savegameEnsureAutomapDb()
     char path[COMPAT_MAX_PATH];
     snprintf(path, sizeof(path), "%s\\%s", "MAPS", "AUTOMAP.DB");
 
-    File* existing = fileOpen(path, "rb");
+    // The loose file is what _GameMap2Slot copies. A mod's archive may carry one too (Fallout
+    // Et Tu's mountain maps do), which fileOpen would find.
+    char loose[COMPAT_MAX_PATH];
+    snprintf(loose, sizeof(loose), "%s\\%s", settings.system.master_patches_path.c_str(), path);
+    compat_windows_path_to_native(loose);
+    FILE* existing = compat_fopen(loose, "rb");
     if (existing != nullptr) {
-        fileClose(existing);
+        fclose(existing);
         return 0;
     }
 
@@ -246,7 +252,6 @@ static int savegameEnsureAutomapDb()
     }
     return rc;
 }
-static bool _automap_db_flag = false;
 static bool _loadingGame = false;
 static int _loadingMapId = -1;
 // kSaveSlotSpace, not 10: indices 10.. (directories SLOT11..) are the
@@ -316,7 +321,6 @@ int lsgPerformSaveGame()
 {
     itemInitializePlayerAddictions();
     _ls_error_code = 0;
-    _map_backup_count = -1;
     gameMouseSetCursor(MOUSE_CURSOR_WAIT_PLANET);
 
     backgroundSoundPause();
@@ -338,12 +342,26 @@ int lsgPerformSaveGame()
     strcpy(protoBasePath, "\\" ITEMS_DIR_NAME);
     compat_mkdir(_gmpath);
 
-    if (_SaveBackup() == -1) {
-        debugPrint("\nLOADSAVE: Warning, can't backup save file!\n");
+    savegameRecoverSlot(_slot_cursor);
+    if (!slotDropBackups()) {
+        fprintf(stderr, "LOADSAVE: slot %d has an old backup file that cannot be deleted (open in another program?), not saving over it\n", _slot_cursor + 1);
+        backgroundSoundResume();
+        return -1;
     }
 
+    // Without the whole old save set aside there is nothing to go back to: do not
+    // write over it.
+    if (_SaveBackup() == -1) {
+        debugPrint("\nLOADSAVE: ** Error backing up the save slot **\n");
+        slotPutBackBackups();
+        backgroundSoundResume();
+        return -1;
+    }
+
+    // Written under another name and renamed when everything else is on disk, so a
+    // SAVE.DAT that exists is a whole save.
     snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
-    strcat(_gmpath, "SAVE.DAT");
+    strcat(_gmpath, "SAVE.TMP");
 
     debugPrint("\nLOADSAVE: Save name: %s\n", _gmpath);
 
@@ -351,8 +369,6 @@ int lsgPerformSaveGame()
     if (_flptr == nullptr) {
         debugPrint("\nLOADSAVE: ** Error opening save game for writing! **\n");
         _RestoreSave();
-        snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
-        MapDirErase(_gmpath, "BAK");
         _partyMemberUnPrepSave();
         backgroundSoundResume();
         return -1;
@@ -364,8 +380,6 @@ int lsgPerformSaveGame()
         debugPrint("LOADSAVE: Save file header size written: %ld bytes.\n", fileTell(_flptr) - pos);
         fileClose(_flptr);
         _RestoreSave();
-        snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
-        MapDirErase(_gmpath, "BAK");
         _partyMemberUnPrepSave();
         backgroundSoundResume();
         return -1;
@@ -378,8 +392,6 @@ int lsgPerformSaveGame()
             debugPrint("\nLOADSAVE: ** Error writing save function #%d data! **\n", index);
             fileClose(_flptr);
             _RestoreSave();
-            snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
-            MapDirErase(_gmpath, "BAK");
             _partyMemberUnPrepSave();
             backgroundSoundResume();
             return -1;
@@ -398,26 +410,33 @@ int lsgPerformSaveGame()
         debugPrint("\nLOADSAVE: ** Error writing co-op actor appendix! **\n");
         fileClose(_flptr);
         _RestoreSave();
-        snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
-        MapDirErase(_gmpath, "BAK");
         _partyMemberUnPrepSave();
         backgroundSoundResume();
         return -1;
     }
 
-    fileClose(_flptr);
+    if (fileClose(_flptr) != 0) {
+        debugPrint("\nLOADSAVE: ** Error finishing the save file (disk full?) **\n");
+        _RestoreSave();
+        _partyMemberUnPrepSave();
+        backgroundSoundResume();
+        return -1;
+    }
 
     // SFALL: Save sfallgv.sav.
     snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
     strcat(_gmpath, "sfallgv.sav");
 
     _flptr = fileOpen(_gmpath, "wb");
+    bool sfallSaved = false;
     if (_flptr != nullptr) {
-        bool saved = sfallSaveGameData(_flptr);
-        fileClose(_flptr);
-        if (!saved) {
-            return -1;
-        }
+        sfallSaved = sfallSaveGameData(_flptr);
+        sfallSaved = fileClose(_flptr) == 0 && sfallSaved;
+    }
+    if (!sfallSaved) {
+        _RestoreSave();
+        backgroundSoundResume();
+        return -1;
     }
 
     char ceSavePath[COMPAT_MAX_PATH];
@@ -449,11 +468,23 @@ int lsgPerformSaveGame()
         return -1;
     }
 
-    snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
-    MapDirErase(_gmpath, "BAK");
-    for (int dirIndex = 0; dirIndex < 2; dirIndex++) {
-        slotProtoEraseAll(dirIndex, kSlotProtoBackupExt);
+    char savePath[COMPAT_MAX_PATH];
+    char saveTempPath[COMPAT_MAX_PATH];
+    slotPath(savePath, sizeof(savePath), "SAVE.DAT");
+    slotPath(saveTempPath, sizeof(saveTempPath), "SAVE.TMP");
+    if (!slotSync() || compat_rename(saveTempPath, savePath) != 0) {
+        debugPrint("\nLOADSAVE: ** Error putting SAVE.DAT in place **\n");
+        _RestoreSave();
+        backgroundSoundResume();
+        return -1;
     }
+
+#ifndef _WIN32
+    slotPath(savePath, sizeof(savePath), "");
+    compat_sync(savePath); // the rename itself
+#endif
+
+    slotDropBackups();
 
     // The "game saved" notification is raised by the caller: it reads the
     // slot-picker screen's message list, which a headless writer never loads.
@@ -492,6 +523,8 @@ int mapIdBeingLoaded()
 // 0x47DC68
 int lsgLoadGameInSlot(int slot)
 {
+    savegameRecoverSlot(slot);
+
     // Upstream's bound, sized to OUR array. Upstream added this check against
     // saveLoadTotalSlots, which is 100 for their paged slot screen; _LSData here
     // is kSaveSlotSpace entries because our extra slots are the server's autosave
@@ -503,6 +536,8 @@ int lsgLoadGameInSlot(int slot)
         return -1;
     }
     assert(slot == _slot_cursor);
+
+    mapRunBeforeUnloadHook();
 
     _loadingGame = true;
 
@@ -1257,7 +1292,7 @@ int MapDirErase(const char* relativePath, const char* extension)
     int fileListLength = fileNameListInit(path, &fileList);
     while (--fileListLength >= 0) {
         snprintf(path, sizeof(path), "%s\\%s%s", _patches, relativePath, fileList[fileListLength]);
-        compat_remove(path);
+        compat_remove_readonly(path);
     }
     fileNameListFree(&fileList, 0);
 
@@ -1293,8 +1328,6 @@ static int _SaveBackup()
         return -1;
     }
 
-    _map_backup_count = fileListLength;
-
     snprintf(_gmpath, sizeof(_gmpath), "%s\\%s\\%s%.2d\\", _patches, "SAVEGAME", "SLOT", _slot_cursor + 1);
     for (int index = fileListLength - 1; index >= 0; index--) {
         strcpy(_str0, _gmpath);
@@ -1312,8 +1345,7 @@ static int _SaveBackup()
     debugPrint("\nLOADSAVE: %d map files backed up.\n", fileListLength);
 
     for (int dirIndex = 0; dirIndex < 2; dirIndex++) {
-        _proto_backup_count[dirIndex] = slotProtoRenameAll(dirIndex, PROTO_FILE_EXT, kSlotProtoBackupExt);
-        if (_proto_backup_count[dirIndex] == -1) {
+        if (slotProtoRenameAll(dirIndex, PROTO_FILE_EXT, kSlotProtoBackupExt) == -1) {
             return -1;
         }
     }
@@ -1326,8 +1358,6 @@ static int _SaveBackup()
     char* v2 = _strmfe(_str2, "AUTOMAP.DB", "BAK");
     snprintf(_str1, sizeof(_str1), "%s\\%s", _gmpath, v2);
 
-    _automap_db_flag = false;
-
     File* stream2 = fileOpen(_str0, "rb");
     if (stream2 != nullptr) {
         fileClose(stream2);
@@ -1335,91 +1365,166 @@ static int _SaveBackup()
         if (_copy_file(_str0, _str1) == -1) {
             return -1;
         }
-
-        _automap_db_flag = true;
     }
 
     return 0;
+}
+
+static void slotPath(char* path, size_t size, const char* name)
+{
+    snprintf(path, size, "%s\\%s\\%s%.2d\\%s", _patches, "SAVEGAME", "SLOT", _slot_cursor + 1, name);
+}
+
+// Write the new save through to the disk (SAVE.TMP, the maps, the protos), so that a
+// power cut after the old one is dropped cannot leave empty files.
+static bool slotSync()
+{
+    const char* const kDirs[3] = { "", kSlotProtoDirs[0], kSlotProtoDirs[1] };
+    const char* const kPatterns[3] = { "*.SAV", "*." PROTO_FILE_EXT, "*." PROTO_FILE_EXT };
+
+    char path[COMPAT_MAX_PATH];
+    slotPath(path, sizeof(path), "SAVE.TMP");
+    bool synced = compat_sync(path);
+
+    for (int index = 0; index < 3; index++) {
+        char pattern[COMPAT_MAX_PATH];
+        snprintf(pattern, sizeof(pattern), "%s\\%s%.2d\\%s%s%s", "SAVEGAME", "SLOT", _slot_cursor + 1,
+            kDirs[index], index != 0 ? "\\" : "", kPatterns[index]);
+
+        char** fileList;
+        int fileListLength = fileNameListInit(pattern, &fileList);
+        if (fileListLength == -1) {
+            return false;
+        }
+
+        for (int file = 0; file < fileListLength; file++) {
+            snprintf(path, sizeof(path), "%s\\%s\\%s%.2d\\%s%s%s", _patches, "SAVEGAME", "SLOT", _slot_cursor + 1,
+                kDirs[index], index != 0 ? "\\" : "", fileList[file]);
+            synced = compat_sync(path) && synced;
+        }
+        fileNameListFree(&fileList, 0);
+    }
+
+    return synced;
+}
+
+// Delete the set-aside copies. Only for a slot whose SAVE.DAT is whole, or has none.
+static bool slotDropBackups()
+{
+    char path[COMPAT_MAX_PATH];
+    slotPath(path, sizeof(path), "SAVE.DAT");
+    if (compat_access(path, 0) != 0) {
+        return true;
+    }
+
+    snprintf(path, sizeof(path), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
+    MapDirErase(path, "BAK");
+    for (int dirIndex = 0; dirIndex < 2; dirIndex++) {
+        slotProtoEraseAll(dirIndex, kSlotProtoBackupExt);
+    }
+
+    // One that will not go would be taken for this save's own if the save fails, and an
+    // old file put back over a newer one.
+    char pattern[3][COMPAT_MAX_PATH];
+    snprintf(pattern[0], sizeof(pattern[0]), "%s*.%s", path, "BAK");
+    for (int dirIndex = 0; dirIndex < 2; dirIndex++) {
+        snprintf(pattern[1 + dirIndex], sizeof(pattern[0]), "%s%s\\*.%s", path, kSlotProtoDirs[dirIndex], kSlotProtoBackupExt);
+    }
+    for (int index = 0; index < 3; index++) {
+        char** fileList;
+        int fileListLength = fileNameListInit(pattern[index], &fileList);
+        if (fileListLength != -1) {
+            fileNameListFree(&fileList, 0);
+        }
+        if (fileListLength > 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Undo an unfinished save: drop what it wrote and give the set-aside files their names
+// back. Never deletes a file that has no copy to take its place, and SAVE.DAT comes
+// back last, so being cut off here too only means doing it again.
+static void slotPutBackBackups()
+{
+    char from[COMPAT_MAX_PATH];
+    char to[COMPAT_MAX_PATH];
+
+    // SAVE.TMP exists only once everything old was set aside: what is under the
+    // real names now is the unfinished save's.
+    slotPath(from, sizeof(from), "SAVE.TMP");
+    if (compat_access(from, 0) == 0) {
+        savegameEraseSlot();
+        compat_remove(from);
+    }
+
+    // SAVE.DAT is the first file set aside and the last put back: while it is there, the
+    // save under the real names is whole.
+    slotPath(from, sizeof(from), "SAVE.DAT");
+    if (compat_access(from, 0) == 0) {
+        return;
+    }
+
+    char pattern[COMPAT_MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "%s\\%s%.2d\\*.%s", "SAVEGAME", "SLOT", _slot_cursor + 1, "BAK");
+
+    char** fileList;
+    int fileListLength = fileNameListInit(pattern, &fileList);
+    if (fileListLength != -1) {
+        for (int index = 0; index < fileListLength; index++) {
+            if (compat_stricmp(fileList[index], "SAVE.BAK") == 0) {
+                continue;
+            }
+            slotPath(from, sizeof(from), fileList[index]);
+            slotPath(to, sizeof(to), fileList[index]);
+            char* dot = strrchr(to, '.');
+            if (dot != nullptr) {
+                strcpy(dot, ".SAV");
+                compat_remove(to);
+                compat_rename(from, to);
+            }
+        }
+        fileNameListFree(&fileList, 0);
+    }
+
+    for (int dirIndex = 0; dirIndex < 2; dirIndex++) {
+        slotProtoRenameAll(dirIndex, kSlotProtoBackupExt, PROTO_FILE_EXT);
+    }
+
+    slotPath(from, sizeof(from), "SAVE.BAK");
+    slotPath(to, sizeof(to), "SAVE.DAT");
+    if (compat_access(from, 0) == 0) {
+        compat_remove(to);
+        compat_rename(from, to);
+    }
+}
+
+void savegameRecoverSlot(int slot)
+{
+    savegameRefreshPatchesPath();
+    int previous = _slot_cursor;
+    _slot_cursor = slot;
+
+    char save[COMPAT_MAX_PATH];
+    char backup[COMPAT_MAX_PATH];
+    char temp[COMPAT_MAX_PATH];
+    slotPath(save, sizeof(save), "SAVE.DAT");
+    slotPath(backup, sizeof(backup), "SAVE.BAK");
+    slotPath(temp, sizeof(temp), "SAVE.TMP");
+    if (compat_access(save, 0) != 0 && (compat_access(backup, 0) == 0 || compat_access(temp, 0) == 0)) {
+        debugPrint("\nLOADSAVE: slot %d was left unfinished, putting the previous save back\n", slot + 1);
+        slotPutBackBackups();
+    }
+
+    _slot_cursor = previous;
 }
 
 // 0x4803D8
 static int _RestoreSave()
 {
     debugPrint("\nLOADSAVE: Restoring save file backup...\n");
-
-    savegameEraseSlot();
-
-    snprintf(_gmpath, sizeof(_gmpath), "%s\\%s\\%s%.2d\\", _patches, "SAVEGAME", "SLOT", _slot_cursor + 1);
-    strcpy(_str0, _gmpath);
-    strcat(_str0, "SAVE.DAT");
-    _strmfe(_str1, _str0, "BAK");
-    compat_remove(_str0);
-
-    if (compat_rename(_str1, _str0) != 0) {
-        savegameEraseSlot();
-        return -1;
-    }
-
-    snprintf(_gmpath, sizeof(_gmpath), "%s\\%s%.2d\\", "SAVEGAME", "SLOT", _slot_cursor + 1);
-    snprintf(_str0, sizeof(_str0), "%s*.%s", _gmpath, "BAK");
-
-    char** fileList;
-    int fileListLength = fileNameListInit(_str0, &fileList);
-    if (fileListLength == -1) {
-        return -1;
-    }
-
-    if (fileListLength != _map_backup_count) {
-        // FIXME: Probably leaks fileList.
-        savegameEraseSlot();
-        return -1;
-    }
-
-    snprintf(_gmpath, sizeof(_gmpath), "%s\\%s\\%s%.2d\\", _patches, "SAVEGAME", "SLOT", _slot_cursor + 1);
-
-    for (int index = fileListLength - 1; index >= 0; index--) {
-        strcpy(_str0, _gmpath);
-        strcat(_str0, fileList[index]);
-        _strmfe(_str1, _str0, "SAV");
-        compat_remove(_str1);
-        if (compat_rename(_str0, _str1) != 0) {
-            // FIXME: Probably leaks fileList.
-            savegameEraseSlot();
-            return -1;
-        }
-    }
-
-    fileNameListFree(&fileList, 0);
-
-    // The protos the failed save wrote are the poison; erase them and bring the backed
-    // up set back. savegameEraseSlot above already removed the .pro files, so only the
-    // rename is left, but erase again in case a caller reaches here another way.
-    for (int dirIndex = 0; dirIndex < 2; dirIndex++) {
-        slotProtoEraseAll(dirIndex, PROTO_FILE_EXT);
-        int restored = slotProtoRenameAll(dirIndex, kSlotProtoBackupExt, PROTO_FILE_EXT);
-        if (restored != _proto_backup_count[dirIndex]) {
-            debugPrint("\nLOADSAVE: restored %d of %d %s protos.\n", restored, _proto_backup_count[dirIndex], kSlotProtoDirs[dirIndex]);
-        }
-    }
-
-    if (!_automap_db_flag) {
-        return 0;
-    }
-
-    snprintf(_gmpath, sizeof(_gmpath), "%s\\%s\\%s%.2d\\", _patches, "SAVEGAME", "SLOT", _slot_cursor + 1);
-    char* v1 = _strmfe(_str2, "AUTOMAP.DB", "BAK");
-    strcpy(_str0, _gmpath);
-    strcat(_str0, v1);
-
-    char* v2 = _strmfe(_str2, "AUTOMAP.DB", "SAV");
-    strcpy(_str1, _gmpath);
-    strcat(_str1, v2);
-
-    if (compat_rename(_str0, _str1) != 0) {
-        savegameEraseSlot();
-        return -1;
-    }
-
+    slotPutBackBackups();
     return 0;
 }
 

@@ -13,8 +13,8 @@ struct Object;
 // Somebody who does not answer counts as ready after kAnswerSeconds, so a player who is
 // away from the keyboard cannot hold the party in place. Stepping on the same exit is a yes.
 //
-// Only exit grids ask. A fight never does (running away must stay possible), and neither
-// do ladders, elevators or trips a script orders.
+// Exit grids, ladders, stairs, elevators and the car ask. A fight never does (running away
+// must stay possible), and neither do trips a script orders.
 
 // Read the setting and hook the exit grids. Call once, before the first beat.
 void serverExitInit();

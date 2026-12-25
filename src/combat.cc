@@ -118,6 +118,9 @@ static void _combat_begin(Object* attacker);
 static void _combat_begin_extra(Object* attacker);
 void _combat_update_critters_in_los(bool enableOutline);
 static void _combat_over();
+
+// Co-op: somebody who is not of the party has been in this fight.
+static bool gCombatOutsiders = false;
 static bool _combat_add_noncoms();
 static int _compare_faster(const void* critter1Ptr, const void* critter2Ptr);
 static void _combat_sequence_init(Object* attacker, Object* defender);
@@ -3252,6 +3255,7 @@ static void _combat_over()
     }
 
     _list_total = 0;
+    gCombatOutsiders = false;
 
     _combat_ai_over();
     gameUiEnable();
@@ -3616,6 +3620,34 @@ static void _combat_sequence()
     gameTimeAddSeconds(5);
 }
 
+static bool combatOfTheParty(Object* critter)
+{
+    return playerActorIs(critter) || objectIsPartyMember(critter);
+}
+
+// Co-op: whether a hit between these two starts no grudge and keeps no fight open. The
+// game has one player, whom it leaves out of those tests, and never records a hit between
+// party members. Two players alone with each other chose their fight; it goes on as before.
+bool combatPartyPairIgnored(Object* a, Object* b)
+{
+    if (playerActorCount() < 2 || a == b || !combatOfTheParty(a) || !combatOfTheParty(b)
+        || a->data.critter.combat.team != b->data.critter.combat.team) {
+        return false;
+    }
+
+    if (!playerActorIs(a) || !playerActorIs(b)) {
+        return true;
+    }
+
+    for (int index = 0; !gCombatOutsiders && index < _list_total; index++) {
+        Object* critter = _combat_list[index];
+        Object* other = critter->data.critter.combat.whoHitMe;
+        gCombatOutsiders = other != nullptr && combatOfTheParty(critter) != combatOfTheParty(other);
+    }
+
+    return gCombatOutsiders;
+}
+
 // 0x422694
 void combatAttemptEnd()
 {
@@ -3628,7 +3660,7 @@ void combatAttemptEnd()
             if (critter != gDude) {
                 int critterTeam = critter->data.critter.combat.team;
                 Object* critterWhoHitMe = critter->data.critter.combat.whoHitMe;
-                if (critterTeam != dudeTeam || (critterWhoHitMe != nullptr && critterWhoHitMe->data.critter.combat.team == critterTeam)) {
+                if (critterTeam != dudeTeam || (critterWhoHitMe != nullptr && critterWhoHitMe->data.critter.combat.team == critterTeam && !combatPartyPairIgnored(critter, critterWhoHitMe))) {
                     if (!_combatai_want_to_stop(critter)) {
                         messageListItem.num = 103;
                         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
@@ -3645,7 +3677,7 @@ void combatAttemptEnd()
             if (critter != gDude) {
                 int critterTeam = critter->data.critter.combat.team;
                 Object* critterWhoHitMe = critter->data.critter.combat.whoHitMe;
-                if (critterTeam != dudeTeam || (critterWhoHitMe != nullptr && critterWhoHitMe->data.critter.combat.team == critterTeam)) {
+                if (critterTeam != dudeTeam || (critterWhoHitMe != nullptr && critterWhoHitMe->data.critter.combat.team == critterTeam && !combatPartyPairIgnored(critter, critterWhoHitMe))) {
                     if (_combatai_want_to_join(critter)) {
                         messageListItem.num = 103;
                         if (messageListGetItem(&gCombatMessageList, &messageListItem)) {
@@ -3968,7 +4000,7 @@ static bool _combat_should_end()
     // respawn + all-players-down handling remains its own track (co-op elephants).
     int index;
     for (index = 0; index < _list_com; index++) {
-        if (_combat_list[index] == gDude || playerActorIs(_combat_list[index])) {
+        if ((_combat_list[index] == gDude || playerActorIs(_combat_list[index])) && !playerActorAway(_combat_list[index])) {
             break;
         }
     }
@@ -3982,7 +4014,11 @@ static bool _combat_should_end()
     for (index = 0; index < _list_com; index++) {
         Object* critter = _combat_list[index];
         Object* critterWhoHitMe = critter->data.critter.combat.whoHitMe;
-        if (critterWhoHitMe == nullptr) {
+        if (critterWhoHitMe == nullptr || playerActorAway(critter) || playerActorAway(critterWhoHitMe)) {
+            continue;
+        }
+
+        if (combatPartyPairIgnored(critter, critterWhoHitMe)) {
             continue;
         }
 
@@ -4488,7 +4524,7 @@ static CombatPlayerPhase combatSessionPlayerTurnBegin(CombatSession& s, Object* 
     // Somebody else's boxing match: the ones watching have no turn in it (issue 50). As long
     // as the one in the ring does get turns: a fight that waits for nobody never yields.
     if (serverMatchSitsOut(obj)
-        && std::find(_combat_list, _combat_list + _list_com, serverMatchFighter()) != _combat_list + _list_com) {
+        && std::find(_combat_list, _combat_list + _list_com, serverMatchWatched()) != _combat_list + _list_com) {
         combatTurnHookResult = 0;
         return CombatPlayerPhase::kHandledByHook;
     }
@@ -5065,6 +5101,12 @@ void combatMoveRecordClose(bool recording, Object* actor)
 // 0x422F3C
 int _combat_attack(Object* attacker, Object* defender, HitMode hitMode, HitLocation hitLocation)
 {
+    // A miss counts: it was still a fight with somebody else.
+    if (ProtoId(defender).objectType() == OBJ_TYPE_CRITTER
+        && combatOfTheParty(attacker) != combatOfTheParty(defender)) {
+        gCombatOutsiders = true;
+    }
+
     if (attacker != gDude && hitMode == HIT_MODE_PUNCH && randomBetween(1, 4) == 1) {
         const FrmId frmId = FrmId(attacker, ANIM_KICK_LEG);
         if (frmId.exist()) {
@@ -6483,6 +6525,20 @@ static void attackComputeDamage(Attack* attack, int numRounds, int baseDamageMul
 // 0x424BAC
 void attackComputeDeathFlags(Attack* attack)
 {
+    // A blast, a stray burst or a map danger does nothing to an absent first player.
+    if (playerActorAway(attack->defender)) {
+        attack->defenderDamage = 0;
+        attack->defenderKnockback = 0;
+        attack->defenderFlags &= DAM_HIT;
+    }
+    for (int index = 0; index < attack->extrasLength; index++) {
+        if (playerActorAway(attack->extras[index])) {
+            attack->extrasDamage[index] = 0;
+            attack->extrasKnockback[index] = 0;
+            attack->extrasFlags[index] &= DAM_HIT;
+        }
+    }
+
     _check_for_death(attack->attacker, attack->attackerDamage, &(attack->attackerFlags));
     _check_for_death(attack->defender, attack->defenderDamage, &(attack->defenderFlags));
 
@@ -6649,7 +6705,16 @@ static void _set_new_results(Object* critter, Dam flags)
     }
 
     if ((flags & DAM_DEAD) != DAM_NONE) {
-        queueRemoveEvents(critter);
+        if (serverDedicatedActive() && playerActorIs(critter)) {
+            // A player gets up again. Withdrawal, radiation and sneaking keep
+            // their timers, as in every other death, or they never end.
+            drugEffectEventsEndForDeath(critter);
+            queueRemoveEventsByType(critter, EVENT_TYPE_KNOCKOUT);
+            queueRemoveEventsByType(critter, EVENT_TYPE_POISON);
+            queueRemoveEventsByType(critter, EVENT_TYPE_SCRIPT);
+        } else {
+            queueRemoveEvents(critter);
+        }
     } else if ((flags & DAM_KNOCKED_OUT) != DAM_NONE) {
         // SFALL: Fix multiple knockout events.
         queueRemoveEventsByType(critter, EVENT_TYPE_KNOCKOUT);

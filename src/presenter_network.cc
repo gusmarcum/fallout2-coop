@@ -255,7 +255,10 @@ enum WireEventType : unsigned char {
     EVENT_SCRIPT_SETTINGS = 71, // rules and labels set by a mod's scripts (script_settings.h)
     EVENT_DIALOG_PICK = 72, // the answer the driver of a conversation picked: (driver, option index)
     EVENT_FLOOR_LIGHT = 73, // the light level of each of the map's three floors
-    EVENT_ACCOUNT_STATE = 70, // reply to `account <name>`: (sessionId, known), read by that session only
+    EVENT_SERVER_INFO = 80, // ahead of every join blob: (release, world id, game data)
+    EVENT_KILL_COUNTS = 81, // the party's kills by creature type
+    EVENT_IFACE_TAGS = 82, // scripts' indicator boxes, one word per player slot
+    EVENT_ACCOUNT_STATE = 70, // reply to `account <name>` or a login with no free character: (sessionId, state), for that session only
 };
 
 // Event flag bits.
@@ -1073,6 +1076,41 @@ public:
         endEvent();
     }
 
+    void serverInfo(const char* release, unsigned int worldIdHigh, unsigned int worldIdLow,
+        unsigned int dataFingerprint, const char* dataName) override
+    {
+        if (presenterEmissionsSuppressed()) return;
+        beginEvent(EVENT_SERVER_INFO, EVENT_FLAG_STATE);
+        putString(release);
+        putI32(static_cast<int>(worldIdHigh));
+        putI32(static_cast<int>(worldIdLow));
+        putI32(static_cast<int>(dataFingerprint)); // 0 = the host takes any game
+        putString(dataName);
+        endEvent();
+    }
+
+    void ifaceTags(const unsigned int* tags, int count) override
+    {
+        if (presenterEmissionsSuppressed()) return;
+        beginEvent(EVENT_IFACE_TAGS, EVENT_FLAG_STATE);
+        putU8(static_cast<unsigned char>(count));
+        for (int i = 0; i < count; i++) {
+            putI32(static_cast<int>(tags[i]));
+        }
+        endEvent();
+    }
+
+    void killCounts(const int* counts, int count) override
+    {
+        if (presenterEmissionsSuppressed()) return;
+        beginEvent(EVENT_KILL_COUNTS, EVENT_FLAG_STATE);
+        putU16(static_cast<unsigned short>(count));
+        for (int i = 0; i < count; i++) {
+            putI32(counts[i]);
+        }
+        endEvent();
+    }
+
     void floorLight() override
     {
         if (presenterEmissionsSuppressed()) return;
@@ -1537,6 +1575,8 @@ public:
     // state out of a tick that is parked inside a script. Flushing on the way OUT
     // matters too: whatever happened BEFORE the fade should land while the screen can
     // still show it, not get swept past the black with everything else.
+    void flushNow() override { flushFrame(); }
+
     void screenFadeOut(int actorNetId) override
     {
         if (presenterEmissionsSuppressed()) return;
@@ -1570,13 +1610,13 @@ public:
         flushFrame();
     }
 
-    void accountState(int sessionId, bool known) override
+    void accountState(int sessionId, int state) override
     {
         // Not subject to the suppression window: the asker is not part of the world
         // yet, and a dropped answer only costs them the creation screen they had before.
         beginEvent(EVENT_ACCOUNT_STATE, 0);
         putI32(sessionId);
-        putI32(known ? 1 : 0);
+        putI32(state);
         endEvent();
         flushFrame();
     }

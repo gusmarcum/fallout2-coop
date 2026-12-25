@@ -109,6 +109,16 @@ int sheetEditMutatePick(Object* actor, int dropTrait, int gainTrait);
 // A player-facing sentence for a result, for the refusal channel. Never null.
 const char* sheetEditReason(int result);
 
+// The perk whose follow-up (Tag!, Mutate!) this slot still owes, or -1.
+int sheetEditPendingPerk(int slot);
+
+// The player cannot answer any more (they left): take the perk off, hand the pick back.
+void sheetEditAbandon(Object* actor);
+
+// After a load: every screen is gone, and `pendingPerk[slot]` (-1 = none) is what the
+// save says was still unanswered.
+void sheetEditAfterLoad(const int* pendingPerk);
+
 } // namespace fallout
 
 #endif /* SHEET_INTENT_H */

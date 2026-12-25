@@ -5,6 +5,11 @@ namespace fallout {
 
 typedef void(TickerProc)();
 
+// Sees every keyboard key before any screen does; true = the key is used up. On-screen
+// buttons and injected keys do not pass through it.
+typedef bool(KeyCaptureProc)(int key);
+void inputSetKeyCapture(KeyCaptureProc* proc);
+
 typedef int(ScreenshotHandler)(int width, int height, unsigned char* buffer, unsigned char* palette);
 
 // global for blocking mouse event in inventoryOpenUseItemOn inventory screen

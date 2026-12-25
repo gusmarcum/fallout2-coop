@@ -161,6 +161,7 @@ int ammoGetDamageDivisor(Object* armor);
 UseItemResultCode drugItemTakeDrug(Object* critter_obj, Object* item_obj);
 int drugItemClear(Object* obj, void* data);
 int drugEffectEventProcess(Object* obj, void* data);
+void drugEffectEventsEndForDeath(Object* critter);
 int drugEffectEventRead(File* stream, void** dataPtr);
 int drugEffectEventWrite(File* stream, void* data);
 std::vector<int> drugEffectEventsGetPids();

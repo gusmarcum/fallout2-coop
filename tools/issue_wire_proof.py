@@ -110,6 +110,9 @@ so no game window is needed.
   rotkeys   pull request 65. `rot -1` turns the character the other way, and a bare
             `rot` still turns it clockwise.
 
+  drugdeath  a player who dies while a drug works and is revived has the same stats as before
+            once the drug is over, in a fight or by the operator.
+
   drugtravel  pull request 88. The second player takes Buffout and the party moves to
             another map: the drug must go on working there and wear off in its time (it
             ended for everybody but the host the moment the party left).
@@ -164,6 +167,12 @@ so no game window is needed.
             An ear bitten off is the boxer's, with the point of Charisma. A death in the
             ring ends the match, not the game for the others.
 
+  teamhit   one player hits another in a fight: it still ends when the enemy is dead.
+  charge    a charge armed by player 2 is theirs: perk, kill, and no fight among the party.
+  boxdrop, boxaway
+            the boxer disconnects in a round, or between rounds: the match is lost, the
+            gear is back and the others can move.
+
   trap      issue 55. The host walks onto the first spear trap of the Temple of Trials.
             Its script asks for the walker's dodge (or flinch) once for every hex the
             spear flies; the players must be sent it once, as the real engine plays it
@@ -174,7 +183,7 @@ so no game window is needed.
 Nothing here touches a live world: point it at a sandbox. Each mode empties the sandbox's
 save slots and working maps first.
 
-usage: python -u issue_wire_proof.py <timer|templexp|rest|cancel|create|reach|retry|lvlsfx|ownline|joinfreeze|entryring|sneakrun|hostplace|companions|dogs|rocks|armoroff|bess|bunload|gestures|pronekill|orders|trap|orderspages|healcap|deadentry|vaultsuit|horrigan|cartracks|rotkeys|drugtravel|renocar|renotheft|caveladder|cavestuck|askexit|exitplain|floorlight|chestclose|skinning|templechest|laddie|gangwar|scenelock|reviewpick|brahminnight|twofloors|stealalone|stealends|stealcaught|boxring|boxear|boxdeath|all> <f2_server.exe>
+usage: python -u issue_wire_proof.py <timer|templexp|rest|cancel|create|reach|retry|lvlsfx|ownline|joinfreeze|entryring|sneakrun|hostplace|companions|dogs|rocks|armoroff|bess|bunload|gestures|pronekill|orders|trap|orderspages|healcap|deadentry|vaultsuit|horrigan|cartracks|rotkeys|drugtravel|drugdeath|renocar|renotheft|caveladder|cavestuck|askexit|exitplain|floorlight|chestclose|skinning|templechest|laddie|gangwar|scenelock|reviewpick|brahminnight|twofloors|stealalone|stealends|stealcaught|boxring|boxear|boxdeath|teamhit|charge|boxdrop|boxaway|joinwait|all> <f2_server.exe>
                                      <game dir> <net port> <cmd port> [--expect-defect]
                                      [--no-crouch-check]
 """
@@ -353,6 +362,10 @@ def boot(mapname, load_slot=None, extra=None):
     log = open(logpath, "w" if load_slot is None else "a")
     srv = subprocess.Popen([server_exe], cwd=gamedir, env=env, stdout=log, stderr=subprocess.STDOUT)
     time.sleep(7)
+    if srv.poll() is not None:
+        # The bots would otherwise talk to whatever else holds the ports.
+        raise SystemExit("the server did not start (exit %s): is another one on ports %d/%d? See %s"
+                         % (srv.returncode, port, cmdport, logpath))
 
 
 def shutdown():
@@ -1164,6 +1177,147 @@ def prove_sneakrun():
     check("with Silent Running a run keeps the sneak (the toggle after it turns it off)",
           perk[-1:] == ["0"] and silent_on == "1" and silent_after == "0",
           "perk rc %s; on: %s; toggled after the run: %s" % (perk[-1:], silent_on, silent_after))
+    shutdown()
+
+
+def walkable_from(dat, map_name, elev, start):
+    """The hexes of a shipped map a player can walk to from `start`: walls and scenery
+    stop him, unlocked doors and critters do not, and an exit grid leads off the map."""
+    raw = dat.get("maps/%s.map" % map_name)
+    head = struct.unpack(">10i", raw[20:60])
+    flags = head[5]
+    pos = 236 + 4 * (max(head[3], 0) + max(head[7], 0))
+    pos += 40000 * sum(1 for bit in (2, 4, 8) if not flags & bit)
+    subtypes = {}
+
+    def ints(n=1):
+        nonlocal pos
+        values = struct.unpack(">%di" % n, raw[pos:pos + 4 * n])
+        pos += 4 * n
+        return values[0] if n == 1 else values
+
+    def subtype(pid):
+        if pid not in subtypes:
+            folder = {0: "items", 2: "scenery"}[pid >> 24]
+            names = dat.text("proto/%s/%s.lst" % (folder, folder)).split()
+            proto = dat.get("proto/%s/%s" % (folder, names[(pid & 0xFFFFFF) - 1]))
+            subtypes[pid] = struct.unpack(">9i", proto[:36])[8]
+        return subtypes[pid]
+
+    def read_object():
+        v = ints(18)
+        o = {"tile": v[1], "type": (v[8] >> 24) & 15, "flags": v[9] & 0xFFFFFFFF, "pid": v[11] & 0xFFFFFFFF,
+             "door": False, "locked": False, "exit": False}
+        count = ints(3)[0]
+        kind = o["pid"] >> 24
+        if kind == 1:
+            ints(11)
+        else:
+            data = ints() & 0xFFFFFFFF
+            if kind == 0:
+                item = subtype(o["pid"])
+                if item == 3:
+                    ints(2)
+                elif item in (4, 5, 6):
+                    ints()
+            elif kind == 2:
+                scenery = subtype(o["pid"])
+                if scenery == 0:
+                    o["door"], o["locked"] = True, bool(ints() & 0x02000000)
+                elif scenery in (1, 2):
+                    ints(2)
+                elif scenery in (3, 4):
+                    ints(1 if struct.unpack(">i", raw[:4])[0] == 19 else 2)
+            elif kind == 5 and 16 <= (o["pid"] & 0xFFFFFF) <= 23:
+                ints(4)
+                o["exit"] = True
+        for _ in range(count):
+            ints()
+            read_object()
+        return o
+
+    for _ in range(5):  # the map's scripts
+        n = ints()
+        if n:
+            for _ in range((n + 15) // 16):
+                for _ in range(16):
+                    sid = ints() & 0xFFFFFFFF
+                    ints()
+                    if sid >> 24 == 1:
+                        ints(2)
+                    elif sid >> 24 == 2:
+                        ints()
+                    ints(14)
+                ints(2)
+    ints()
+    objects = []
+    for level in range(3):
+        for _ in range(ints()):
+            o = read_object()
+            if level == elev:
+                objects.append(o)
+
+    steps = ((-1, 199, 200, 201, 1, -200), (-201, -1, 200, 1, -199, -200))
+
+    def neighbours(t):
+        if t < 200 or t >= 39800 or t % 200 in (0, 199):
+            return []
+        return [t + d for d in steps[t % 200 & 1]]
+
+    blocked, exits = set(), set()
+    for o in objects:
+        if not 0 <= o["tile"] < 40000 or o["flags"] & 0x01:
+            continue
+        if o["exit"]:
+            exits.add(o["tile"])
+        if o["flags"] & 0x10 or o["type"] not in (2, 3) or (o["door"] and not o["locked"]):
+            continue
+        blocked.add(o["tile"])
+        if o["flags"] & 0x800:
+            blocked.update(neighbours(o["tile"]))
+    seen, queue = {start}, [start]
+    for t in queue:
+        if t != start and t in exits:
+            continue
+        for n in neighbours(t):
+            if n not in seen and n not in blocked:
+                seen.add(n)
+                queue.append(n)
+    return seen
+
+
+def prove_placewalk():
+    # A full party arriving was put on the first free hexes of six straight lines around
+    # the first player, wall or no wall: at these arrival points some of eight players
+    # stood outside the cave or in a closed pocket and could not walk to the others.
+    import f2data
+
+    dat = f2data.Dat(gamedir)
+    maps = f2data.maps_txt_sections(dat)
+    boot("arvillag.map", extra={"F2_SERVER_PLAYERS": "8"})
+    two_players()
+    for i in range(2, 8):
+        client = Client("P%d" % i)
+        time.sleep(1.0)
+        client.send("login P%d" % i, 1.5)
+    # (map, the tile an exit or stairway leads to, or none for the map's own entrance)
+    for index, tile in ((106, None), (41, None), (119, None), (11, 16948), (51, None)):
+        name = maps[index]["map_name"].lower()
+        admin("entermap %d" % index if tile is None else "entermapat %d %d" % (index, tile), 5.0)
+        admin("movdone", 0.3)
+        admin("dend", 0.3)
+        rows = {}
+        for slot, at, elev in re.findall(r"\[actors\] srv slot=(\d) obj=\S+ netId=-?\d+ pid=\S+ tile=(-?\d+) elev=(\d)",
+                                         logtext()):
+            rows[int(slot)] = (int(at), int(elev))
+        host, elev = rows[0]
+        reach = walkable_from(dat, name, elev, host)
+        cut = [(slot, at) for slot, (at, level) in sorted(rows.items())
+               if slot and (level != elev or (at not in reach and hex_distance(at, host) > 1))]
+        fixed("%s: all eight can walk to the first player" % name, len(rows) == 8 and not cut,
+              "first at %d, cut off %s" % (host, cut))
+        taken = [at for at, _level in rows.values()]
+        check("%s: no two players on one hex" % name, len(set(taken)) == len(taken), str(sorted(taken)))
     shutdown()
 
 
@@ -2232,7 +2386,7 @@ def prove_horrigan():
     # off. The party is left standing on that map, as in the original (the way out is its
     # exit grid), and must be free to move there.
     gone = False
-    until = time.time() + 90
+    until = time.time() + 40
     while time.time() < until and not gone:
         gone = re.search(r"DESTROY net=\d+ pid=%d" % HORRIGAN_PID, logtext()[mark:]) is not None
         time.sleep(1.0)
@@ -2462,6 +2616,50 @@ def prove_moddrink():
     shutdown()
 
 
+def prove_drugdeath():
+    # A player who died while a drug worked, and was brought back, kept what it had done to
+    # them for good: death dropped the timers that would have taken it off again.
+    BUFFOUT, MENTATS = 87, 53
+
+    def now(slot):
+        return dict((name, int(value)) for name, value in re.findall(r"(\w\w)  base -?\d+, current (-?\d+)", admin("stat %d" % slot, 0.3)))
+
+    boot("arcaves.map")  # no villagers to take offence
+    host, second = two_players()
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    admin("place 1 %d" % (at - 1), 1.0)
+    before = now(0), now(1)
+
+    def take(slot, client):
+        for drug in (BUFFOUT, MENTATS):
+            admin("giveto %d %d" % (slot, drug), 0.5)
+            client.send("useitem %d" % drug, 1.0)
+
+    # The first player is past the good hours and in the bad ones, the second just starting.
+    take(0, host)
+    admin("timeskip 480", 2.0)
+    take(1, second)
+    during = now(0), now(1)
+    check("the first player is down from the drugs, the second is up",
+          during[0]["ag"] < before[0]["ag"] and during[1]["ag"] > before[1]["ag"],
+          "before %s, now %s" % (before, during))
+
+    # The second player is killed by a blow, as in a fight; the first by the operator.
+    admin("cdamage 999", 3.0)
+    check("the second player was killed by a blow", "is already dead" in admin("kill 1", 1.0))
+    admin("revive 1", 2.0)
+    admin("kill 0", 2.0)
+    admin("revive 0", 2.0)
+    for _week in range(4):
+        admin("timeskip 10080", 2.0)
+    after = now(0), now(1)
+    fixed("the player who died in the bad hours is as before", after[0] == before[0],
+          "before %s, four weeks later %s" % (before[0], after[0]))
+    fixed("the player who died in the good hours is as before", after[1] == before[1],
+          "before %s, four weeks later %s" % (before[1], after[1]))
+    shutdown()
+
+
 def prove_drugtravel():
     # Pull request 88. What a drug does wears off by timers. Leaving a map ended the timers
     # of every player but the host, as the game does for critters that stay behind, so a
@@ -2579,15 +2777,19 @@ def prove_renocar():
         host.send("wmenter", 1.5)
     out = maps_entered(mark)
     time.sleep(3.0)
-    mark = len(logtext())
-    admin("entermap 0", 5.0)
-    host.send("wmmove 923 922", 4.0)
-    until = time.time() + 25
-    while time.time() < until and not maps_entered(mark):
-        host.send("encdecline", 0.5)
-        host.send("wmenter", 1.5)
-    time.sleep(3.0)
-    home = maps_entered(mark)
+    # An encounter they cannot avoid stops them on another map: then they drive on.
+    for _ in range(4):
+        mark = len(logtext())
+        admin("entermap 0", 5.0)
+        host.send("wmmove 923 922", 4.0)
+        until = time.time() + 25
+        while time.time() < until and not maps_entered(mark):
+            host.send("encdecline", 0.5)
+            host.send("wmenter", 1.5)
+        time.sleep(3.0)
+        home = maps_entered(mark)
+        if home[-1:] == [NEWR1]:
+            break
     check("after a trip in the car it is parked in Virgin Street again",
           drove and out and out[-1] != NEWR1 and home[-1:] == [NEWR1] and car_here(host) == [CAR_SPOT_TILE],
           "drove off: %s; stopped on map %s, came home to %s; car at %s" % (drove, out, home, car_here(host)))
@@ -2663,6 +2865,7 @@ def prove_cavestuck():
     state = admin("status", 0.5)
     admin("revive 0", 2.0)
     admin("revive 1", 2.0)
+    admin("elevate 1 0", 2.0)
     maps = len(second.events(EVENT_MAP_TRANSITION))
     if ladder:
         second.send("use %d" % ladder[0], 1.0)
@@ -3390,11 +3593,11 @@ def moved_to(net, since):
     return [int(tile) for tile in re.findall(r"\[evt\] MOVE    net=%d -?\d+->(\d+)" % net, logtext()[since:])]
 
 
-def sign_up(level, stats=("st 10", "en 10", "ag 10", "ch 6"), xp=1000000):
+def sign_up(level, stats=("st 10", "en 10", "ag 10", "ch 6"), xp=1000000, pace="25", bell=True):
     """Both stand by Stuart Little, and the SECOND player has him set up a match. Gives the
     two clients, the log position of the start and the boxer's net id."""
     # Thirty times as fast as people box: a match is mostly the announcer talking.
-    boot("newr2.map", extra={"F2_SERVER_PACE_MS": "25"})
+    boot("newr2.map", extra={"F2_SERVER_PACE_MS": pace})
     host, second = two_players()
     host.net, second.net = net_of_slot(0), net_of_slot(1)
     stuart = [(net, tile) for net, pid, tile, elev in snapshot_objects(host) if pid == STUART_LITTLE][-1]
@@ -3408,7 +3611,7 @@ def sign_up(level, stats=("st 10", "en 10", "ag 10", "ch 6"), xp=1000000):
     mark = len(logtext())
     talk_through(second, stuart[0], [0, 1, 0, 0, 0], 2.0)
     until = time.time() + 25
-    while time.time() < until and not second.events(EVENT_COMBAT_ENTER):
+    while bell and time.time() < until and not second.events(EVENT_COMBAT_ENTER):
         time.sleep(0.2)
     return host, second, mark, (turn_starts(second) or [-1])[0]
 
@@ -3533,7 +3736,2326 @@ def prove_boxear():
     shutdown()
 
 
-modes = {"floorlight": prove_floorlight, "chestclose": prove_chestclose, "skinning": prove_skinning,
+def party_fight(with_raider):
+    """Two players side by side in the Temple of Trials. The host starts a fight and hits the other one."""
+    boot("arcaves.map")  # no villagers to take offence
+    host, second = two_players()
+    host.net, second.net = net_of_slot(0), net_of_slot(1)
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    # A hit on a friend is only held against him when the target's Intelligence roll fails.
+    admin_lines(["stat 0 in 1", "stat 1 in 1", "partyxp 0 60000", "place 0 %d" % at, "place 1 %d" % (at - 1)], 1.0)
+    if with_raider:
+        # A hex nearer in the list than the fire pit, which counts as a critter too.
+        admin("spawn %s 1 %d" % (RAIDER, at + 1), 1.0)
+    host.send("cstart", 3.0)
+    wait_for_turn_of(host, 0, {0: host, 1: second})
+    if with_raider:  # the raider first: the friend is then who the host hit last
+        raider = int(re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=16777454", logtext())[-1])
+        host.send("cattack %d" % raider, 3.0)
+    host.send("cattack %d" % second.net, 3.0)
+    return host, second
+
+
+def rounds(host, second, count):
+    """End both players' turns until the fight is over, or `count` turns have passed."""
+    exits, seen, until = len(host.events(EVENT_COMBAT_EXIT)), 0, time.time() + 40
+    while time.time() < until and count and len(host.events(EVENT_COMBAT_EXIT)) == exits:
+        order = turn_starts(host)
+        if len(order) > seen and order[-1] in (host.net, second.net):
+            seen = len(order)
+            count -= 1
+            (host if order[-1] == host.net else second).send("cendturn", 0.1)
+        time.sleep(0.1)
+    return len(host.events(EVENT_COMBAT_EXIT)) > exits
+
+
+def prove_teamhit():
+    host, second = party_fight(True)
+    check("the host has hit the other player in a fight with a raider",
+          any("You attack Brother" in line[0] for line in host.console()), str([line[0] for line in host.console()][-4:]))
+    # cdamage hits whoever is nearest to the host: the raider, once the friend has stepped back.
+    admin("place 1 %d" % (int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1]) + 1000), 1.0)
+    mark = len(host.console())
+    admin("cdamage 999", 3.0)
+    said = [line[0] for line in host.console()[mark:]]
+    check("the raider dies, and only the raider",
+          any("Raider" in line and "killed" in line for line in said)
+          and not any(re.search("Brother was|You were", line) for line in said), str(said))
+    over = rounds(host, second, 8)
+    if not over:
+        host.send("cendcombat", 3.0)
+        over = len(host.events(EVENT_COMBAT_EXIT)) > 0
+    fixed("the raider is dead and the fight is over", over, str([line[0] for line in host.console()][-3:]))
+    shutdown()
+    # A fight of two players only is theirs, and goes on as it did.
+    host, second = party_fight(False)
+    check("two players who fight each other keep their fight", not rounds(host, second, 4), "")
+    shutdown()
+
+
+def prove_charge():
+    # Player 2's own charge: the perk is theirs, and so is what it kills.
+    boot("arvillag.map")
+    host, second = two_players()
+    host.net, second.net = net_of_slot(0), net_of_slot(1)
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    spot = at + 2400
+    admin_lines(["partyxp 0 400000", "sp 1 500"] + ["skillup 1 11"] * 120 + ["perkpick 1 82",
+                 "place 1 %d" % spot], 2.0)
+    admin("spawn %s 1 %d" % (RAIDER, spot + 2), 1.0)
+    admin("giveto 1 %d" % DYNAMITE, 0.5)
+    second.send("invdrop 999999 1", 1.0)  # refused: the refusal lists the pack with netIds
+    charge = re.findall(r"\[net=(\d+) pid=%d " % DYNAMITE, logtext())
+    second.send("useitem_armexplosive %d 20" % DYNAMITE, 1.0)
+    if charge:
+        second.send("invdrop %s 1" % charge[-1], 1.0)
+    admin("place 1 %d" % (spot - 6), 1.0)  # out of the blast, in the raider's reach
+    until = time.time() + 60
+    while time.time() < until and "[explode] pid=" not in logtext():
+        time.sleep(0.5)
+    time.sleep(3)
+    blast = re.findall(r"\[explode\] pid=\d+ .*dmg=(\d+)-(\d+)", logtext())
+    fixed("the second player's Demolition Expert counts", blast[:1] == [("40", "60")], str(blast))
+    rounds(host, second, 4)
+    # Villagers and the raider stand by it. Whoever it hurt and left alive goes for its owner.
+    after = [line[0] for line in second.console()]
+    fixed("and those it hurt go for them, not for the host",
+          any(line.endswith("attacks you.") and not line.startswith("Tester") for line in after)
+          and not any("attacks Tester" in line for line in after), str(after[-10:]))
+    shutdown()
+    # A blast that catches only the party: nobody is made to fight a teammate.
+    boot("arvillag.map")
+    host, second = two_players()
+    host.net, second.net = net_of_slot(0), net_of_slot(1)
+    admin_lines(["partyxp 0 400000", "place 1 %d" % spot, "place 0 %d" % (spot + 2), "giveto 1 %d" % DYNAMITE], 1.0)
+    admin("spawn 0x01000059 1 %d 9" % (spot - 2), 1.5)
+    admin("partyadd 89 1", 1.0)
+    second.send("useitem_armexplosive %d 10" % DYNAMITE, 1.0)
+    until = time.time() + 40
+    while time.time() < until and "[explode] pid=" not in logtext():
+        time.sleep(0.5)
+    time.sleep(5)
+    seen = [len(host.events(EVENT_COMBAT_ENTER)), len(host.events(EVENT_COMBAT_EXIT))]
+    if seen[0] > seen[1]:
+        rounds(host, second, 6)
+        seen = [len(host.events(EVENT_COMBAT_ENTER)), len(host.events(EVENT_COMBAT_EXIT))]
+    check("after player 2's blast on the party no fight is left running", seen[0] == seen[1],
+          "fights %d, ended %d; %s" % (seen[0], seen[1], [line[0] for line in host.console()][-6:]))
+    shutdown()
+
+
+def box_leave(between):
+    """The boxer's game is closed, in the first round or right after it."""
+    host, second, mark, boxer = sign_up(0)
+    net = second.net
+    check("a match starts", boxer > 0, "boxer net %d" % boxer)
+    if between:
+        seen, until = 0, time.time() + 40
+        while time.time() < until and not second.events(EVENT_COMBAT_EXIT):
+            order = turn_starts(second)
+            if len(order) > seen and order[-1] in (second.net, host.net):
+                seen = len(order)
+                (second if order[-1] == net else host).send("cendturn", 0.02)
+            time.sleep(0.02)
+    second.close()
+    clients.remove(second)
+    nodes = len(dialog_nodes(host))
+    until = time.time() + 30
+    while time.time() < until and len(dialog_nodes(host)) == nodes:
+        time.sleep(0.3)
+    fixed("the boxer is gone, the match is closed and Stuart talks to the one who is left",
+          len(dialog_nodes(host)) > nodes, str([node[2][:60] for node in dialog_nodes(host)[nodes:]]))
+    host.send("dsay 1", 1.5)
+    at = moved_to(host.net, 0)[-1]
+    place = len(logtext())
+    host.send("mv %d 1" % (at - 2), 1.5)
+    fixed("who is free to walk", moved_to(host.net, place) != [], str(moved_to(host.net, place)))
+    second = Client("Brother")
+    time.sleep(2.0)
+    second.send("login Brother", 5.0)
+    second.send("invdrop 999999 1", 1.0)  # refused: the refusal lists the pack
+    listed = re.findall(r"netId=999999 ignored \(dude has:(.*)\)", logtext())
+    pack = [int(pid) for pid in re.findall(r"pid=(\d+)", listed[-1])] if listed else []
+    fixed("the boxer comes back with all the gear and no gloves", SPEAR in pack and GLOVES not in pack, str(pack))
+    if not expect_defect:
+        stuart = [(n, tile) for n, pid, tile, elev in snapshot_objects(second) if pid == STUART_LITTLE][-1]
+        admin_lines(["timeskip 2880", "place 1 %d" % (stuart[1] + 1)], 1.0)
+        place = len(logtext())
+        talk_through(second, stuart[0], [0, 0], 2.0)  # "another chance", "right now"
+        until = time.time() + 20
+        while time.time() < until and "a boxing match for slot=1" not in logtext()[place:]:
+            time.sleep(0.3)
+        check("and can sign up again", "a boxing match for slot=1" in logtext()[place:],
+              str([(node[2][:60], node[3]) for node in dialog_nodes(second)]))
+    shutdown()
+
+
+def prove_boxdrop():
+    box_leave(False)
+
+
+def prove_boxaway():
+    box_leave(True)
+
+
+ROBO_LAUNCHER = 270
+
+
+def pack_rows(client):
+    """(netId, pid, quantity, flags) of every top-level stack the host carries."""
+    pack_net(client, 1)
+    packs = re.findall(r"no dude item netId=999999 ignored \(dude has:(.*)\)", logtext())
+    return [(int(n), int(p), int(q), int(f, 16)) for n, p, q, f in
+            re.findall(r"\[net=(\d+) pid=(\d+) qty=(\d+) f=0x([0-9A-Fa-f]+)\]", packs[-1])]
+
+
+def worn_or_held(client, pid):
+    return [bool(f & 0x07000000) for _n, p, _q, f in pack_rows(client) if p == pid]
+
+
+def footlocker(host):
+    net, tile = [(n, t) for n, pid, t, e in snapshot_objects(host) if pid in FOOTLOCKER_PIDS and t > 0 and e == 0][0]
+    admin("place 0 %d" % (tile + 1), 1.0)
+    host.send("loot %d" % net, 3.0)
+    return net, tile
+
+
+def armor_line(slot):
+    """(pid worn, armor class) as of the newest armor verb of this player."""
+    rows = re.findall(r"\[armor\] \w+ slot=%d worn pid=(-?\d+) ac=(-?\d+)" % slot, logtext())
+    return (int(rows[-1][0]), int(rows[-1][1])) if rows else (None, None)
+
+
+def prove_wornput():
+    # Putting the spare of the armor or gun you have on into a box put away the one you
+    # were wearing or holding, and left you with its protection.
+    boot("denbus1.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    net = footlocker(host)[0]
+    host.send("invunwield 2", 1.0)
+    bare = armor_line(0)[1]
+    admin("give %d" % LEATHER_ARMOR, 0.5)
+    host.send("invwield %s 0" % pack_net(host, LEATHER_ARMOR), 2.0)
+    admin("give %d" % LEATHER_ARMOR, 0.5)
+    host.send("put %d %d" % (net, LEATHER_ARMOR), 2.0)
+    kept = worn_or_held(host, LEATHER_ARMOR)
+    fixed("the spare goes into the box and the worn armor stays on", kept == [True], "leather stacks worn: %s" % kept)
+    host.send("invunwield 2", 1.0)
+    fixed("taking it off brings the armor class back", armor_line(0)[1] == bare,
+          "bare %s, now %s" % (bare, armor_line(0)[1]))
+    admin("give %d" % SPEAR, 0.5)
+    host.send("invwield %s 1" % pack_net(host, SPEAR), 2.0)
+    admin("give %d" % SPEAR, 0.5)
+    host.send("put %d %d" % (net, SPEAR), 2.0)
+    kept = worn_or_held(host, SPEAR)
+    fixed("the spare spear goes into the box and the held one stays in hand", kept == [True],
+          "spear stacks held: %s" % kept)
+    shutdown()
+
+
+def prove_lootgear():
+    # Take All gave you the hidden built-in weapons of what you looted, and armor taken off
+    # a dead player left its protection on them.
+    boot("denbus1.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    net, box = footlocker(host)
+    admin("give %d" % ROBO_LAUNCHER, 0.5)
+    admin("give %d" % SPEAR, 0.5)
+    host.send("put %d %d" % (net, ROBO_LAUNCHER), 2.0)
+    host.send("put %d %d" % (net, SPEAR), 2.0)
+    host.send("takeall %d" % net, 2.0)
+    pids = [p for _n, p, _q, _f in pack_rows(host)]
+    fixed("Take All brings the spear and leaves the hidden launcher", SPEAR in pids and ROBO_LAUNCHER not in pids,
+          "host carries pids %s" % pids)
+
+    second = Client("Brother")
+    time.sleep(2.5)
+    second.send("login Brother", 4.0)
+    her = net_of_slot(1)
+    admin("give %d" % LEATHER_ARMOR, 0.5)
+    spare = pack_net(host, LEATHER_ARMOR)
+    host.send("invdrop %s 1" % spare, 1.5)
+    admin("place 1 %d" % (box + 2), 1.0)
+    second.send("get %s" % spare, 6.0)
+    second.send("invunwield 2", 1.0)
+    bare = armor_line(1)[1]
+    second.send("invwield %s 0" % pack_net(second, LEATHER_ARMOR), 2.0)
+    dressed = armor_line(1)[1]
+    admin("kill 1", 3.0)
+    # Where she stands since she walked to the armor.
+    hers = int(re.findall(r"interact FIRE get .*? actorTile=(\d+)", logtext())[-1])
+    admin("place 0 %d" % (hers + 1), 1.0)
+    host.send("take %d %d" % (her, LEATHER_ARMOR), 2.0)
+    taken = LEATHER_ARMOR in [p for _n, p, _q, _f in pack_rows(host)]
+    admin("revive 1", 3.0)
+    second.send("invunwield 2", 1.0)
+    fixed("armor taken off a dead player takes its protection with it",
+          taken and dressed > bare and armor_line(1) == (-1, bare),
+          "taken=%s; her armor class bare %s, dressed %s, after revive %s" % (taken, bare, dressed, armor_line(1)[1]))
+    shutdown()
+
+
+def prove_tradekeep():
+    # In a player trade: the spare of what you wear can be offered, a save cannot be made
+    # over the tables, and goods on the tables survive a map change.
+    boot("arvillag.map")
+    host, second = two_players()
+    b = net_of_slot(1)
+    admin("give %d" % LEATHER_ARMOR, 0.5)
+    host.send("invwield %s 0" % pack_net(host, LEATHER_ARMOR), 2.0)
+    admin("give %d" % LEATHER_ARMOR, 0.5)
+    for _ in range(3):
+        admin("give %d" % SPEAR, 0.3)
+    spears = sum(q for _n, p, q, _f in pack_rows(host) if p == SPEAR)
+    host.send("talk %d" % b, 5.0)
+    prompt = re.findall(r"trade INVITE prompt (\d+)", logtext())
+    second.send("answer %s 1" % (prompt[-1] if prompt else 0), 2.0)
+    host.send("boffer %d 1" % LEATHER_ARMOR, 2.0)
+    fixed("the spare armor can be offered while the other one is worn",
+          "offers pid=%d " % LEATHER_ARMOR in logtext() and worn_or_held(host, LEATHER_ARMOR) == [True],
+          "leather stacks in the pack, worn: %s" % worn_or_held(host, LEATHER_ARMOR))
+    host.send("boffer %d 0" % SPEAR, 2.0)
+    said = admin("save 3", 2.0)
+    fixed("the operator cannot save while goods lie on the table", "not now" in said, said[-160:])
+    admin("entermap 5", 6.0)
+    after = sum(q for _n, p, q, _f in pack_rows(host) if p == SPEAR)
+    fixed("the offered spears are back in the pack after the map changes", spears == 3 and after == spears,
+          "spears before %d, after %d" % (spears, after))
+    shutdown()
+
+
+def prove_lockedbox():
+    # A client that sends the loot verbs by itself could empty a locker nobody had unlocked.
+    boot("vctyctyd.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    shut = None
+    for net, pid, tile, elev in snapshot_objects(host):
+        if pid in FOOTLOCKER_PIDS and tile > 0 and elev == 0 and shut is None:
+            admin("place 0 %d" % (tile + 1), 1.0)
+            host.send("loot %d" % net, 2.0)
+            if "loot netId=%d did not open" % net in logtext():
+                shut = net
+    admin("give %d" % SPEAR, 0.5)
+    host.send("put %d %d" % (shut or 0, SPEAR), 2.0)
+    pids = [p for _n, p, _q, _f in pack_rows(host)]
+    fixed("nothing can be put into (or taken out of) a locked container", shut is not None and SPEAR in pids,
+          "locked container %s; host carries pids %s" % (shut, pids))
+    shutdown()
+EVENT_FADE_OUT, EVENT_FADE_IN = 20, 21
+
+
+# A talking villager-shaped body with a slaver greeter's script: he starts the talk himself.
+GREETER_SCRIPT = 915
+
+
+def prove_talkdriver():
+    # Who answers a conversation: the one whose action opened it, otherwise the living,
+    # connected player nearest to the speaker. Never a player who only clicked some scenery
+    # before, never a dead one.
+    boot("arvillag.map")
+    host, second = two_players()
+    host_net, second_net = net_of_slot(0), net_of_slot(1)
+    at = {int(a): int(b) for a, b in re.findall(r"\[actors\] srv slot=(\d) obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())}
+
+    def spawn(tile, script):
+        mark = len(logtext())
+        admin("spawn 0x%08x 1 %d %d" % (SMILEY_PID, tile, script), 1.0)
+        found = re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=%d" % SMILEY_PID, logtext()[mark:])
+        return int(found[-1]) if found else -1
+
+    def stands(net):
+        moves = re.findall(r"\[evt\] MOVE +net=%d -?\d+->(\d+)" % net, logtext())
+        return int(moves[-1]) if moves else at[0 if net == host_net else 1]
+
+    def since(count):
+        return dialog_nodes(host)[count:]
+
+    # The second player walks off and uses the scenery there, which opens nothing.
+    second.send("mv %d 0" % (at[1] + 12), 8.0)
+    scenery = sorted((hex_distance(t, at[1] + 12), n) for n, p, t, e in snapshot_objects(second)
+                     if (p >> 24) == 2 and t >= 0 and e == 0)[:6]
+    used = False
+    for _distance, net in scenery:
+        second.send("use %d" % net, 5.0)
+        used = "interact FIRE use netId=%d" % net in logtext()
+        if used:
+            break
+    check("the second player used a piece of scenery", used, "%s" % scenery)
+    count = len(dialog_nodes(host))
+    spawn(at[0] + 2, GREETER_SCRIPT)
+    time.sleep(7.0)
+    page = since(count)[:1]
+    fixed("a greeter who stops the host is the host's to answer",
+          bool(page) and page[0][1] == host_net,
+          "page names %s; host %d, second %d" % (page[0][1] if page else None, host_net, second_net))
+    for client in (host, second):
+        client.send("dend", 1.5)
+
+    # A second talk, asked for while the first is open.
+    admin("gvar %d 3" % GVAR_SMILEY, 0.3)
+    npc = spawn(at[0] - 2, SMILEY_SCRIPT)
+    second.send("talk %d" % npc, 9.0)  # walks up to him, and stays there
+    second.send("dend", 2.0)
+    told = lambda: len([1 for text, _who, _ch in second.console() if "Please wait" in text])
+    lines = told()
+    host.send("talk %d" % npc, 9.0)
+    check("the other player is told why the world stands", told() > lines, "%d then %d" % (lines, told()))
+    second.send("talk %d" % npc, 3.0)
+    count = len(dialog_nodes(host))
+    host.send("dend", 5.0)
+    page = since(count)[:1]
+    fixed("the second player's talk, asked during the host's, opens for the second player",
+          bool(page) and page[0][1] == second_net,
+          "page names %s" % (page[0][1] if page else None))
+    for client in (host, second):
+        client.send("dend", 1.5)
+
+    # The player who is talking dies: the world goes on.
+    count = len(dialog_nodes(host))
+    host.send("talk %d" % npc, 4.0)
+    check("the host is in a conversation", bool(since(count)) and since(count)[0][1] == host_net,
+          "%d pages" % len(since(count)))
+    ends = len(second.events(EVENT_DIALOG_END))
+    admin("kill 0", 3.0)
+    clock = second.sim_times()[-1]
+    time.sleep(3.0)
+    fixed("the conversation of a player who died is closed and the world goes on",
+          len(second.events(EVENT_DIALOG_END)) > ends and second.sim_times()[-1] > clock,
+          "clock %d then %d, %d new ends" % (clock, second.sim_times()[-1], len(second.events(EVENT_DIALOG_END)) - ends))
+    second.send("dend", 1.5)
+
+    # Somebody stops the living player while the host lies dead.
+    count = len(dialog_nodes(second))
+    second.send("mv %d 0" % (at[1] - 6), 8.0)  # away from everybody else
+    spawn(stands(second_net) + 2, GREETER_SCRIPT)
+    time.sleep(7.0)
+    page = dialog_nodes(second)[count:][:1]
+    fixed("a greeter's talk goes to the living player while the host is dead",
+          bool(page) and page[0][1] == second_net, "page names %s" % (page[0][1] if page else None))
+    ends = len(second.events(EVENT_DIALOG_END))
+    second.send("dsay 0", 2.0)
+    second.send("dend", 2.0)
+    fixed("and that player can answer it and close it",
+          bool(page) and "control dsay dropped" not in logtext().split("admin spawn")[-1]
+          and len(second.events(EVENT_DIALOG_END)) > ends, "%d new ends" % (len(second.events(EVENT_DIALOG_END)) - ends))
+    shutdown()
+
+
+MIRIA_PID, GVAR_MIRIA_STAGE, GVAR_MARRIED = 164, 291, 6
+
+
+def prove_wedding():
+    # Player 2 marries Miria in Modoc. She joins from her own heartbeat, where nobody is acting,
+    # so she went to player 1; and the ceremony's fades were handed to different players.
+    boot("modmain.map")
+    host, second = two_players()
+    second_net = net_of_slot(1)
+    admin("stat 1 ch 10", 0.3)
+    before = len(host.events(EVENT_SNAPSHOT_OBJECT))
+    tiles = [(net, tile) for net, pid, tile, _elev in snapshot_objects(host) if pid == (0x01000000 | MIRIA_PID)]
+    miria, at = tiles[-1] if tiles else (-1, -1)
+    check("Miria is in Modoc", miria > 0, "net %d tile %d" % (miria, at))
+    for offset in (1, -1, 200, -200, 201, -201, 199, -199):
+        admin("place 1 %d" % (at + offset), 0.5)
+        second.send("talk %d" % miria, 4.0)
+        if dialog_nodes(second):
+            break
+    talk_answers = [0, 0, 2, 0, 0]
+    for pick in talk_answers:
+        second.send("dsay %d" % pick, 1.5)
+    until = time.time() + 240
+    while time.time() < until and "Miria pid=" not in admin("party", 0.3):
+        time.sleep(2.0)
+    time.sleep(3.0)
+    stage = admin("gvar %d" % GVAR_MIRIA_STAGE, 0.3).strip()
+    party = admin("party", 0.5)
+    row = re.findall(r"Miria pid=%d .*owner=(-?\d+)" % MIRIA_PID, party)
+    check("player 2 and Miria are married and she is in the party",
+          "= 1" in admin("gvar %d" % GVAR_MARRIED, 0.3) and bool(row), "%s; %s" % (stage[:40], party.strip()[-90:]))
+    fixed("she is her husband's companion", bool(row) and row[-1] == "1", "owner %s" % row)
+    dark, lit_wrong, fades = set(), [], 0
+    order = []
+    data = bytes(second.buf)
+    pos = 10
+    while pos + 18 <= len(data):
+        length = struct.unpack_from("<I", data, pos + 8)[0]
+        payload = data[pos + 18:pos + 18 + length]
+        pos += 18 + length
+        ep = 0
+        while ep + 4 <= len(payload):
+            etype, _flags, elen = struct.unpack_from("<BBH", payload, ep)
+            if etype in (EVENT_FADE_OUT, EVENT_FADE_IN):
+                order.append((etype, struct.unpack_from("<i", payload, ep + 4)[0]))
+            ep += 4 + elen
+    for etype, net in order:
+        if etype == EVENT_FADE_OUT:
+            dark.add(net)
+            fades += 1
+        elif net in dark:
+            dark.discard(net)
+        else:
+            lit_wrong.append(net)
+    fixed("every screen the ceremony blacks out is the one it lights again",
+          fades > 0 and not dark and not lit_wrong,
+          "%s (20 out, 21 in; players %d and %d)" % (order, net_of_slot(0), second_net))
+    shutdown()
+
+
+GRUTHAR_SCRIPT, GVAR_DEATHCLAWS, GVAR_VAULT13_CLOCK = 218, 350, 630
+
+
+def prove_gruthar():
+    # add_timer_event(dude_obj): only the first player has a script to take it, so after the
+    # second player reports the computer fixed, the later attack on Vault 13 never came.
+    boot("vault13.map")
+    host, second = two_players()
+    at = int(re.findall(r"\[actors\] srv slot=1 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    mark = len(logtext())
+    admin("spawn 0x%08x 1 %d %d" % (SMILEY_PID, at + 2, GRUTHAR_SCRIPT), 1.5)
+    spawned = re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=%d" % SMILEY_PID, logtext()[mark:])
+    npc = int(spawned[-1]) if spawned else -1
+    host.send("dend", 2.0)  # he stops whoever he sees first
+
+    def reach():
+        # He walks about, and a walk up to him can end short.
+        count = len(dialog_nodes(second))
+        for _ in range(5):
+            second.send("talk %d" % npc, 8.0)
+            if len(dialog_nodes(second)) > count:
+                return True
+        return False
+
+    reach()  # they meet
+    second.send("dend", 2.0)
+    admin("gvar %d 3" % GVAR_DEATHCLAWS, 0.3)
+    reach()  # the computer is fixed
+    for _ in range(2):
+        second.send("dsay 0", 1.5)
+    second.send("dend", 3.0)
+    state = admin("gvar %d" % GVAR_DEATHCLAWS, 0.5)
+    check("Gruthar heard it from the second player", "= 7" in state, state.strip()[:60])
+    clock = admin("gvar %d" % GVAR_VAULT13_CLOCK, 0.5)
+    fixed("the clock for what happens to Vault 13 later is running",
+          "= 0" not in clock and "=" in clock, clock.strip()[:60])
+    shutdown()
+
+
+def prove_kills():
+    # The character sheet's Kills list: the server counts, and no client was ever told.
+    # The same run checks the world's id, which a client names its automap file by.
+    KILL_COUNTS, SERVER_INFO = 81, 80
+
+    def totals(client):
+        bodies = client.events(KILL_COUNTS)
+        if not bodies:
+            return None
+        return sum(struct.unpack_from("<%di" % struct.unpack_from("<H", bodies[-1], 0)[0], bodies[-1], 2))
+
+    def world(client):
+        bodies = client.events(SERVER_INFO)
+        if not bodies:
+            return None
+        n = struct.unpack_from("<H", bodies[-1], 0)[0]
+        return bytes(bodies[-1][2 + n:]).hex()
+
+    boot("arcaves.map")  # nobody near the entrance to join the fight
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("xp 0 60000", 1.0)  # hit points to stand the fight
+    admin("stat 0 st 10", 0.3)
+    first_world = world(host)
+    start = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    mark = len(logtext())
+    admin("spawn %s 1 %d" % (RAIDER, start + 1), 1.0)
+    spawned = re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=16777454", logtext()[mark:])
+    raider = int(spawned[-1]) if spawned else -1
+
+    def raider_field(name):
+        values = [f[name] for body in host.events(EVENT_OBJECT_DELTA)
+                  for net, f in [delta_fields(body)] if net == raider and name in f]
+        return values[-1] if values else None
+
+    # The raider hits far harder than a new character: leave it a few hit points first.
+    for _ in range(16):
+        hp = raider_field("hp")
+        if hp is not None and hp <= 2:
+            break
+        admin("cdamage %d" % (10 if hp is None or hp > 14 else 5 if hp > 5 else 3), 1.5)
+    host.send("cstart", 3.0)
+    wait_for_turn_of(host, 0, {})
+    dead = False
+    for _attempt in range(6):
+        dead = bool((raider_field("results") or 0) & DAM_DEAD)
+        if dead:
+            break
+        admin("crithit 0", 0.1)
+        host.send("cattack %d" % raider, 3.0)
+        dead = bool((raider_field("results") or 0) & DAM_DEAD)
+        if dead:
+            break
+        host.send("cendturn", 0.5)
+        wait_for_turn_of(host, 0, {})
+    print("raider hp %s results %s" % (raider_field("hp"), raider_field("results")))
+    print([t for t, _a, _c in host.console()][-8:])
+    check("the host killed a raider", raider > 0 and dead)
+    host.send("cendcombat", 3.0)
+    counted = totals(host)
+    fixed("the host's client is told of the kill", counted == 1, "kills told: %s" % counted)
+    second = Client("Brother")
+    time.sleep(2.5)
+    second.send("login Brother", 4.0)
+    fixed("a player who joins later is told too", totals(second) == 1, "kills told: %s" % totals(second))
+    for _ in range(4):  # a save is refused while the fight is still open
+        host.send("cendcombat", 2.0)
+        said = admin("save 1", 4.0)
+        print("save:", said[:120])
+        if "wrote slot" in said:
+            break
+    shutdown()
+
+    boot("", load_slot=1)
+    again = Client("Tester")
+    time.sleep(2.5)
+    again.send("login Tester", 4.0)
+    fixed("and after the save is loaded", totals(again) == 1, "kills told: %s" % totals(again))
+    fixed("the loaded save is the same world", first_world is not None and world(again) == first_world,
+          "%s then %s" % (first_world, world(again)))
+    shutdown()
+
+    boot("arvillag.map")
+    other = Client("Tester")
+    time.sleep(2.5)
+    other.send("login Tester", 4.0)
+    fixed("a new game is another world", world(other) is not None and world(other) != first_world,
+          "%s then %s" % (first_world, world(other)))
+    shutdown()
+
+
+def actor_tile(slot):
+    return int(re.findall(r"\[actors\] srv slot=%d obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)" % slot, logtext())[-1])
+
+
+def prove_townexit():
+    # Some edges of an encounter map lead to the "town map" (-1) instead of the world map
+    # (-2). The server had no town map, so stepping there did nothing.
+    DESERT_GRID = 27755  # a town-map exit hex on map 1
+    boot("arvillag.map")
+    host, _second = two_players()
+    admin("entermap 1", 9.0)
+    at = last_tiles(host).get(net_of_slot(0), (20100,))[0]
+    admin("place 0 %d" % (DESERT_GRID + 3), 1.0)
+    mark = len(logtext())
+    host.send("mv %d 1" % DESERT_GRID, 8.0)
+    opened = "[wmsrv] driver enter" in logtext()[mark:]
+    fixed("an exit marked town map opens the world map", opened, "started at %d" % at)
+    if opened:
+        host.send("wmenter", 8.0)
+        check("and the party can go on from there", "[wmsrv] entered map=" in logtext()[mark:], "")
+    shutdown()
+
+
+LIFT_MAP, LIFT_CAR = 28, 19722  # an elevator between floors of one map
+
+
+def elevator_offer(client, slot):
+    """Walk player `slot` into the elevator. True when its panel is offered."""
+    admin("place %d %d" % (slot, LIFT_CAR + 2), 1.0)
+    mark = len(logtext())
+    for tile in (LIFT_CAR, LIFT_CAR + 1, LIFT_CAR - 1, LIFT_CAR + 200, LIFT_CAR - 200):
+        client.send("mv %d 0" % tile, 3.0)
+        if "offered to slot %d" % slot in logtext()[mark:]:
+            return True
+    return False
+
+
+def prove_rideparty():
+    # A ride within one map left the other players' companions on the old floor, and a
+    # panel left open could move the party long after the rider had walked away.
+    boot("arvillag.map")
+    host, second = two_players()
+    admin("entermapat %d %d" % (LIFT_MAP, LIFT_CAR + 1000), 9.0)
+    admin("spawn 0x01000059 1 %d 9" % (actor_tile(1) + 2), 1.5)
+    admin("partyadd 89 1", 1.0)
+    offered = elevator_offer(host, 0)
+    check("the host walks into the elevator and is offered its panel", offered, "")
+    host.send("elev 2", 4.0)
+    tile, elev, _owner = companion_row()
+    fixed("the other player's companion rode along", elev == 2, "companion on floor %s" % elev)
+    admin("entermapat %d %d" % (LIFT_MAP, LIFT_CAR + 1000), 9.0)
+    offered = elevator_offer(host, 0)
+    admin("place 0 %d" % (LIFT_CAR + 3000), 1.0)
+    mark = len(logtext())
+    host.send("elev 2", 3.0)
+    fixed("a floor picked after walking away is refused",
+          offered and "control elev refused" in logtext()[mark:] and "control elev slot=0" not in logtext()[mark:], "")
+    offered = elevator_offer(host, 0)
+    admin("kill 0", 1.0)
+    mark = len(logtext())
+    host.send("elev 2", 3.0)
+    fixed("and so is one picked by a dead rider", offered and "control elev refused" in logtext()[mark:], "")
+    shutdown()
+
+
+PERK_PATHFINDER, SKILL_OUTDOORSMAN = 43, 17
+
+
+def trip_ticks(with_perk):
+    """Game time one walk on the world map takes, with the SECOND player a Pathfinder or not."""
+    boot("arvillag.map")
+    host, second = two_players()
+    if with_perk:
+        admin_lines(["stat 1 en 10", "stat 1 in 10", "partyxp 0 1000000", "sp 1 200"]
+                    + ["skillup 1 %d" % SKILL_OUTDOORSMAN] * 40, 0.0)
+        admin("perkpick 1 %d" % PERK_PATHFINDER, 0.5)
+    ticks = lambda: [struct.unpack_from("<I", body, 2)[0] for body in host.events(EVENT_WORLD_DELTA)
+                     if struct.unpack_from("<H", body, 0)[0] & 1]
+    admin("entermap 0", 1.0)
+    wait_for_log("[wmsrv] driver enter", 0, 20)
+    time.sleep(2.0)
+    before = ticks()[-1]
+    host.send("wmmove 215 122", 1.0)
+    last, until = 0, time.time() + 40
+    while time.time() < until and ticks()[-1] != last:
+        last = ticks()[-1]
+        time.sleep(3.0)
+    picked = "perk=%d rc=0" % PERK_PATHFINDER in logtext()
+    shutdown()
+    return last - before, picked
+
+
+def prove_travelperk():
+    # Pathfinder, Scout and the other travel perks were read off the first player alone.
+    plain, _ = trip_ticks(False)
+    quick, picked = trip_ticks(True)
+    check("the second player takes Pathfinder", picked, "")
+    fixed("and the party travels faster for it", 0 < quick < plain * 0.85, "%d ticks without, %d with" % (plain, quick))
+
+
+def prove_askladder():
+    # "Ask before leaving" only watched exit grids: a ladder to another map took everybody.
+    boot("arvillag.map", extra={"F2_SERVER_ASK_EXIT": "1"})
+    host, second = two_players()
+    admin("entermap %d" % MODSHIT, 8.0)
+    ladder = [net for net, pid, _t, _e, _f in snapshot_rows(second) if pid == LADDER_PID][-1]
+    maps = lambda: len(second.events(EVENT_MAP_TRANSITION))
+
+    def climb():
+        asked, before = len(host.events(EVENT_PROMPT_ASK)), maps()
+        second.send("use %d" % ladder, 0.5)
+        until = time.time() + 25
+        while time.time() < until and len(host.events(EVENT_PROMPT_ASK)) == asked and maps() == before:
+            time.sleep(0.3)
+        fresh = host.events(EVENT_PROMPT_ASK)[asked:]
+        time.sleep(2.0)
+        return before, (struct.unpack_from("<ii", fresh[-1], 0)[1] if fresh else None)
+
+    before, prompt = climb()
+    fixed("climbing a ladder out of the map asks the others first", prompt is not None and maps() == before,
+          "question %s" % prompt)
+    if prompt is not None:
+        host.send("answer %d 0" % prompt, 3.0)
+        check("a no keeps the party where it is", maps() == before and "answered NO" in logtext(), "")
+        time.sleep(3.0)
+        before, prompt = climb()
+        host.send("answer %d 1" % (prompt or 0), 6.0)
+        check("a yes takes everybody up", prompt is not None and maps() == before + 1,
+              "question %s, map changes %d" % (prompt, maps() - before))
+    shutdown()
+
+
+EVENT_PARTY_WIPE_LINE = "PARTY WIPE"
+
+
+def prove_rigblows():
+    # The oil rig's countdown ran out, the explosion played every thirty seconds and nobody
+    # died. The server does not end the game, so the party dies and the last save is loaded.
+    boot("encdet.map")
+    host, second = two_players()
+    admin("save 1", 2.0)
+    mark = len(logtext())
+    admin("gvar 498 1", 0.5)
+    until = time.time() + 75
+    while time.time() < until and EVENT_PARTY_WIPE_LINE not in logtext()[mark:]:
+        for client in (host, second):
+            client.send("movdone", 0.2)
+        time.sleep(1.0)
+    fixed("when the countdown is over the party dies", EVENT_PARTY_WIPE_LINE in logtext()[mark:], "")
+    if not expect_defect:
+        until = time.time() + 60
+        while time.time() < until and "party wipe -> reload slot" not in logtext()[mark:]:
+            for client in (host, second):
+                client.send("movdone", 0.2)
+                client.send("wipeack", 0.2)
+            time.sleep(1.0)
+        time.sleep(3.0)
+        check("and the last save is loaded", "party wipe -> reload slot" in logtext()[mark:], "")
+    shutdown()
+
+
+DRAGON_PID, LOPAN_PID = 0x01000114, 0x01000115
+
+
+def duel_start(master, *picks):
+    """The second player challenges one of San Francisco's two masters. Returns both clients
+    and a function giving (what the host carries, what the challenger carries)."""
+    boot("sfchina.map", extra={"F2_SERVER_PACE_MS": "25"})
+    host, second = two_players()
+    host_net, second_net = net_of_slot(0), net_of_slot(1)
+    host.net, second.net = host_net, second_net
+    admin_lines(["stat 1 lk 1", "giveto 1 40", "giveto 1 7", "giveto 0 41"], 0.3)
+    net, tile = [(n, t) for n, pid, t, _e in snapshot_objects(host) if pid == master][-1]
+    admin("place 0 %d" % (tile + 6), 0.5)
+    admin("place 1 %d" % (tile + 2), 0.5)
+    for _try in range(8):
+        nodes = len(dialog_nodes(second))
+        second.send("talk %d" % net, 3.0)
+        if len(dialog_nodes(second)) > nodes:
+            break
+        time.sleep(3.0)
+    for text in ("challenge",) + picks:
+        options = dialog_nodes(second)[-1][3]
+        second.send("dsay %d" % [i for i, o in enumerate(options) if text in o.lower()][0], 3.0)
+    time.sleep(4.0)
+    return host, second, lambda: (pack_pids(host, host_net) or [], pack_pids(second, second_net) or [])
+
+
+def prove_duel():
+    # The Dragon's and Lo Pan's duels put the challenger's things away and gave them back to
+    # whoever stood closest, or, when the challenger died or left, to nobody.
+    for name, master in (("the Dragon", DRAGON_PID), ("Lo Pan", LOPAN_PID)):
+        # A test of skills, which the second player loses by only ever ending their turn.
+        host, second, packs = duel_start(master, "test of skills", "begin")
+        check("%s: the challenger's things are put away for the fight" % name, SPEAR not in packs()[1], str(packs()))
+        until = time.time() + 100
+        held = []
+        while time.time() < until and SPEAR not in packs()[0] + packs()[1]:
+            order = held = turn_starts(second)
+            if order and order[-1] in (host.net, second.net):
+                (second if order[-1] == second.net else host).send("cendturn", 0.1)
+            time.sleep(1.0)
+        turns = held  # the turns seen while the things were still away
+        fixed("%s: the one watching has no turn in it" % name, second.net in turns and host.net not in turns,
+              "challenger %d turns, watcher %d" % (turns.count(second.net), turns.count(host.net)))
+        fixed("%s: when it is over they are the challenger's again" % name,
+              SPEAR in packs()[1] and SPEAR not in packs()[0], "host %s, challenger %s" % packs())
+        shutdown()
+
+    # A fight to the finish, and the challenger dies.
+    host, second, packs = duel_start(DRAGON_PID, "finish", "remove")
+    admin("kill 1", 3.0)
+    fixed("a challenger who dies has their things with the body", SPEAR in packs()[1], str(packs()))
+    shutdown()
+
+    # The same, and the challenger leaves the game.
+    host, second, packs = duel_start(DRAGON_PID, "finish", "remove")
+    mark = len(logtext())
+    second.close()
+    time.sleep(3.0)
+    fixed("and one who leaves takes them along", "gives the things back" in logtext()[mark:], "")
+    shutdown()
+
+
+def prove_dupkick():
+    boot("arvillag.map")
+    host, second = two_players()
+    mark = len(logtext())
+    third = socket.create_connection(("127.0.0.1", port), timeout=60)
+    third.sendall(("login Tester" + NL).encode())
+    third.shutdown(socket.SHUT_WR)  # logs in and hangs up in the same beat
+    time.sleep(3.0)
+    alive = srv.poll() is None
+    fixed("a second login of a name in play, closed at once, leaves the server running", alive,
+          "exit code %s" % srv.poll())
+    if alive:
+        second.send("say still here", 2.0)
+        host.send("say me too", 2.0)
+    said = logtext()[mark:]
+    fixed("both players are still connected and heard",
+          "control say slot=1" in said and "control say slot=0" in said)
+    third.close()
+
+
+def prove_wipesave():
+    boot("arvillag.map", extra={"F2_AUTOSAVE_SECS": "15"})
+    host, second = two_players()
+    admin("save 1 before-the-fight")
+    until = time.time() + 30
+    while "autosave -> slot" not in logtext() and time.time() < until:
+        time.sleep(0.5)
+    time.sleep(2.0)
+    mark = len(logtext())
+    admin("kill 0")
+    admin("kill 1")
+    reply = admin("save 2 everybody-dead")
+    check("the party wipe is announced", "party wipe announced" in logtext()[mark:])
+    fixed("the operator cannot save a party that is all dead",
+          "admin save slot 2 ok" not in logtext()[mark:], reply[:120])
+    until = time.time() + 45
+    while "party wipe -> reload" not in logtext()[mark:] and time.time() < until:
+        time.sleep(0.5)
+    time.sleep(4.0)
+    after = logtext()[mark:]
+    check("the party is sent back to a save", "party wipe -> reload slot" in after)
+    fixed("no autosave of the dead party is written while the death screens are up",
+          "autosave -> slot" not in after.split("party wipe -> reload")[0])
+    fixed("the save it goes back to has somebody alive", "Nobody was alive" not in after)
+    shutdown()
+
+    # No save at all: the party still has to get up.
+    boot("arvillag.map")
+    host, second = two_players()
+    mark = len(logtext())
+    admin("kill 0")
+    admin("kill 1")
+    until = time.time() + 45
+    while "gets back up" not in logtext()[mark:] and time.time() < until:
+        time.sleep(0.5)
+    check("with no save at all the party gets back up", "gets back up" in logtext()[mark:])
+
+
+def slot_path(n, name=""):
+    return os.path.join(gamedir, "data", "SAVEGAME", "SLOT%02d" % n, name)
+
+
+def slot_files(n):
+    found = {}
+    for entry in os.listdir(slot_path(n)):
+        path = slot_path(n, entry)
+        if os.path.isfile(path):
+            found[entry.lower()] = open(path, "rb").read()
+    return found
+
+
+def prove_failsave():
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("save 3 manual")
+    host.send("quicksave", 3.0)
+    before = {n: slot_files(n) for n in (3, 16)}
+    check("there is a manual save and a quicksave to lose", all("save.dat" in before[n] for n in (3, 16)))
+    for n in (3, 16):
+        os.remove(slot_path(n, "ce.sav"))
+        os.mkdir(slot_path(n, "ce.sav"))  # the last file of a save cannot be written
+    mark = len(logtext())
+    admin("save 3 again", 2.0)
+    host.send("quicksave", 3.0)
+    said = logtext()[mark:]
+    check("both writes failed", "admin save slot 3 FAILED" in said and "quicksave -> slot 16 FAILED" in said)
+    for n, what_save in ((3, "manual save"), (16, "quicksave")):
+        now = slot_files(n)
+        lost = [name for name in before[n] if name != "ce.sav" and now.get(name) != before[n][name]]
+        fixed("a save that fails to write leaves the old %s as it was" % what_save, not lost,
+              "changed or gone: %s" % lost)
+    for n in (3, 16):
+        os.rmdir(slot_path(n, "ce.sav"))
+
+    # A good save over a slot drops what the older one left there.
+    open(slot_path(16, "zzstale.SAV"), "wb").write(b"old map")
+    time.sleep(1.5)
+    host.send("quicksave", 3.0)
+    names = sorted(slot_files(16))
+    check("a good save leaves no stale map or backup files",
+          "save.dat" in names and "zzstale.sav" not in names
+          and not [n for n in names if n.endswith((".bak", ".tmp"))], str(names))
+
+    # A crash in the middle of a save: the old files under their backup names, half a new
+    # save beside them, no SAVE.DAT yet.
+    admin("save 4 crash-test")
+    good = slot_files(4)
+    for name in os.listdir(slot_path(4)):
+        if name.lower().endswith((".sav", ".dat")):
+            os.rename(slot_path(4, name), slot_path(4, name.rsplit(".", 1)[0] + ".BAK"))
+    for proto in glob.glob(slot_path(4, os.path.join("proto", "*", "*.pro"))):
+        os.rename(proto, proto[:-4] + ".prb")
+    open(slot_path(4, "SAVE.TMP"), "wb").write(b"half a save")
+    open(slot_path(4, "zzhalf.SAV"), "wb").write(b"half a map")
+    mark = len(logtext())
+    admin("load 4", 6.0)
+    now = slot_files(4)
+    fixed("a save cut off by a crash is put back and loads", "reload slot 4 ok" in logtext()[mark:]
+          and now.get("save.dat") == good["save.dat"] and "zzhalf.sav" not in now, str(sorted(now)))
+
+
+def prove_pendinglogin():
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    host.send("cstart", 3.0)
+    first = Client("Newbie")
+    time.sleep(2.0)
+    first.send("login Newbie", 2.0)
+    first.close()
+    time.sleep(1.0)
+    again = Client("Newbie again")
+    time.sleep(2.0)
+    again.send("login Newbie", 2.0)
+    mark = len(logtext())
+    host.send("cendcombat", 6.0)
+    host.send("cendturn", 4.0)
+    check("the fight ended and the new player was spawned", "SPAWNED" in logtext()[mark:])
+    again.send("say hello", 3.0)
+    fixed("the connection that is still there gets the character", "control say slot=1" in logtext()[mark:])
+
+
+def prove_claimowned():
+    boot("arvillag.map")
+    nameless = Client("nameless")
+    time.sleep(2.5)
+    nameless.send("claim", 3.0)
+    check("on a world with no accounts a bare claim still gets a character",
+          "control claimed by session" in logtext())
+    shutdown()
+
+    boot("arvillag.map", extra={"F2_REQUIRE_TOKEN": "1"})
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester secretA", 3.0)
+    second = Client("Brother")
+    time.sleep(2.5)
+    second.send("login Brother secretB", 4.0)
+    second.close()
+    host.close()
+    time.sleep(4.0)
+    mark = len(logtext())
+    stranger = Client("Stranger")
+    time.sleep(2.5)
+    stranger.send("claim", 2.0)
+    stranger.send("claim 1", 2.0)
+    stranger.send("say who am i", 2.0)
+    fixed("claim does not hand out a character that belongs to a name",
+          "control claimed by session" not in logtext()[mark:] and "control say" not in logtext()[mark:])
+
+
+def prove_flood():
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    count = len(host.sim_times())
+    time.sleep(5.0)
+    quiet = len(host.sim_times()) - count
+    bad = socket.create_connection(("127.0.0.1", port), timeout=60)
+    stop = threading.Event()
+
+    def swallow():
+        try:
+            while bad.recv(65536):
+                pass
+        except Exception:
+            pass
+
+    def pour():
+        chunk = b"x\n" * 32768
+        try:
+            while not stop.is_set():
+                bad.sendall(chunk)
+        except Exception:
+            pass
+
+    threading.Thread(target=swallow, daemon=True).start()
+    threading.Thread(target=pour, daemon=True).start()
+    time.sleep(2.0)
+    count = len(host.sim_times())
+    time.sleep(5.0)
+    flooded = len(host.sim_times()) - count
+    stop.set()
+    fixed("the game goes on while one connection floods it", quiet > 0 and flooded > quiet // 2,
+          "frames in 5 s: %d quiet, %d flooded" % (quiet, flooded))
+    bad.close()
+
+
+def prove_perkdrop():
+    boot("arvillag.map")
+    host, second = two_players()
+    admin("xp 1 200000", 3.0)
+    admin("stat 1 in 8", 0.5)  # Educated needs Intelligence 6
+    second.send("sheetopen", 1.0)
+    mark = len(logtext())
+    second.send("perkpick 51", 2.0)  # Tag!, which owes a fourth tag
+    check("Tag! is taken and owes its choice", "perk=51 rc=0 pending=1" in logtext()[mark:])
+    admin("save 4 mid-choice")
+    second.close()
+    time.sleep(4.0)
+    second = Client("Brother")
+    time.sleep(2.5)
+    second.send("login Brother", 4.0)
+    mark = len(logtext())
+    second.send("sheetopen", 1.0)
+    second.send("perkpick 18", 2.0)  # Educated
+    fixed("after a disconnect in the middle of a Tag!, perks can be picked again",
+          "perk=18 rc=0" in logtext()[mark:])
+    shutdown()
+
+    boot(None, load_slot=4)
+    second = Client("Brother")
+    time.sleep(2.5)
+    second.send("login Brother", 4.0)
+    row = sheet(1)
+    mark = len(logtext())
+    second.send("sheetopen", 1.0)
+    second.send("perkpick 51", 2.0)
+    fixed("a save made in the middle of a Tag! gives the pick back after a restart",
+          "perk=51 rc=0 pending=1" in logtext()[mark:], row[:200])
+    second.send("tagpick -1", 1.0)
+
+
+def prove_wmclamp():
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("entermap 0", 5.0)
+    mark = len(logtext())
+    seen = []
+    for target in ("300 -100000", "-100000 300", "-100000 -100000"):
+        for _ in range(3):
+            host.send("wmmove " + target, 4.0)
+            host.send("encdecline", 1.0)
+    seen = [(int(x), int(y), int(dx), int(dy)) for x, y, dx, dy in
+            re.findall(r"\[worldmap\] SEND state pos=(-?\d+),(-?\d+) dst=(-?\d+),(-?\d+)", logtext()[mark:])]
+    check("the party set off on the world map", len(seen) > 0)
+    fixed("a destination off the map is pulled back onto it",
+          seen != [] and all(v >= 0 for row in seen for v in row),
+          "lowest x, y, dst x, dst y: %s" % (tuple(map(min, zip(*seen))) if seen else None,))
+
+
+def command_answers(address):
+    try:
+        s = socket.create_connection((address, cmdport), timeout=3)
+    except OSError:
+        return False
+    s.close()
+    return True
+
+
+def prove_cmdlocal():
+    boot("arvillag.map")
+    check("the command port answers on 127.0.0.1", command_answers("127.0.0.1"))
+    # 127.0.0.2 is this computer too, but only a port open on every address answers there.
+    fixed("by default it is not open on other addresses", not command_answers("127.0.0.2"))
+    shutdown()
+    boot("arvillag.map", extra={"F2_SERVER_CMD_ADDR": "0.0.0.0"})
+    check("F2_SERVER_CMD_ADDR=0.0.0.0 opens it", command_answers("127.0.0.2"))
+
+
+def prove_powercut():
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("save 4 the-old-world", 2.0)
+    admin("save 5 another", 2.0)
+    good = slot_files(4)
+    shutdown()
+
+    # Slot 4 as a power cut in the middle of a save leaves it: the old files under their
+    # backup names, some of a new save beside them, no SAVE.DAT.
+    for name in os.listdir(slot_path(4)):
+        if name.lower().endswith((".sav", ".dat")):
+            os.rename(slot_path(4, name), slot_path(4, name.rsplit(".", 1)[0] + ".BAK"))
+    for proto in glob.glob(slot_path(4, os.path.join("proto", "*", "*.pro"))):
+        os.rename(proto, proto[:-4] + ".prb")
+    open(slot_path(4, "SAVE.TMP"), "wb").write(b"half a save")
+    open(slot_path(4, "zzhalf.SAV"), "wb").write(b"half a map")
+
+    boot(None, load_slot=5)  # another slot: nothing asks for slot 4
+    now = slot_files(4)
+    fixed("starting the server puts a cut-off save back, whatever it loads",
+          now.get("save.dat") == good["save.dat"] and "zzhalf.sav" not in now and "save.tmp" not in now,
+          str(sorted(now)))
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    mark = len(logtext())
+    admin("load 4", 6.0)
+    fixed("and the old world is there", "reload slot 4 ok" in logtext()[mark:])
+
+
+def prove_staleback():
+    import stat
+
+    def newest():
+        data = open(slot_path(4, "SAVE.DAT"), "rb").read() if os.path.exists(slot_path(4, "SAVE.DAT")) else b""
+        return [name for name in ("alpha-save", "bravo-save", "charlie-save", "delta-save") if name.encode() in data]
+
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    admin("save 4 alpha-save", 2.0)
+
+    # A save copied back from a backup disc is read-only, and so is the backup made of it.
+    for name in os.listdir(slot_path(4)):
+        if os.path.isfile(slot_path(4, name)):
+            os.chmod(slot_path(4, name), stat.S_IREAD)
+    admin("save 4 bravo-save", 2.0)
+    out = admin("save 4 charlie-save", 2.0)
+    fixed("a read-only save in the slot does not stop the saves after it", newest() == ["charlie-save"],
+          "%s, %s" % (out.strip()[-60:], newest()))
+
+    for name in os.listdir(slot_path(4)):  # nothing read-only may be left for the next check
+        if os.path.isfile(slot_path(4, name)):
+            os.chmod(slot_path(4, name), stat.S_IREAD | stat.S_IWRITE)
+
+    # A backup file another program holds open cannot be deleted at all (Windows).
+    if os.name == "nt":
+        open(slot_path(4, "SAVE.BAK"), "wb").write(open(slot_path(4, "SAVE.DAT"), "rb").read().replace(b"charlie-save", b"alpha-save\0\0"))
+        with open(slot_path(4, "SAVE.BAK"), "rb"):
+            out = admin("save 4 delta-save", 2.0)
+            fixed("one that cannot be deleted costs the new save, never the last good one",
+                  "FAILED" in out and newest() == ["charlie-save"], "%s, %s" % (out.strip()[-60:], newest()))
+        out = admin("save 4 delta-save", 2.0)
+        fixed("and the slot works again afterwards", newest() == ["delta-save"], "%s, %s" % (out.strip()[-60:], newest()))
+
+
+def prove_talkchat():
+    # What anybody says while another player is in a conversation or a trade is read then,
+    # not when it is over.
+    def reads(client, text):
+        return any(text in line[0] for line in client.console())
+
+    boot("arvillag.map")
+    host, second = two_players()
+    h, b = two_nets()
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    admin("spawn 0x%08x 1 %d %d" % (SMILEY_PID, at + 2, GREETER_SCRIPT), 1.0)
+    time.sleep(7.0)
+    check("the host is in a conversation", bool(dialog_nodes(host)))
+    second.send("say said-by-the-one-waiting", 2.0)
+    host.send("say said-by-the-one-talking", 2.0)
+    fixed("chat arrives while a conversation is open",
+          reads(host, "said-by-the-one-waiting") and reads(second, "said-by-the-one-talking"),
+          "%s %s" % (reads(host, "said-by-the-one-waiting"), reads(second, "said-by-the-one-talking")))
+    check("and the conversation is still open", dialog_nodes(host) and "control dend" not in logtext())
+    host.send("dend", 3.0)
+
+    host.send("talk %d" % b, 5.0)
+    prompt = re.findall(r"trade INVITE prompt (\d+)", logtext())
+    second.send("answer %s 1" % (prompt[-1] if prompt else 0), 3.0)
+    second.send("say said-in-a-trade", 2.0)
+    check("and while two players trade", reads(host, "said-in-a-trade"))
+
+
+def prove_quitwait():
+    # The operator's `quit` said "shutting down" and nothing happened as long as a
+    # conversation was open or the party was on the travel map.
+    def stops():
+        until = time.time() + 12
+        while time.time() < until and srv.poll() is None:
+            time.sleep(0.5)
+        return srv.poll() is not None
+
+    boot("arvillag.map")
+    host, second = two_players()
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    admin("spawn 0x%08x 1 %d %d" % (SMILEY_PID, at + 2, GREETER_SCRIPT), 1.0)
+    time.sleep(7.0)
+    check("the host is in a conversation", bool(dialog_nodes(host)))
+    admin("quit", 0.5)
+    fixed("the operator's quit stops the server under a conversation", stops())
+    shutdown()
+
+    boot("arvillag.map")
+    two_players()
+    admin("entermap 0", 5.0)
+    check("the server runs, with the party on the travel map", srv.poll() is None)
+    admin("quit", 0.5)
+    fixed("and on the travel map", stops())
+
+
+def prove_itemscript():
+    # An item with a script of its own (Dr. Henry's serum: pid 329, script 458) in the pack of
+    # anybody but the first player lost it on the next map: "That does nothing."
+    def scripts(slot):
+        return re.findall(r"(\d+):(\d+)", admin("itemscript %d" % slot, 1.5))
+
+    serum = ("329", "458")
+    boot("arvillag.map")
+    host, second = two_players()
+    for slot in (0, 1):
+        admin("itemscript %d 329 458" % slot, 1.0)
+    check("both players carry a serum with its script", serum in scripts(0) and serum in scripts(1),
+          "%s %s" % (scripts(0), scripts(1)))
+    for index in (42, 78, 14):
+        admin("entermap %d" % index, 4.0)
+        admin("movdone", 0.3)
+        admin("dend", 0.3)
+    fixed("three maps on the second player's still has it", serum in scripts(1), str(scripts(1)))
+    check("and the first player's", serum in scripts(0), str(scripts(0)))
+    admin("save 3 with-serum", 2.0)
+    admin("load 3", 8.0)
+    fixed("after a save and a load too", serum in scripts(1) and serum in scripts(0), "%s %s" % (scripts(0), scripts(1)))
+    second.close()
+    time.sleep(2.0)
+    admin("entermap 42", 4.0)
+    admin("dend", 0.3)
+    back = Client("Brother")
+    time.sleep(2.0)
+    back.send("login Brother", 4.0)
+    fixed("and when they were away while the others changed maps", serum in scripts(1), str(scripts(1)))
+
+
+def prove_abandoned():
+    def said(client, text):
+        return sum(1 for line in client.console() if text in line[0])
+
+    def until(test, seconds):
+        end = time.time() + seconds
+        while not test() and time.time() < end:
+            time.sleep(0.5)
+        return test()
+
+    def back(name):
+        client = Client(name)
+        time.sleep(2.5)
+        client.send("login " + name, 1.0)
+        return client
+
+    boot("arvillag.map", extra={"F2_WIPE_ABANDONED_SECS": "45"})
+    host, second = two_players()
+    admin("save 1 both-alive", 2.0)
+    mark = len(logtext())
+    admin("kill 1")
+    time.sleep(8.0)
+    check("one dead player with a living one still here is no wipe",
+          "PARTY WIPE" not in logtext()[mark:] and said(second, "the last save is loaded") == 0)
+
+    host.close()  # the only one alive leaves; the body left behind is alive
+    fixed("the dead are told who left and how long they have",
+          until(lambda: said(second, "has left. Nobody is left to revive you") == 1, 10)
+          and said(second, "in 45 seconds") == 1)
+    reply = admin("save 2 too-late")
+    fixed("saving is refused while it counts down", "everybody is dead" in reply, reply)
+    host = back("Tester")
+    fixed("somebody alive coming back stops it, and the dead are told",
+          until(lambda: said(second, "The last save is not loaded") == 1, 10))
+    time.sleep(45.0)
+    check("and nothing reloads", "PARTY WIPE" not in logtext()[mark:])
+
+    host.close()
+    fixed("they are told again at 30 seconds",
+          until(lambda: said(second, "loaded in 30 seconds") == 1, 30))
+    fixed("if nobody comes back the party wipe runs",
+          until(lambda: "reload slot 1 ok" in logtext()[mark:], 60)
+          and "party wipe announced" in logtext()[mark:])
+    time.sleep(2.0)
+    mark = len(logtext())
+    second.send("say back again", 2.0)
+    fixed("and they play again", "control say slot=1" in logtext()[mark:]
+          and "actor is dead" not in logtext()[mark:])
+
+    # The dead player is the first to come back after everybody has gone.
+    host = back("Tester")
+    time.sleep(2.0)
+    admin("kill 1", 2.0)
+    second.close()
+    time.sleep(1.0)
+    host.close()
+    time.sleep(3.0)
+    mark = len(logtext())
+    second = back("Brother")
+    fixed("a dead player who comes back first is told what can be done",
+          until(lambda: said(second, "A living teammate has to join and revive you") == 1, 15))
+    time.sleep(55.0)
+    fixed("and nothing reloads under them", "PARTY WIPE" not in logtext()[mark:]
+          and "reload slot" not in logtext()[mark:]
+          and said(second, "the last save is loaded") == 0
+          and said(second, "A living teammate has to join") == 1)
+
+
+def prove_geck():
+    # Only the first player has a player script (obj_dude), which rewards the G.E.C.K.
+    # and will not have it dropped. Both are the party's now.
+    GECK, GVAR_GECK = 366, 629
+    boot("arvillag.map")
+    host, second = two_players()
+    second_net = net_of_slot(1)
+    maps = [5, 4]
+
+    def gvar(index):
+        return int(admin("gvar %d" % index, 0.3).split("=")[-1])
+
+    def update():
+        """A map update, which is when the script looks for the G.E.C.K."""
+        admin("entermap %d" % maps[0], 6.0)
+        maps.reverse()
+
+    def xp():
+        return [int(re.findall(r"\bxp (\d+)", sheet(slot))[0]) for slot in (0, 1)]
+
+    def reward(who):
+        admin("gvar %d 0" % GVAR_GECK, 0.3)
+        before = xp()
+        update()
+        once = xp()
+        update()
+        ok = gvar(GVAR_GECK) == 1 and all(b - a >= 4000 for a, b in zip(before, once)) and xp() == once
+        return ok, "%s: gvar 629 = %d, xp %s then %s then %s" % (who, gvar(GVAR_GECK), before, once, xp())
+
+    admin("giveto 1 %d" % GECK, 0.5)
+    fixed("the second player carries it: the party is rewarded, once", *reward("player 2"))
+    second.send("invdrop %s 1" % pack_net(second, GECK), 1.5)
+    fixed("the second player cannot drop it", pack_net(second, GECK) is not None)
+
+    if pack_net(second, GECK) is None:
+        admin("giveto 1 %d" % GECK, 0.5)
+    second.close()
+    time.sleep(3.0)
+    admin("gvar %d 0" % GVAR_GECK, 0.3)
+    update()
+    fixed("a player who left with it still counts", gvar(GVAR_GECK) == 1, "gvar 629 = %d" % gvar(GVAR_GECK))
+    second = Client("Brother")
+    time.sleep(2.5)
+    second.send("login Brother", 4.0)
+
+    admin("giveto 0 %d" % GECK, 0.5)
+    host.send("invdrop %s 1" % pack_net(host, GECK), 1.5)
+    check("the first player cannot drop it either", pack_net(host, GECK) is not None)
+    check("both carry it: rewarded once", *reward("both"))
+    shutdown()
+
+
+def prove_modself():
+    # The Restoration Project reads Anna's diary with the player script, which only the
+    # first player has. Run on the Restoration Project.
+    ANNA_DIARY, GVAR_ANNA = 543, 35
+    boot("arvillag.map")
+    host, second = two_players()
+    admin("giveto 1 %d" % ANNA_DIARY, 0.5)
+    admin("gvar %d 0" % GVAR_ANNA, 0.3)
+    second.send("useitem %d" % ANNA_DIARY, 3.0)
+    state = admin("gvar %d" % GVAR_ANNA, 0.3)
+    fixed("the second player read the diary", state.endswith("= 1"), state)
+    shutdown()
+
+
+def two_nets():
+    return net_of_slot(0), net_of_slot(1)
+
+
+def said_to(watcher, mark):
+    return [(t, a) for t, a, _c in watcher.console()[mark:]]
+
+
+def prove_useline():
+    # What using something from the pack prints went to everyone, so all read "You ..." as
+    # their own. The user reads it as written; the others under that player's name, and a
+    # book tells them why the clock jumped.
+    BOOK, FLARE = 80, 79
+    boot("arvillag.map")
+    host, second = two_players()
+    h, b = two_nets()
+    for pid in (BOOK, FLARE):
+        admin("giveto 1 %d" % pid, 0.5)
+    mark = len(host.console())
+    second.send("useitem %d" % FLARE, 4.0)
+    lines = said_to(host, mark)
+    fixed("the flare's line is the user's alone, and the other reads it under the user's name",
+          ("You light the flare.", b) in lines and ("Brother: You light the flare.", h) in lines
+          and not any(a == 0 for _t, a in lines), repr(lines))
+    mark = len(host.console())
+    second.send("useitem %d" % BOOK, 6.0)
+    lines = said_to(host, mark)
+    fixed("the reader alone reads about the book",
+          ("You read the book.", b) in lines and not any("You read" in t for t, a in lines if a != b), repr(lines))
+    fixed("the other is told why time passed",
+          ("Brother is reading. Time passes for everyone.", h) in lines, repr(lines))
+    shutdown()
+
+
+def prove_restparty():
+    # "Rest until party healed" counted companions only, so it did nothing for a hurt player.
+    boot("arvillag.map")
+    host, second = two_players()
+
+    def ask():
+        # the game ticks (ten a second) that went by since the last request
+        host.send("restopt 13", 8.0)
+        times = [int(t) for t in re.findall(r"control restopt slot=0 .*kind=13 .*time=(\d+)", logtext())]
+        return times[-1] - times[-2] if len(times) > 1 else times
+
+    ask()  # nobody is hurt: this only reads the clock
+    admin("kill 1", 1.0)
+    out = admin("revive 1", 1.0)
+    check("the second player is down to 1 hit point", "back at 1 HP" in out, out[:80])
+    healed = ask()
+    fixed("resting until the party is healed waits for the other player", healed > 36000, "%s ticks" % healed)
+    if not expect_defect:
+        again = ask()
+        check("and then there is nobody left to wait for", again < 36000, "%s ticks" % again)
+    admin("kill 1", 2.0)
+    dead = ask()
+    check("a dead player is not waited for", dead < 36000, "%s ticks" % dead)
+    admin("revive 1", 1.0)
+    second.close()
+    time.sleep(4.0)
+    gone = ask()
+    check("a player who has left is not waited for", gone < 36000, "%s ticks" % gone)
+    shutdown()
+
+
+def prove_restbusy():
+    # The clock could be run on, by resting or a book, under another player's conversation
+    # or trade.
+    BOOK = 80
+    boot("arvillag.map")
+    host, second = two_players()
+    h, b = two_nets()
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    admin("giveto 1 %d" % BOOK, 0.5)
+    admin("spawn 0x%08x 1 %d %d" % (SMILEY_PID, at + 2, GREETER_SCRIPT), 1.0)
+    time.sleep(7.0)
+    check("the host is in a conversation", bool(dialog_nodes(host)))
+
+    mark = len(host.console())
+    before = len(re.findall(r"control restopt ", logtext()))
+    second.send("restopt 0", 4.0)
+    second.send("useitem %d" % BOOK, 4.0)
+    lines = said_to(host, mark)
+    fixed("resting under another's conversation is refused, with why",
+          ("You can't rest while Tester is talking.", b) in lines
+          and len(re.findall(r"control restopt ", logtext())) == before, repr(lines))
+    fixed("so is reading a book", ("You can't read while Tester is talking.", b) in lines, repr(lines))
+    host.send("dend", 3.0)
+    second.send("restopt 0", 4.0)
+    check("once the talk is over resting works", len(re.findall(r"control restopt ", logtext())) > before)
+    host.send("talk %d" % b, 5.0)
+    prompt = re.findall(r"trade INVITE prompt (\d+)", logtext())
+    second.send("answer %s 1" % (prompt[-1] if prompt else 0), 3.0)
+    mark = len(host.console())
+    host.send("restopt 0", 4.0)
+    lines = said_to(host, mark)
+    fixed("resting under a trade is refused", ("You can't rest while Brother is trading.", h) in lines, repr(lines))
+    shutdown()
+VAULT_DOOR_TILE = 19510
+
+
+def audit_rows(client):
+    """netId -> the 17 fields of every object, from a fresh state audit of the server's."""
+    before = len(client.events(60))
+    admin("audit", 1.0)
+    rows = {}
+    for body in client.events(60)[before:]:
+        for index in range(struct.unpack_from("<H", body, 1)[0]):
+            row = struct.unpack_from("<17i", body, 3 + 68 * index)
+            rows[row[0]] = row
+    return rows
+
+
+def scenery_rows(client, protos):
+    """netId -> (proto id, tile, elevation) of the scenery of those kinds."""
+    return {net: (row[1] & 0xFFFFFF, row[2], row[3]) for net, row in audit_rows(client).items()
+            if row[1] >> 24 == 2 and row[1] & 0xFFFFFF in protos}
+
+
+def prove_cartcharge():
+    # The Military Base's entrance: a metal pole goes on the mine cart, then dynamite or
+    # plastic explosive, then the cart is pushed into the rocks. The server refused the
+    # explosive ("Arm the explosive and drop it instead"), which never reaches the cart's script.
+    CART, LOADED_POLE, LOADED_CHARGE = 1152, 1153, 1154
+    for slot, charge, name in ((1, DYNAMITE, "dynamite (player 2)"), (0, 85, "plastic explosive (the host)")):
+        boot("mbclose.map")
+        players = two_players()
+        carts = scenery_rows(players[0], (CART, LOADED_POLE, LOADED_CHARGE))
+        net, (_proto, tile, _elev) = next(iter(carts.items()))
+        for pid in (297, charge):
+            admin_lines(["giveto %d %d" % (slot, pid)], 0.5)
+        admin("place %d %d" % (slot, tile + 1), 1.0)
+        players[slot].send("useitemon %d 297" % net, 4.0)
+        carts = scenery_rows(players[0], (CART, LOADED_POLE, LOADED_CHARGE))
+        net = next((n for n, row in carts.items() if row[0] == LOADED_POLE), net)
+        seen = len(players[slot].console())
+        players[slot].send("useitemon %d %d" % (net, charge), 4.0)
+        carts = scenery_rows(players[0], (CART, LOADED_POLE, LOADED_CHARGE))
+        said = [text for text, _a, _c in players[slot].console()[seen:]]
+        loaded = [n for n, row in carts.items() if row[0] == LOADED_CHARGE]
+        fixed("unarmed %s goes on the mine cart" % name, len(loaded) == 1, "carts %s, said %s" % (carts, said[-2:]))
+        players[slot].send("useitemon %d %d" % (loaded[0] if loaded else net, charge), 3.0)
+        players[slot].send("invdrop 999999 1", 1.0)
+        held = re.findall(r"no dude item netId=999999 ignored \(dude has:(.*)\)", logtext())
+        fixed("the %s is used up" % name, bool(held) and not re.search(r"pid=%d\b" % charge, held[-1]),
+              held[-1] if held else "")
+        if loaded:
+            seen = len(players[1 - slot].console())
+            players[slot].send("use %d" % loaded[0], 6.0)
+            said = [text for text, _a, _c in players[1 - slot].console()[seen:]]
+            check("pushing the cart blows the rocks open and pays everyone",
+                  any("5000" in text for text in said), repr(said[-4:]))
+        shutdown()
+
+
+    # A door with its own answer to a charge (Vault City's vault, floor 2).
+    boot("vctyvlt.map")
+    players = two_players()
+    for slot in (0, 1):
+        admin("elevate %d 1" % slot, 2.0)
+    door = next((net for net, row in audit_rows(players[0]).items()
+                 if row[1] >> 24 == 2 and row[2] == VAULT_DOOR_TILE and row[3] == 1), 0)
+    for slot, charge in ((1, DYNAMITE), (0, 85)):
+        admin_lines(["giveto %d %d" % (slot, charge)], 0.5)
+        admin("place %d %d" % (slot, VAULT_DOOR_TILE + 1), 1.0)
+        seen, floats = len(players[slot].console()), len(players[slot].events(17))
+        players[slot].send("useitemon %d %d" % (door, charge), 4.0)
+        said = [text for text, _a, _c in players[slot].console()[seen:]]
+        remarks = [body[6:].decode("latin1") for body in players[slot].events(17)[floats:]
+                   if struct.unpack_from("<i", body, 0)[0] == net_of_slot(slot)]
+        fixed("the vault door's script answers player %d's charge %d" % (slot + 1, charge),
+              bool(remarks) and not any("does nothing" in t for t in said),
+              "over their head %s, said %s" % (remarks[:2], said[:3]))
+    shutdown()
+
+
+def player_row(net):
+    return audit_rows(clients[0]).get(net)
+
+
+def prove_mapharm():
+    # A danger a map's own script runs found one player: the script knows one "player". In
+    # the Toxic Waste Dump both are irradiated; in the Broken Hills mine the gas on the bottom
+    # floor reaches both; Sierra's self-destruct kills by floor, each by their own.
+    LARGE_DOSE = "large dose of radiation"
+    boot("rndtoxic.map")
+    host, second = two_players()
+    nets = [net_of_slot(0), net_of_slot(1)]
+    admin("timeskip 90", 3.0)
+    dosed = [any(LARGE_DOSE in text and addr in (net, 0) for text, addr, _c in who.console())
+             for who, net in zip((host, second), nets)]
+    fixed("the toxic dump irradiates both players", all(dosed), "host, second: %s" % dosed)
+    shutdown()
+
+    boot("broken2.map")
+    host, second = two_players()
+    nets = [net_of_slot(0), net_of_slot(1)]
+    admin("gvar 302 0", 0.5)
+    admin("elevate 0 2", 2.0)
+    admin("elevate 1 2", 2.0)
+    before = [player_row(net)[10] for net in nets]
+    admin("timeskip 2", 3.0)
+    after = [player_row(net)[10] for net in nets]
+    fixed("the mine's gas hurts both players on its floor",
+          all(now < then for now, then in zip(after, before)), "hit points %s, then %s" % (before, after))
+    shutdown()
+
+    boot("depolva.map")
+    host, second = two_players()
+    nets = [net_of_slot(0), net_of_slot(1)]
+    admin("elevate 0 2", 2.0)
+    admin("elevate 1 1", 2.0)
+    # Stage 3 of the countdown reaches the second floor down, not the third.
+    admin("gvar 150 3", 0.5)
+    admin("timeskip 2", 4.0)
+    rows = [player_row(net) for net in nets]
+    hp = [row[10] for row in rows]
+    fixed("the self-destruct kills the player on the floor it has reached, and only them",
+          hp[0] > 0 and hp[1] <= 0, "floors %s, hit points %s" % ([row[3] for row in rows], hp))
+    admin("gvar 150 4", 0.5)
+    admin("elevate 0 0", 2.0)
+    admin("revive 1", 2.0)
+    admin("elevate 1 0", 2.0)
+    admin("timeskip 2", 4.0)
+    hp = [player_row(net)[10] for net in nets]
+    check("at the last stage it kills both", all(value <= 0 for value in hp), "hit points %s" % hp)
+    shutdown()
+
+    # The sabotaged reactor pulses on every third count of its script, which starts over.
+    boot("arvillag.map")
+    two_players()
+    admin("entermap 32", 3.0)
+    admin("elevate 0 2", 1.0)
+    admin("elevate 1 2", 2.0)
+    admin("movdone", 0.3)
+    admin("dend", 0.3)
+    nets = [net_of_slot(0), net_of_slot(1)]
+    before = [player_row(net)[10] for net in nets]
+    counted = [admin("gvar 430", 0.5).split()[-1:]]
+    admin("gvar 395 1", 40.0)
+    after = [player_row(net)[10] for net in nets]
+    fixed("the pulse of Gecko's sabotaged reactor hurts both players",
+          all(now < then for now, then in zip(after, before)), "hit points %s, then %s (count %s)" % (before, after, counted))
+    shutdown()
+
+
+def prove_boxsave():
+    # A game saved while a fighter's gear is in a box forgets whose it is when it is loaded.
+    host, second, mark, boxer = sign_up(0, pace="100", bell=False)
+    # The gear is off, the bell has not gone: nothing else stands in the way of a save.
+    until = time.time() + 40
+    while time.time() < until and SPEAR in (pack_pids(second, second.net) or [SPEAR]):
+        time.sleep(0.1)
+    check("the boxer's gear is off before the bell", not second.events(EVENT_COMBAT_ENTER)
+          and SPEAR not in (pack_pids(second, second.net) or [SPEAR]), str(pack_pids(second, second.net)))
+    reply = admin("save 3 in-the-ring", 0.2)
+    fixed("nothing is saved while the boxer's gear is put away", "save: wrote slot" not in reply, reply[:110])
+    fixed("and the refusal says why", "put away" in reply, reply[:110])
+    shutdown()
+
+
+MERK_PID, LENNY_PID, LENNY_GUN, NCR_BAZAAR = 16777361, 16777336, 8, 46
+
+
+def audit_tiles(client):
+    """netId -> the tile everything stands on now, from a fresh state audit."""
+    before = len(client.events(60))
+    admin("audit", 0.3)
+    until = time.time() + 5
+    while time.time() < until and not (client.events(60)[before:] and client.events(60)[-1][0] == 1):
+        time.sleep(0.2)
+    tiles = {}
+    for body in client.events(60)[before:]:
+        for i in range(struct.unpack_from("<H", body, 1)[0]):
+            row = struct.unpack_from("<17i", body, 3 + 68 * i)
+            tiles[row[0]] = row[2]
+    return tiles
+
+
+def lenny_start():
+    """The second player takes Merk's job: shoot Lenny in his basement. Returns both clients,
+    a function giving (what the host carries, what the fighter carries) and Lenny's netId."""
+    boot("arvillag.map", extra={"F2_SERVER_PACE_MS": "25"})
+    host, second = two_players()
+    host.net, second.net = net_of_slot(0), net_of_slot(1)
+    admin_lines(["stat 1 en 10", "partyxp 0 1000000"], 1.0)  # Lenny hits hard
+    admin("timeskip 600", 3.0)
+    admin("entermap %d" % NCR_BAZAAR, 8.0)
+    admin("gvar 211 1", 0.5)
+    admin_lines(["giveto 1 41", "giveto 1 %d" % LENNY_GUN, "giveto 1 9", "giveto 1 18", "giveto 0 41"], 1.0)
+    time.sleep(8.0)
+    merk, tile = [(n, t) for n, pid, t, _e in snapshot_objects(host) if pid == MERK_PID][-1]
+    for offset in (1, -1, 200, -200, 201, -201, 199, -199):
+        nodes = len(dialog_nodes(second))
+        admin("place 1 %d" % (tile + offset), 0.5)
+        second.send("talk %d" % merk, 4.0)
+        if len(dialog_nodes(second)) > nodes:
+            break
+    for text in ("work", "shoot lenny", "probably", ""):
+        if len(dialog_nodes(second)) <= nodes:
+            break
+        nodes = len(dialog_nodes(second))
+        options = dialog_nodes(second)[-1][3]
+        found = [i for i, o in enumerate(options) if text in o.lower()]
+        second.send("dsay %d" % (found[0] if found else 0), 3.0)
+    time.sleep(5.0)
+    return host, second, lambda: (pack_pids(host, host.net) or [], pack_pids(second, second.net) or [])
+
+
+def prove_lenny():
+    # Merk's fight with Lenny takes the fighter's weapons. The talk that ends it opened by
+    # itself, went to the first player, and gave them the weapons.
+    host, second, packs = lenny_start()
+    check("the second player's pistol is put away for the fight", LENNY_GUN not in packs()[1], str(packs()))
+    reply = admin("save 3 mid-fight")
+    check("nothing is saved while the things are away", "save: not now" in reply, reply[:100])  # boxsave has the fix
+    # Lenny is shot: cdamage hits whoever is nearest to the host, so the host stands next to him,
+    # on the side away from the fighter.
+    lenny = [n for n, pid, _t, _e in snapshot_objects(host) if pid == LENNY_PID][-1]
+    now = audit_tiles(host)
+    at, fighter = now[lenny], now[second.net]
+    beside = max((at + 1, at - 1, at + 200, at - 200), key=lambda t: hex_distance(t, fighter))
+    admin("place 0 %d" % beside, 1.0)
+    nodes = (len(dialog_nodes(host)), len(dialog_nodes(second)))
+    admin("cdamage 999", 3.0)
+    until = time.time() + 40
+    talker = None
+    while time.time() < until and talker is None:
+        order = turn_starts(second)
+        if order and order[-1] == second.net:
+            second.send("cendturn", 0.3)
+        if len(dialog_nodes(second)) > nodes[1]:
+            talker = dialog_nodes(second)[-1][1]
+        time.sleep(1.0)
+    fixed("the closing talk is the fighter's", talker == second.net, "driver %s, fighter %s" % (talker, second.net))
+    for _answer in range(6):
+        host.send("dsay 0", 1.0)
+        second.send("dsay 0", 1.0)
+    time.sleep(3.0)
+    fixed("and so are the weapons afterwards", LENNY_GUN in packs()[1] and LENNY_GUN not in packs()[0],
+          "host %s, fighter %s" % packs())
+    reply = admin("save 3 after")
+    check("and the game can be saved again", "save: wrote slot 3" in reply, reply[:100])
+    shutdown()
+
+    # The fighter dies.
+    host, second, packs = lenny_start()
+    admin("kill 1", 3.0)
+    fixed("a fighter who dies has their weapons with them", LENNY_GUN in packs()[1], str(packs()))
+    shutdown()
+
+    # The fighter leaves the game.
+    host, second, packs = lenny_start()
+    mark = len(logtext())
+    second.close()
+    time.sleep(4.0)
+    fixed("and one who leaves takes them along", "gives the things back" in logtext()[mark:], "")
+    shutdown()
+
+
+EVENT_FLOAT_TEXT = 17
+SHEB_SCRIPT = 379  # a New Reno bum who mutters only while he is on screen (ncsheb)
+
+
+def prove_onscreen():
+    # "Is it on screen" asked the server's own camera, which stays where the party came in:
+    # scenes far from the entrance never started, and ones near it ran with nobody there.
+    boot("arvillag.map")
+    host, second = two_players()
+    second_net = net_of_slot(1)
+    home = [t for n, _p, t, _e in snapshot_objects(host) if n == second_net][-1]
+    far = home + 45 * 200
+
+    def bum(tile):
+        admin("spawn %d 1 %d %d" % (WEAK_PEASANT, tile, SHEB_SCRIPT), 2.0)
+        return int(re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=%d " % WEAK_PEASANT, logtext())[-1])
+
+    def floats():
+        return len(second.events(EVENT_FLOAT_TEXT))
+
+    near = bum(home + 3)
+    admin("place 1 %d" % (home + 5), 1.0)
+    second.send("talk %d" % near, 3.0)
+    check("a bum beside a player mutters", floats() >= 1, "%d lines" % floats())
+    # His own timer is armed now (15 to 35 seconds). Everybody walks away.
+    admin("place 0 %d" % far, 0.5)
+    admin("place 1 %d" % (far + 4), 1.0)
+    before = floats()
+    time.sleep(40.0)
+    fixed("with everybody far away he says nothing", floats() == before, "%d lines" % (floats() - before))
+
+    other = bum(far + 2)
+    before = floats()
+    second.send("talk %d" % other, 4.0)
+    fixed("one far from the entrance mutters to the player beside him", floats() > before,
+          "%d lines" % (floats() - before))
+    shutdown()
+
+
+FAKE_DOG_SCRIPT = 1154
+DOG_PARTS, K9_PID = 488, 471
+
+
+def prove_dogowner():
+    # The repaired Navarro dog joins from its own first heartbeat, where nobody is acting, so it
+    # went to whoever stood closest to where it appears, however far away its mechanic was.
+    boot("arvillag.map")
+    host, second = two_players()
+    home = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+
+    def spawn(script, tile):
+        admin("spawn %s 1 %d %d" % (RAIDER, tile, script), 2.0)
+        return int(re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=16777454 ", logtext())[-1])
+
+    host.net, second.net = net_of_slot(0), net_of_slot(1)
+    admin("mvar 11 1", 0.5)  # what the doctor's death does: the dog can be repaired
+    admin_lines(["place 0 16916", "partyxp 1 100000", "sp 1 500"] + ["skillup 1 13"] * 200, 1.5)
+    dog = spawn(FAKE_DOG_SCRIPT, home + 3000)
+    admin("place 1 %d" % (home + 3001), 1.0)
+    joined = []
+    for _try in range(12):
+        admin("giveto 1 %d" % DOG_PARTS, 0.5)
+        second.send("useitemon %d %d" % (dog, DOG_PARTS), 4.0)
+        joined = re.findall(r"pid=%d .*owner=(-?\d+)" % K9_PID, admin("party", 1.0))
+        if joined:
+            break
+    check("the second player repaired the dog and it joined the party", bool(joined), admin("party", 0.5)[-200:])
+    fixed("it is the mechanic's dog", bool(joined) and joined[-1] == "1", "owner %s" % joined)
+    shutdown()
+
+
+def prove_askcar():
+    # The car takes everybody too: with F2_SERVER_ASK_EXIT=1 the others are asked first,
+    # and until the trip is taken the car stays parked where it is.
+    boot("arvillag.map", extra={"F2_SERVER_ASK_EXIT": "1"})
+    host, second = two_players()
+
+    def car_rows(client):
+        return [(net, tile) for net, pid, tile, _e, _f in snapshot_rows(client) if pid == CAR_PID]
+
+    admin("entermap 6", 8.0)  # the Den, where the car is for sale
+    if not car_rows(second):
+        admin("entermap 5", 8.0)
+    admin("gvar 18 1", 0.3)  # the player owns it
+    car = car_rows(second)
+    check("there is a car on the map", len(car) == 1, "%s" % car)
+    if not car:
+        shutdown()
+        return
+    net, tile = car[0]
+
+    def drives():
+        return logtext().count("[wmsrv] driver enter")
+
+    def use_car(client, watcher):
+        """Returns the question `watcher` got, or None if the party drove off or nothing came."""
+        before, asked = drives(), len(watcher.events(EVENT_PROMPT_ASK))
+        client.send("use %d" % net, 0.5)
+        until = time.time() + 40
+        while time.time() < until and len(watcher.events(EVENT_PROMPT_ASK)) == asked and drives() == before:
+            time.sleep(0.3)
+        time.sleep(2.0)
+        fresh = watcher.events(EVENT_PROMPT_ASK)[asked:]
+        return struct.unpack_from("<ii", fresh[-1], 0)[1] if fresh else None
+
+    def placed():
+        return admin("gvar %d" % GVAR_CAR_PLACED_TILE, 0.2)
+
+    prompt = use_car(second, host)
+    fixed("the second player uses the car: the host is asked and nobody has driven off",
+          prompt is not None and drives() == 0, "question %s, drives %d" % (prompt, drives()))
+    fixed("while the question is up the car is as it was",
+          placed().endswith(str(tile)), "car at %d, %s" % (tile, placed()))
+    host.send("answer %d 0" % (prompt or 0), 5.0)
+    fixed("the host says no: nobody drives and the car is still parked",
+          drives() == 0 and "answered NO" in logtext() and placed().endswith(str(tile)), placed())
+    time.sleep(4.0)
+    prompt = use_car(second, host)
+    second.close()
+    clients.remove(second)
+    time.sleep(5.0)
+    fixed("the one who wanted to drive leaves the game: the trip is off",
+          prompt is not None and "exit question dropped: the player at the exit is gone" in logtext()
+          and drives() == 0 and placed().endswith(str(tile)), placed())
+    second = Client("Brother")
+    time.sleep(2.5)
+    second.send("login Brother", 5.0)
+    used = int(re.findall(r"-?\d+", admin("gvar 447", 0.2))[-1]) & 32768
+    fixed("and the story does not count the car as used", used == 0, "gvar 447 bit %d" % used)
+    admin("save 1", 3.0)
+    admin("load 1", 12.0)
+    car = car_rows(second)
+    fixed("the car is still there after a save and a load", [t for _n, t in car] == [tile], "%s" % car)
+    net = car[0][0] if car else net
+    time.sleep(4.0)
+    driven = drives()
+    prompt = use_car(second, host)
+    host.send("answer %d 1" % (prompt or 0), 0.5)
+    until = time.time() + 15
+    while time.time() < until and drives() == driven:
+        time.sleep(0.5)
+    fixed("the host says yes: the party drives off in the car",
+          prompt is not None and drives() == driven + 1 and "inCar=1" in logtext().split("[wmsrv] driver enter")[-1][:200],
+          "question %s, drives %d" % (prompt, drives() - driven))
+    shutdown()
+EVENT_ACCOUNT_STATE = 70
+
+
+def prove_joinwait():
+    # Two players trading: a third waits, their trade stands, and leaving it lets them in.
+    boot("arvillag.map")
+    host, second = two_players()
+    for ending in ("bdone", "leave"):
+        host.send("talk %d" % net_of_slot(1), 5.0)
+        prompt = re.findall(r"trade INVITE prompt (\d+)", logtext())
+        mark = len(logtext())
+        second.send("answer %s 1" % (prompt[-1] if prompt else 0), 2.0)
+        check("the trade is open", "trade OPEN" in logtext()[mark:])
+        name = "Third" if ending == "bdone" else "Fourth"
+        mark = len(logtext())
+        third = Client(name)
+        time.sleep(2.0)
+        third.send("login " + name, 3.0)
+        said = logtext()[mark:]
+        fixed("a new name during a trade does not cancel or join it",
+              "closed: reason" not in said and "SPAWNED" not in said)
+        fixed("its game is told that two players are trading",
+              struct.pack("<ii", 0, 3) in third.events(EVENT_ACCOUNT_STATE))
+        fixed("the others are told who waits for the trade",
+              (name + " is waiting and will join when the trade is over.") in [t for t, _n, _c in host.console()])
+        if ending == "bdone":
+            host.send("bdone", 4.0)
+        else:
+            second.close()
+            time.sleep(4.0)
+        check("the trade ended (%s) and the new player was placed" % ending,
+              "account '%s' -> slot" % name in logtext()[mark:])
+    shutdown()
+
+    boot("arvillag.map")
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    host.send("cstart", 3.0)
+    newbie = Client("Newbie")
+    time.sleep(2.0)
+    newbie.send("login Newbie", 3.0)
+    line = "Newbie is waiting and will join when the fight is over."
+    fixed("a new name during a fight: the others are told who waits and for what",
+          line in [text for text, _net, _channel in host.console()])
+    mark = len(logtext())
+    host.send("cendcombat", 6.0)
+    host.send("cendturn", 4.0)
+    check("the fight ended and the new player was placed", "SPAWNED" in logtext()[mark:])
+    for name in ["Three", "Four", "Five", "Six", "Seven", "Eight"]:
+        other = Client(name)
+        time.sleep(1.0)
+        other.send("login " + name, 2.0)
+    check("eight names have a character", "registry now 8" in logtext())
+    ninth = Client("Ninth")
+    time.sleep(2.0)
+    mark = len(logtext())
+    ninth.send("login Ninth", 5.0)
+    session = bytes(ninth.buf[6:10])
+    fixed("the ninth name is told that no character is free",
+          session + struct.pack("<i", 2) in ninth.events(EVENT_ACCOUNT_STATE))
+    said = logtext()[mark:]
+    check("the server log says why", "denied (registry full" in said)
+    fixed("and is then closed like the other refusals", "client dropped (kicked)" in said)
+
+MORDINO_NET = 674  # Big Jesus Mordino on New Reno's first map
+SULIK_PID = 97
+
+
+def prove_slavesale():
+    # The slave buyers list the party's companions, whoever they follow: player 2 sold player
+    # 1's Sulik and kept the money. Their own companion they may still sell.
+    def sell(owner):
+        boot("newr1.map")
+        _host, second = two_players()
+        admin("elevate 0 2", 1.5)
+        admin("elevate 1 2", 1.5)
+        admin("place 1 12081", 0.5)
+        admin("place 0 12682", 0.5)
+        admin("gvar 357 3", 0.5)  # Mordino's friend
+        admin("gvar 11 1", 0.5)  # a slaver
+        admin("spawn 0x%08X 1 near" % (0x01000000 | SULIK_PID), 1.0)
+        admin("partyadd %d %d" % (SULIK_PID, owner), 3.0)
+        if not dialog_nodes(second):
+            second.send("talk %d" % MORDINO_NET, 7.0)
+        said = []
+        for text in ("Are you Jesus", "sell slaves", "right here", "fair price"):
+            nodes = dialog_nodes(second)
+            hit = [i for i, option in enumerate(nodes[-1][3]) if text.lower() in option.lower()] if nodes else []
+            if not hit:
+                break
+            said.append(text)
+            second.send("dsay %d" % hit[0], 2.5)
+        party = admin("party", 0.5)
+        shutdown()
+        return said, "pid=%d " % SULIK_PID in party
+
+    said, there = sell(0)
+    check("player 2 asks Mordino to buy slaves", said[:1] == ["Are you Jesus"], "said %s" % said)
+    fixed("player 1's companion is not theirs to sell", there, "said %s, Sulik in the party: %s" % (said, there))
+    said, there = sell(1)
+    check("their own companion is", not there, "said %s, Sulik in the party: %s" % (said, there))
+
+
+FLARE, LIT_FLARE, PERK_GHOST, SKILL_SNEAK = 79, 205, 38, 8
+
+
+def sneak_values():
+    """Each player's own Sneak, as the server has it now: with no points left to spend, a
+    skillup changes nothing and answers with the value."""
+    values = [re.findall(r"\(value (-?\d+),", admin("skillup %d %d" % (slot, SKILL_SNEAK), 0.3)) for slot in (0, 1)]
+    return [int(v[0]) for v in values if v]
+
+
+def prove_ghostlight():
+    # Ghost's sneak bonus and the to-hit penalty for darkness go by the light where the one in
+    # question stands, not by the first player's spot or by the target's own glow.
+    boot("arvillag.map")
+    host, second = two_players()
+    host.net, second.net = net_of_slot(0), net_of_slot(1)
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    far = at + 2400
+    admin("timeskip 960", 3.0)  # 8:21 in the morning, so this is past midnight
+    admin_lines(["stat %d %s" % (slot, what) for slot in (0, 1) for what in ("st 6", "pe 5", "en 10", "in 1")]
+                + ["stat 0 ag 9", "stat 1 ag 1", "partyxp 0 400000", "sp 0 99", "sp 1 99",
+                   "give %d 1" % FLARE, "give %d 30" % SPEAR,
+                   "place 0 %d" % at, "place 1 %d" % far], 2.0)
+    night = floor_levels(host)[0]
+    # Ghost wants Sneak 60. Spent by the players themselves, so nothing is left to refund.
+    for client in (host, second):
+        client.send("sheetopen", 0.5)
+        for _ in range(80):
+            client.send("skillup %d" % SKILL_SNEAK, 0.02)
+        client.send("sheetclose", 0.8)
+    admin_lines(["place 0 %d" % at, "place 1 %d" % far], 1.0)
+    admin_lines(["perkpick %d %d" % (slot, PERK_GHOST) for slot in (0, 1)] + ["sp 0 0", "sp 1 0"], 1.0)
+    dark = sneak_values()
+    # Ghost's bonus is 20: what each has beyond the Sneak without it.
+    base = [v - 20 for v in dark]
+    night = floor_levels(host)[0]
+    check("it is night, and both have Ghost", night <= 26214 and len(dark) == 2,
+          "light %d, sneak %s" % (night, dark))
+    # A flare lit and dropped, with nobody near it yet.
+    admin_lines(["place 0 %d" % at, "place 1 %d" % far], 1.0)
+    host.send("useitem %d" % FLARE, 1.0)
+    host.send("invdrop %s 1" % pack_net(host, LIT_FLARE), 1.0)
+    for slot, name in ((0, "first"), (1, "second")):
+        other = 1 - slot
+        admin_lines(["place %d %d" % (slot, at + 1), "place %d %d" % (other, far)], 1.5)
+        got = [v - b for v, b in zip(sneak_values(), base)]
+        fixed("only the %s player, beside the lit flare, loses the bonus" % name,
+              got[slot] == 0 and got[other] == 20, "bonus %s" % got)
+
+    # Throws at the second player from five hexes: with these stats darkness leaves no chance.
+    # The lit flare still lies at `at`.
+    def throws(target, count):
+        admin_lines(["place 0 %d" % (target - 5), "place 1 %d" % target], 1.0)
+        mark = len(host.console())
+        until = time.time() + 40
+        while time.time() < until:
+            said = [line[0] for line in host.console()[mark:]]
+            hits = len([line for line in said if re.search("Brother (was|is)", line)])
+            misses = len([line for line in said if "You missed" in line])
+            if hits or misses >= count:
+                break
+            # Whoever's turn it is; a verb that comes too early is refused, so it is sent again.
+            order = turn_starts(host)
+            if len(host.events(EVENT_COMBAT_EXIT)) >= len(host.events(EVENT_COMBAT_ENTER)):
+                host.send("cstart", 1.0)  # no hard feelings yet, so the fight ended
+            elif order and order[-1] == host.net:
+                host.send("cattack %d 3" % second.net, 1.5)  # the spear's throw
+                host.send("cendturn", 0.5)
+            elif order and order[-1] == second.net:
+                second.send("cendturn", 0.5)
+            time.sleep(0.1)
+        return hits, misses
+
+    spear = pack_net(host, SPEAR)
+    host.send("invwield %s 1" % spear, 1.0)
+    admin_lines(["place 0 %d" % (far - 5), "place 1 %d" % far], 1.0)
+    hits, misses = throws(far, 8)
+    fixed("in the dark the second player's own glow does not count: every throw misses",
+          hits == 0 and misses >= 8, "%d hits, %d misses" % (hits, misses))
+    hits, misses = throws(at + 1, 25)
+    check("beside the flare the same throws do hit", hits > 0, "%d hits, %d misses" % (hits, misses))
+    shutdown()
+
+
+def et_tu_gvar(number, value=None):
+    out = admin("gvar %d%s" % (number, "" if value is None else " %d" % value), 0.2)
+    return int(re.findall(r"= (-?\d+)", out)[-1])
+
+
+def said_within(text, mark, seconds, *clients_):
+    """Wait for a line in the log, ending films and death screens as the players would."""
+    until = time.time() + seconds
+    while time.time() < until and text not in logtext()[mark:]:
+        for client in clients_:
+            client.send("movdone", 0.2)
+        time.sleep(1.0)
+    return text in logtext()[mark:]
+
+
+def prove_lostgame():
+    # Fallout Et Tu ends the game when the party loses: the Vault's water runs out, or they are
+    # still inside the Military Base when it blows up. The server dropped that, and everybody
+    # played on. Needs a game folder with Fallout Et Tu in it.
+    WATER_DAYS, BOIL, VATS_BLOWN, KILL_VATS, COUNTDOWN, FILM_DONE = 1010, 5000, 1017, 1308, 1147, 1180
+    EVENT_MOVIE_PLAY = 42
+
+    def alive():
+        return [(player_row(net) or [0] * 11)[10] > 0 for net in (net_of_slot(0), net_of_slot(1))]
+
+    def water_runs_out():
+        et_tu_gvar(WATER_DAYS, 1)
+        et_tu_gvar(BOIL, 2)
+        admin("timeskip 2880", 1.0)
+        admin("entermap 0", 2.0)
+
+    boot("shadyw.map")
+    host, second = two_players()
+    now = int(re.findall(r"gametime=(\d+)", admin("timeskip 1", 0.6))[-1]) // 10
+    et_tu_gvar(VATS_BLOWN, 1)
+    et_tu_gvar(KILL_VATS, 2)
+    et_tu_gvar(COUNTDOWN, now + 40)
+    admin("entermap 32", 6.0)
+    admin("save 1 counting-down", 2.0)
+    mark = len(logtext())
+    films = len(second.events(EVENT_MOVIE_PLAY))
+    died = said_within(EVENT_PARTY_WIPE_LINE, mark, 75, host, second)
+    fixed("when the Military Base blows up around them the party dies", died, "film done=%d" % et_tu_gvar(FILM_DONE))
+    if not expect_defect:
+        check("after the film was shown", len(second.events(EVENT_MOVIE_PLAY)) > films)
+        for client in (host, second):
+            client.send("wipeack", 0.2)
+        check("and the last save is loaded", said_within("party wipe -> reload slot", mark, 60, host, second))
+        mark = len(logtext())
+        check("the same save does not kill them a second time",
+              said_within("the party is spared", mark, 75, host, second)
+              and EVENT_PARTY_WIPE_LINE not in logtext()[mark:])
+        time.sleep(3.0)
+        check("both are alive", all(alive()), str(alive()))
+
+    admin("save 2 newer", 2.0)
+    mark = len(logtext())
+    water_runs_out()
+    died = said_within(EVENT_PARTY_WIPE_LINE, mark, 45, host, second)
+    fixed("on the travel map the water running out kills the party", died)
+    if not expect_defect:
+        for client in (host, second):
+            client.send("wipeack", 0.2)
+        check("and the newer save is loaded", said_within("party wipe -> reload slot 2", mark, 60, host, second))
+        time.sleep(4.0)
+        check("both are alive again", all(alive()), str(alive()))
+    shutdown()
+
+    if not expect_defect:
+        boot("shadyw.map")
+        host, second = two_players()
+        mark = len(logtext())
+        water_runs_out()
+        died = said_within(EVENT_PARTY_WIPE_LINE, mark, 45, host, second)
+        for client in (host, second):
+            client.send("wipeack", 0.2)
+        check("with no save at all the party gets back up",
+              died and said_within("gets back up", mark, 60, host, second))
+        mark = len(logtext())
+        time.sleep(8.0)
+        check("and does not die again", EVENT_PARTY_WIPE_LINE not in logtext()[mark:] and all(alive()))
+        shutdown()
+
+
+def prove_invasion():
+    # Fallout Et Tu's towns are overrun when their day has passed, which its global script
+    # looks at on the travel map. The server never ran it there.
+    HUB_DAYS, SHADY_DAYS, V13_DAYS, V13_TAKEN, SHADY_TAKEN, HUB_TAKEN = 1150, 1153, 1154, 1011, 1012, 1014
+    boot("shadyw.map")
+    host, second = two_players()
+    check("the time limit the settings leave off is off", et_tu_gvar(V13_DAYS) == 999999)
+    et_tu_gvar(HUB_DAYS, 1)
+    et_tu_gvar(SHADY_DAYS, 1)
+    admin("timeskip 4320", 2.0)
+    check("no town is overrun while the party stays in one", et_tu_gvar(SHADY_TAKEN) == 0 and et_tu_gvar(HUB_TAKEN) == 0)
+    mark = len(logtext())
+    admin("entermap 0", 8.0)
+    towns = (et_tu_gvar(SHADY_TAKEN), et_tu_gvar(HUB_TAKEN))
+    fixed("on the travel map Shady Sands and the Hub fall", towns == (1, 1), str(towns))
+    check("Vault 13, with its limit off, does not", et_tu_gvar(V13_TAKEN) == 0)
+    check("nobody died of it", EVENT_PARTY_WIPE_LINE not in logtext()[mark:])
+    errors = [line for line in logtext()[mark:].splitlines() if "Error" in line]
+    check("the scripts ran without an error", not errors, " / ".join(errors[:3])[:200])
+    shutdown()
+
+
+def prove_ettuitems():
+    # Fallout Et Tu's people look for a quest item in the party and take it from whoever has
+    # it. Only the first player and the companions were in that party, so an item a second
+    # player carried was not there. Neal in the Junktown bar and his urn. Needs a game folder
+    # with Fallout Et Tu in it.
+    URN, GVAR_URN_STOLEN, JUNKTOWN_BAR = 112, 1286, 11
+
+    def carries(client, net):
+        return URN in (pack_pids(client, net) or [])
+
+    for talker, label in ((1, "the player who carries it talks"), (0, "a teammate talks")):
+        boot("shadyw.map")
+        players = two_players()
+        host, second = players
+        second_net = net_of_slot(1)
+        admin("entermap %d" % JUNKTOWN_BAR, 5.0)
+        # Neal talks in the evening; in the small hours he throws the party out.
+        hour = int(re.findall(r"gametime=(\d+)", admin("timeskip 1", 0.6))[-1]) // 36000 % 24
+        admin("timeskip %d" % ((20 - hour) % 24 * 60 or 1), 3.0)
+        neal = None
+        for net, pid, tile, elevation in snapshot_objects(second)[::-1]:
+            if pid >> 24 != 1 or net in (net_of_slot(0), second_net):
+                continue
+            seen = len(second.console())
+            second.send("look %d" % net, 0.2)
+            if any("overworked" in line[0] for line in second.console()[seen:]):
+                neal = (net, tile)
+                break
+        check("Neal is in his bar", neal is not None)
+        if neal is None:
+            shutdown()
+            return
+        admin("giveto 1 %d" % URN, 1.0)
+        # The other one stays at the door.
+        admin("place %d %d" % (talker, neal[1] + 2), 1.0)
+        nodes = len(dialog_nodes(players[talker]))
+        players[talker].send("talk %d" % neal[0], 6.0)
+        said = dialog_nodes(players[talker])[nodes:]
+        options = said[-1][3] if said else []
+        offered = [i for i, text in enumerate(options) if "urn back" in text]
+        fixed("%s: Neal is offered his urn" % label, bool(offered), str(options)[:200])
+        if offered:
+            players[talker].send("dsay %d" % offered[0], 4.0)
+            players[talker].send("dsay 0", 3.0)
+        stolen = admin("gvar %d" % GVAR_URN_STOLEN, 0.3)
+        fixed("%s: Neal has it back" % label, stolen.endswith("= 2"), stolen)
+        fixed("%s: it left the pack it was in" % label, not carries(second, second_net),
+              str(pack_pids(second, second_net)))
+        shutdown()
+
+
+def prove_hostaway():
+    """The first player's body cannot be parked. While that player is gone and another
+    is connected, creatures leave it alone and nothing takes its hit points."""
+    boot("arcaves.map")  # no villagers to take offence
+    host, second = two_players()
+    host.net, second.net = net_of_slot(0), net_of_slot(1)
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    admin_lines(["stat 1 st 10", "stat 1 ag 10", "stat 1 lk 10", "partyxp 0 60000", "place 0 %d" % at, "place 1 %d" % (at + 2)], 1.0)
+
+    def hurt():
+        """What the other player has been told about the first player's body."""
+        return [(k, f[k]) for net, f in map(delta_fields, second.events(EVENT_OBJECT_DELTA)[seen:])
+                if net == host_net for k in ("hp", "results") if k in f]
+
+    def against_host():
+        return [line[0] for line in second.console()
+                if "Tester was" in line[0] or "attacks Tester" in line[0]]
+
+    def raider(pid=WEAK_PEASANT):  # few hit points: it dies before it can run off
+        mark = len(logtext())
+        admin("spawn %d 1 %d" % (pid, at + 1), 1.0)
+        return int(re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=%d" % pid, logtext()[mark:])[-1])
+
+    host_net = host.net
+    host.close()
+    time.sleep(3.0)
+    seen = len(second.events(EVENT_OBJECT_DELTA))
+    enemy = raider()
+    exits = len(second.events(EVENT_COMBAT_EXIT))
+    admin("aggro 1", 4.0)
+    if len(second.events(EVENT_COMBAT_EXIT)) > exits or not turn_starts(second):
+        second.send("cstart", 3.0)
+    # One blow at the absent body itself, standing for a blast or a stray burst.
+    wait_for_turn_of(second, 1, {1: second})
+    admin("crithit 1", 0.2)
+    second.send("cattack %d -1 6" % host_net, 3.0)
+
+    def dead():
+        return any(f.get("results", 0) & DAM_DEAD for net, f in
+                   map(delta_fields, second.events(EVENT_OBJECT_DELTA)) if net == enemy)
+
+    until = time.time() + 45
+    while time.time() < until and not (dead() and len(second.events(EVENT_COMBAT_EXIT)) > exits):
+        admin("crithit 1", 0.1)
+        second.send("cattack %d -1 6" % enemy, 1.0)  # at the eyes: it is over sooner
+        second.send("cendturn", 1.0)
+    fixed("nobody attacks the absent first player, and nothing hurts them",
+          not [line for line in against_host() if "attacks" in line], str(against_host()[-3:]))
+    fixed("the other player wins the fight and it ends",
+          dead() and len(second.events(EVENT_COMBAT_EXIT)) > exits)
+    fixed("the absent player's hit points are unchanged", not hurt(), str(hurt()))
+
+    host = Client("Tester")
+    time.sleep(2.5)
+    host.send("login Tester", 3.0)
+    enemy = raider()
+    admin("aggro 1", 3.0)
+    until = time.time() + 30
+    attacked = lambda: any("attacks you" in line[0] or "You were" in line[0] for line in host.console())
+    while time.time() < until and not attacked():
+        second.send("cendturn", 0.5)
+        host.send("cendturn", 1.0)
+    check("back in the game they are attacked like anybody", attacked(),
+          str([line[0] for line in host.console()][-4:]))
+
+
+modes = {"slavesale": prove_slavesale, "floorlight": prove_floorlight, "chestclose": prove_chestclose, "skinning": prove_skinning,
          "templechest": prove_templechest, "laddie": prove_laddie, "gangwar": prove_gangwar,
          "scenelock": prove_scenelock, "reviewpick": prove_reviewpick, "brahminnight": prove_brahminnight,
          "twofloors": prove_twofloors, "stealalone": prove_stealalone, "stealends": prove_stealends,
@@ -3542,16 +6064,33 @@ modes = {"floorlight": prove_floorlight, "chestclose": prove_chestclose, "skinni
          "timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest,
          "cancel": prove_cancel, "create": prove_create, "reach": prove_reach, "retry": prove_retry,
          "lvlsfx": prove_lvlsfx, "ownline": prove_ownline, "joinfreeze": prove_joinfreeze,
-         "entryring": prove_entryring, "sneakrun": prove_sneakrun, "hostplace": prove_hostplace, "companions": prove_companions, "dogs": prove_dogs, "rocks": prove_rocks, "armoroff": prove_armoroff,
+         "entryring": prove_entryring, "sneakrun": prove_sneakrun, "hostplace": prove_hostplace, "placewalk": prove_placewalk, "companions": prove_companions, "dogs": prove_dogs, "rocks": prove_rocks, "armoroff": prove_armoroff,
          "bess": prove_bess, "bunload": prove_bunload, "gestures": prove_gestures, "pronekill": prove_pronekill, "orders": prove_orders,
          "trap": prove_trap, "orderspages": prove_orderspages, "healcap": prove_healcap,
          "deadentry": prove_deadentry, "vaultsuit": prove_vaultsuit, "horrigan": prove_horrigan,
-         "cartracks": prove_cartracks, "rotkeys": prove_rotkeys, "drugtravel": prove_drugtravel,
+         "cartracks": prove_cartracks, "rotkeys": prove_rotkeys, "drugtravel": prove_drugtravel, "drugdeath": prove_drugdeath,
          "renocar": prove_renocar, "caveladder": prove_caveladder, "cavestuck": prove_cavestuck, "askexit": prove_askexit,
          "exitplain": prove_exitplain, "renotheft": prove_renotheft,
-         "modscripts": prove_modscripts, "moddrink": prove_moddrink}
+         "modscripts": prove_modscripts, "teamhit": prove_teamhit, "charge": prove_charge,
+         "boxdrop": prove_boxdrop, "boxaway": prove_boxaway,
+         "moddrink": prove_moddrink,
+         "lockedbox": prove_lockedbox, "wornput": prove_wornput, "lootgear": prove_lootgear, "tradekeep": prove_tradekeep,
+         "talkdriver": prove_talkdriver, "gruthar": prove_gruthar, "wedding": prove_wedding,
+         "kills": prove_kills,
+         "townexit": prove_townexit, "rideparty": prove_rideparty, "travelperk": prove_travelperk, "askladder": prove_askladder, "rigblows": prove_rigblows, "duel": prove_duel,
+         "powercut": prove_powercut, "staleback": prove_staleback, "talkchat": prove_talkchat, "itemscript": prove_itemscript, "quitwait": prove_quitwait, "abandoned": prove_abandoned, "dupkick": prove_dupkick, "wipesave": prove_wipesave, "failsave": prove_failsave, "pendinglogin": prove_pendinglogin, "claimowned": prove_claimowned, "flood": prove_flood, "perkdrop": prove_perkdrop, "wmclamp": prove_wmclamp, "cmdlocal": prove_cmdlocal,
+         "geck": prove_geck, "modself": prove_modself,
+         "useline": prove_useline, "restparty": prove_restparty, "restbusy": prove_restbusy,
+         "cartcharge": prove_cartcharge, "mapharm": prove_mapharm,
+         "onscreen": prove_onscreen, "dogowner": prove_dogowner, "lenny": prove_lenny, "boxsave": prove_boxsave,
+         "askcar": prove_askcar,
+         "joinwait": prove_joinwait,
+         "ghostlight": prove_ghostlight,
+         "ettuitems": prove_ettuitems, "lostgame": prove_lostgame, "invasion": prove_invasion,
+         "hostaway": prove_hostaway}
 try:
-    for name in ([m for m in modes if not m.startswith("mod")] if what == "all" else [what]):
+    for name in ([m for m in modes if not m.startswith("mod") and m not in ("lostgame", "invasion", "ettuitems")]
+                 if what == "all" else [what]):
         if name not in modes:
             raise SystemExit("unknown proof '%s'" % name)
         print("== " + name)

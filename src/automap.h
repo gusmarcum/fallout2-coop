@@ -79,6 +79,8 @@ int _automapDisplayMap(int map);
 void automapShow(bool isInGame, bool isUsingScanner);
 int automapRenderInPipboyWindow(int win, Map map, MapElevation elevation);
 int automapSaveCurrent();
+// Record into (and read from) a co-op client's own file for this world and character.
+void automapUseCoopFile(const char* stem);
 int automapGetHeader(AutomapHeader** automapHeaderPtr);
 int automapGetWindow();
 

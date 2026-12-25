@@ -8,6 +8,7 @@
 #include "db.h"
 #include "enums.h"
 #include "obj_types.h"
+#include "perk_defs.h"
 #include "proto_types.h"
 
 namespace fallout {
@@ -37,6 +38,9 @@ int _partyMemberUnPrepSave();
 int partyMembersSave(File* stream);
 int _partyMemberPrepLoad();
 int _partyMemberRecoverLoad();
+// Server, after a save was loaded: what players 2 and up carry gets the scripts back that
+// worlds saved before 2.0.2 lost.
+void partyOtherPlayersRepairItemScripts();
 int partyMembersLoad(File* stream);
 void _partyMemberClear();
 int _partyMemberSyncPosition();
@@ -100,6 +104,7 @@ Skill partyMemberGetBestSkill(Object* object);
 // With one player both collapse to vanilla: slot 0 IS gPartyMembers[0].
 Object* partyMemberGetBestInSkill(Skill skill, Object* actor = nullptr);
 int partyGetBestSkillValue(Skill skill);
+int partyGetBestPerkRank(Perk perk);
 int partyGetBestSkillValueFor(Skill skill, Object* actor);
 // The player actor holding the highest value of `skill` among online living players,
 // or nullptr. For crediting a group roll to whoever actually carried it.

@@ -41,7 +41,7 @@ typedef struct EventTypeDescription {
 static int flareEventProcess(Object* obj, void* data);
 static int explosionEventProcess(Object* obj, void* data);
 static int explosionExit(Object* obj, void* data);
-static int explosionProcess(Object* obj, bool animate);
+static int explosionProcess(Object* obj, void* data, bool animate);
 static int explosionFailureEventProcess(Object* obj, void* data);
 
 // Last queue list node found during [queueFindFirstEvent] and
@@ -72,13 +72,13 @@ static EventTypeDescription gEventTypeDescriptions[EVENT_TYPE_COUNT] = {
     // EVENT_TYPE_FLARE
     { flareEventProcess, nullptr, nullptr, nullptr, true, flareEventProcess },
     // EVENT_TYPE_EXPLOSION
-    { explosionEventProcess, nullptr, nullptr, nullptr, true, explosionExit },
+    { explosionEventProcess, internal_free, nullptr, nullptr, true, explosionExit },
     // EVENT_TYPE_ITEM_TRICKLE
     { miscItemTrickleEventProcess, nullptr, nullptr, nullptr, true, miscItemTurnOffFromQueue },
     // EVENT_TYPE_SNEAK
     { sneakEventProcess, nullptr, nullptr, nullptr, true, critterDisableSneak },
     // EVENT_TYPE_EXPLOSION_FAILURE
-    { explosionFailureEventProcess, nullptr, nullptr, nullptr, true, explosionExit },
+    { explosionFailureEventProcess, internal_free, nullptr, nullptr, true, explosionExit },
     // EVENT_TYPE_MAP_UPDATE_EVENT
     { mapUpdateEventProcess, nullptr, nullptr, nullptr, true, nullptr },
     // EVENT_TYPE_GSOUND_SFX_EVENT
@@ -630,17 +630,17 @@ static int flareEventProcess(Object* obj, void* data)
 // 0x4A2828 queue_explode
 static int explosionEventProcess(Object* obj, void* data)
 {
-    return explosionProcess(obj, true);
+    return explosionProcess(obj, data, true);
 }
 
 // 0x4A2830 queue_explode_exit
 static int explosionExit(Object* obj, void* data)
 {
-    return explosionProcess(obj, false);
+    return explosionProcess(obj, data, false);
 }
 
 // 0x4A2834
-static int explosionProcess(Object* explosive, bool animate)
+static int explosionProcess(Object* explosive, void* data, bool animate)
 {
     int tile;
     MapElevation elevation;
@@ -664,6 +664,11 @@ static int explosionProcess(Object* explosive, bool animate)
     // SFALL
     explosiveGetDamage(explosive, &minDamage, &maxDamage);
 
+    // Co-op: the blame, the perk and the experience are the arming player's. This runs
+    // outside any actor's scope, where gDude is the host.
+    int slot = data != nullptr ? *(int*)data : -1;
+    ServerActorScope scope(slot >= 0 && playerActorOnline(slot) ? playerActorAt(slot) : nullptr);
+
     // FIXME: I guess this is a little bit wrong, dude can never be null, I
     // guess it needs to check if owner is dude.
     if (gDude != nullptr) {
@@ -678,7 +683,11 @@ static int explosionProcess(Object* explosive, bool animate)
         owner != nullptr ? owner->netId : explosive->netId, tile, elevation, minDamage, maxDamage);
 
     if (actionExplode(tile, elevation, minDamage, maxDamage, gDude, animate) == -2) {
-        queueAddEvent(50, explosive, nullptr, EVENT_TYPE_EXPLOSION);
+        int* armedBy = (int*)internal_malloc(sizeof(*armedBy));
+        if (armedBy != nullptr) {
+            *armedBy = slot;
+        }
+        queueAddEvent(50, explosive, armedBy, EVENT_TYPE_EXPLOSION);
     } else {
         objectDestroy(explosive);
     }
@@ -697,7 +706,7 @@ static int explosionFailureEventProcess(Object* obj, void* data)
         presenter()->consoleMessage(msg.text);
     }
 
-    return explosionProcess(obj, true);
+    return explosionProcess(obj, data, true);
 }
 
 // SFALL: Resolve pending explosives without animation before exit scripts can

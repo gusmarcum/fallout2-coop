@@ -471,8 +471,8 @@ static bool configWriteStandard(Config* config, const char* filePath)
         fprintf(stream, "\n");
     }
 
-    fclose(stream);
-    return true;
+    bool written = ferror(stream) == 0;
+    return fclose(stream) == 0 && written;
 }
 
 static void configWriteSection(FILE* stream, const char* sectionName, ConfigSection* section, const StringSet* handledKeys)

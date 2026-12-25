@@ -13,7 +13,7 @@ POWER_ARMOR = 3
 IN_HAND = 0x01000000 | 0x02000000
 WORN = 0x04000000
 env = dict(os.environ)
-env.update({"F2_SERVER_LOAD": slot, "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
+env.update({"F2_SERVER_LOAD": slot, "F2_SERVER_CLAIM_ANY": "1", "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
             "F2_SERVER_PACE_MS": "100", "F2_MOVIES": "0", "F2_AUTOSAVE_SECS": "0", "F2_TRACE_EVENTS": "1"})
 logpath = os.path.join(gamedir, "invtest-server.log")
 log = open(logpath, "w")

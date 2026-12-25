@@ -94,6 +94,28 @@ public:
     // of explaining, and this is how we report the likely reason.
     bool everBoundToSlot() const;
 
+    // The server answered the login with "no character is free"; and whether our own
+    // character stands in the world yet.
+    bool worldFull() const;
+    bool bodyPlaced() const;
+    // No world yet because two players are trading.
+    bool tradeWait() const;
+
+    // The server is another release of the co-op (pump() then returns false). The
+    // release is empty when the server is too old to say it.
+    bool otherRelease() const;
+    std::string serverRelease() const;
+
+    // The server's game files are not this folder's, or its world did not load
+    // here (pump() then returns false for either).
+    bool otherData() const;
+    bool otherFiles() const; // different, but the player stays and is told
+    std::string serverDataName() const;
+    bool loadFailed() const;
+
+    bool moviePending() const;
+    bool takeMovie(int* movie, int* flags);
+
     // Drive combat presentation once per render frame (viewer only): start the next
     // queued attack replay when the previous one is idle, and apply the deferred
     // end-of-combat chrome once the queue drains. No-op headless / when disconnected.
@@ -289,6 +311,8 @@ void clientViewerLoadAmmo(Object* ammo, Object* weapon, int quantity);
 // skipped). The server's movie barrier releases on the FIRST ack it gets, so this
 // ends the cutscene for the whole room by design (game_movie.h).
 void clientViewerMovieAck();
+// Play the movie the server sent, if one is waiting. Call where no pump() is running.
+void clientViewerPlayPendingMovie();
 void clientViewerEncounterAnswer(bool accept);
 // Answer an addressed yes/no box: `answer <promptId> <0|1>`.
 void clientViewerPromptAnswer(int promptId, bool yes);

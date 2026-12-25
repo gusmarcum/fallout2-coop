@@ -170,7 +170,9 @@ RestOutcome restPerform(int hours, int minutes, int duration, RestFrameProc* onF
             }
         }
 
-        while (outcome == kRestCompleted && hpToHeal != 0) {
+        // A month at most: poison or radiation that keeps hurting would never let it end.
+        int rounds = 0;
+        while (outcome == kRestCompleted && hpToHeal != 0 && !critterIsDead(gDude) && rounds++ < 240) {
             hpToHeal = critterGetStat(gDude, STAT_MAXIMUM_HIT_POINTS) - critterGetHitPoints(gDude);
 
             if (duration == PIPBOY_REST_DURATION_UNTIL_PARTY_HEALED) {

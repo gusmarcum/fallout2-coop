@@ -232,7 +232,7 @@ def need(net_id, what):
 
 if mode == "elev":
     prepare_slot9()
-    srv = start_server({"F2_SERVER_LOAD": "9"})
+    srv = start_server({"F2_SERVER_LOAD": "9", "F2_SERVER_CLAIM_ANY": "1"})
     wire = connect()
     wire.send("claim", 6)
     print("objects seen: %d" % len(objects))
@@ -265,7 +265,7 @@ if mode == "elev":
 
 elif mode == "door":
     prepare_slot9()
-    srv = start_server({"F2_SERVER_LOAD": "9"})
+    srv = start_server({"F2_SERVER_LOAD": "9", "F2_SERVER_CLAIM_ANY": "1"})
     wire = connect()
     wire.send("claim", 6)
     print("--- load-time normalization lines:")

@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <vector>
 
 #include <algorithm>
 
@@ -53,6 +54,19 @@ static int automapCreate();
 static int _copy_file_data(File* stream1, File* stream2, int length);
 
 static int gAutomapWindow = -1;
+
+// The file the maps are recorded in. A co-op client has one per world and character
+// (automapUseCoopFile); it is kept between runs and only ever added to.
+static char gAutomapDbName[64] = AUTOMAP_DB;
+static char gAutomapTmpName[64] = AUTOMAP_TMP;
+static bool gAutomapCoop = false;
+
+static void automapUseDefaultFile()
+{
+    strcpy(gAutomapDbName, AUTOMAP_DB);
+    strcpy(gAutomapTmpName, AUTOMAP_TMP);
+    gAutomapCoop = false;
+}
 
 static bool automapEntryIsValid(int map, MapElevation elevation)
 {
@@ -268,6 +282,7 @@ static AutomapEntry gAutomapEntry;
 int automapInit()
 {
     gAutomapFlags = AUTOMAP_NONE;
+    automapUseDefaultFile();
     automapCreate();
     return 0;
 }
@@ -276,6 +291,7 @@ int automapInit()
 int automapReset()
 {
     gAutomapFlags = AUTOMAP_NONE;
+    automapUseDefaultFile();
     automapCreate();
     return 0;
 }
@@ -691,6 +707,56 @@ int automapRenderInPipboyWindow(int window, Map map, MapElevation elevation)
 
 // automap_pip_save
 // 0x41C0F0 automap_pip_save
+// A co-op client forgets what it has seen of a map whenever the world is sent to it
+// again, so what this map's entry already shows is kept and added to.
+static void automapKeepExplored(File* stream, int entryOffset)
+{
+    std::vector<unsigned char> stored(AUTOMAP_ENTRY_BUFFER_SIZE);
+    std::vector<unsigned char> old(AUTOMAP_ENTRY_DATA_SIZE);
+    long position = fileTell(stream);
+    int size;
+    unsigned char isCompressed;
+    if (fileSeek(stream, entryOffset, SEEK_SET) != -1
+        && _db_freadInt(stream, &size) != -1
+        && fileReadUInt8(stream, &isCompressed) != -1
+        && size > 0 && size <= AUTOMAP_ENTRY_DATA_SIZE
+        && fileReadUInt8List(stream, stored.data(), size) != -1) {
+        bool read = isCompressed == 1
+            ? graphDecompress(stored.data(), size, old.data(), AUTOMAP_ENTRY_DATA_SIZE) != -1
+            : size == AUTOMAP_ENTRY_DATA_SIZE;
+        if (read) {
+            const unsigned char* data = isCompressed == 1 ? old.data() : stored.data();
+            for (int index = 0; index < AUTOMAP_ENTRY_DATA_SIZE; index++) {
+                for (int shift = 0; shift < 8; shift += 2) {
+                    if ((gAutomapEntry.data[index] & (0x03 << shift)) == 0) {
+                        gAutomapEntry.data[index] |= data[index] & (0x03 << shift);
+                    }
+                }
+            }
+        }
+    }
+    fileSeek(stream, position, SEEK_SET);
+}
+
+void automapUseCoopFile(const char* stem)
+{
+    snprintf(gAutomapDbName, sizeof(gAutomapDbName), "%s.db", stem);
+    snprintf(gAutomapTmpName, sizeof(gAutomapTmpName), "%s.tmp", stem);
+    gAutomapCoop = true;
+
+    AutomapHeader* header;
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s", "MAPS", gAutomapDbName);
+    File* stream = fileOpen(path, "rb");
+    if (stream != nullptr) {
+        fileClose(stream);
+        if (automapGetHeader(&header) == 0) {
+            return; // the maps of this character in this world, from earlier runs
+        }
+    }
+    automapCreate();
+}
+
 int automapSaveCurrent()
 {
     Map map = mapGetCurrentMap();
@@ -723,7 +789,7 @@ int automapSaveCurrent()
 
     // NOTE: Not sure about the size.
     char path[256];
-    snprintf(path, sizeof(path), "%s\\%s", "MAPS", AUTOMAP_DB);
+    snprintf(path, sizeof(path), "%s\\%s", "MAPS", gAutomapDbName);
 
     File* stream1 = fileOpen(path, "r+b");
     if (stream1 == nullptr) {
@@ -743,6 +809,9 @@ int automapSaveCurrent()
     }
 
     _decode_map_data(elevation);
+    if (gAutomapCoop && entryOffset > 0) {
+        automapKeepExplored(stream1, entryOffset);
+    }
 
     int compressedDataSize = graphCompress(gAutomapEntry.data, gAutomapEntry.compressedData, AUTOMAP_ENTRY_DATA_SIZE);
     if (compressedDataSize == -1) {
@@ -754,7 +823,7 @@ int automapSaveCurrent()
     }
 
     if (entryOffset != 0) {
-        snprintf(path, sizeof(path), "%s\\%s", "MAPS", AUTOMAP_TMP);
+        snprintf(path, sizeof(path), "%s\\%s", "MAPS", gAutomapTmpName);
 
         File* stream2 = fileOpen(path, "wb");
         if (stream2 == nullptr) {
@@ -850,7 +919,7 @@ int automapSaveCurrent()
 
         // NOTE: Not sure about the size.
         char automapDbPath[512];
-        snprintf(automapDbPath, sizeof(automapDbPath), "%s\\%s\\%s", settings.system.master_patches_path.c_str(), "MAPS", AUTOMAP_DB);
+        snprintf(automapDbPath, sizeof(automapDbPath), "%s\\%s\\%s", settings.system.master_patches_path.c_str(), "MAPS", gAutomapDbName);
         if (compat_remove(automapDbPath) != 0) {
             debugPrint("\nAUTOMAP: Error removing database!\n");
             return -1;
@@ -858,7 +927,7 @@ int automapSaveCurrent()
 
         // NOTE: Not sure about the size.
         char automapTmpPath[512];
-        snprintf(automapTmpPath, sizeof(automapTmpPath), "%s\\%s\\%s", settings.system.master_patches_path.c_str(), "MAPS", AUTOMAP_TMP);
+        snprintf(automapTmpPath, sizeof(automapTmpPath), "%s\\%s\\%s", settings.system.master_patches_path.c_str(), "MAPS", gAutomapTmpName);
         if (compat_rename(automapTmpPath, automapDbPath) != 0) {
             debugPrint("\nAUTOMAP: Error renaming database!\n");
             return -1;
@@ -948,7 +1017,7 @@ static int automapLoadEntry(Map map, MapElevation elevation)
     }
 
     char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "%s\\%s", "MAPS", AUTOMAP_DB);
+    snprintf(path, sizeof(path), "%s\\%s", "MAPS", gAutomapDbName);
 
     bool success = true;
     int fileSize = -1;
@@ -1158,7 +1227,7 @@ static int automapCreate()
     memcpy(gAutomapHeader.offsets, _defam, sizeof(_defam));
 
     char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "%s\\%s", "MAPS", AUTOMAP_DB);
+    snprintf(path, sizeof(path), "%s\\%s", "MAPS", gAutomapDbName);
 
     File* stream = fileOpen(path, "wb");
     if (stream == nullptr) {
@@ -1213,7 +1282,7 @@ static int _copy_file_data(File* stream1, File* stream2, int length)
 int automapGetHeader(AutomapHeader** automapHeaderPtr)
 {
     char path[COMPAT_MAX_PATH];
-    snprintf(path, sizeof(path), "%s\\%s", "MAPS", AUTOMAP_DB);
+    snprintf(path, sizeof(path), "%s\\%s", "MAPS", gAutomapDbName);
 
     File* stream = fileOpen(path, "rb");
     if (stream == nullptr) {

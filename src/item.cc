@@ -2841,7 +2841,7 @@ int miscItemTrickleEventProcess(Object* item, void* data)
         queueAddEvent(delay, item, nullptr, EVENT_TYPE_ITEM_TRICKLE);
     } else {
         Object* critter = objectGetOwner(item);
-        if (critter == gDude) {
+        if (playerActorIs(critter)) {
             MessageListItem messageListItem;
             // %s has no charges left.
             messageListItem.num = 5;
@@ -2849,7 +2849,7 @@ int miscItemTrickleEventProcess(Object* item, void* data)
                 char text[80];
                 const char* itemName = objectGetName(item);
                 snprintf(text, sizeof(text), messageListItem.text, itemName);
-                presenter()->consoleMessage(text);
+                presenter()->consoleMessageFor(critter->netId, text);
             }
         }
         miscItemTurnOff(item);
@@ -2976,7 +2976,7 @@ int miscItemTurnOff(Object* item)
         presenter()->hudItems(false, INTERFACE_ITEM_ACTION_DEFAULT, INTERFACE_ITEM_ACTION_DEFAULT);
     }
 
-    if (owner == gDude) {
+    if (playerActorIs(owner)) {
         // %s is off.
         MessageListItem messageListItem;
         messageListItem.num = 7;
@@ -2984,7 +2984,7 @@ int miscItemTurnOff(Object* item)
             const char* name = objectGetName(item);
             char text[80];
             snprintf(text, sizeof(text), messageListItem.text, name);
-            presenter()->consoleMessage(text);
+            presenter()->consoleMessageFor(owner->netId, text);
         }
     }
 
@@ -3434,6 +3434,28 @@ UseItemResultCode drugItemTakeDrug(Object* critter, Object* item)
     }
 
     return USE_ITEM_RESULT_REMOVE;
+}
+
+static int drugEffectEndForDeath(Object* obj, void* data)
+{
+    DrugEffectEvent* drugEffectEvent = (DrugEffectEvent*)data;
+
+    // After a -2 marker comes a random range: healing and poison, never a bonus.
+    for (int index = drugEffectEvent->stats[0] == -2 ? 2 : 0; index < 3; index++) {
+        Stat stat = drugEffectEvent->stats[index];
+        if (stat >= STAT_FIRST && stat < SAVEABLE_STAT_COUNT) {
+            critterAdjustBonusStat(obj, stat, drugEffectEvent->modifiers[index]);
+        }
+    }
+
+    return 1;
+}
+
+// A player who dies gets up again, so the changes still to come are made now:
+// dropping them left the drug's gain or loss on the character for good.
+void drugEffectEventsEndForDeath(Object* critter)
+{
+    queueClearByEventType(EVENT_TYPE_DRUG, drugEffectEndForDeath, critter);
 }
 
 // 0x47A178

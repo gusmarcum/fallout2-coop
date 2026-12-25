@@ -1310,7 +1310,7 @@ int perkGetSkillModifier(Object* critter, Skill skill)
         break;
     case SKILL_SNEAK:
         if (perkHasRank(critter, PERK_GHOST)) {
-            int lightIntensity = objectGetLightIntensity(gDude);
+            int lightIntensity = objectGetLightIntensity(critter);
             if (lightIntensity <= 45875) {
                 modifier += perkTweaks.ghostBonus;
             }

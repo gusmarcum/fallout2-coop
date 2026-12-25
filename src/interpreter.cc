@@ -3035,16 +3035,16 @@ static bool programPeekMayRun(opcode_t opcode)
     }
 }
 
-bool programPeekProcedure(Program* program, int procedureIndex, int wanted)
+void programRunSandboxed(Program* program, int procedureIndex, ProgramSandboxFilter* filter, void* context)
 {
     if (!interpreterEnabled || interpreterBusy || program->exited || procedureIndex < 0
-        || (program->flags & (PROGRAM_FLAG_EXITED | PROGRAM_FLAG_FATAL_ERROR | PROGRAM_FLAG_STOPPED | PROGRAM_FLAG_CHILD_CALL | PROGRAM_FLAG_CHILD_SPAWN | PROGRAM_IS_WAITING | PROGRAM_FLAG_CRITICAL_SECTION)) != 0) {
-        return false;
+        || (program->flags & (PROGRAM_FLAG_FATAL_ERROR | PROGRAM_FLAG_STOPPED | PROGRAM_FLAG_CHILD_CALL | PROGRAM_FLAG_CHILD_SPAWN | PROGRAM_IS_WAITING | PROGRAM_FLAG_CRITICAL_SECTION)) != 0) {
+        return;
     }
 
     unsigned char* procedurePtr = program->procedures + 4 + sizeof(Procedure) * procedureIndex;
     if ((stackReadInt32(procedurePtr, offsetof(Procedure, flags)) & (PROCEDURE_FLAG_IMPORTED | PROCEDURE_FLAG_CRITICAL)) != 0) {
-        return false;
+        return;
     }
 
     Program* const oldCurrentProgram = gInterpreterCurrentProgram;
@@ -3057,23 +3057,41 @@ bool programPeekProcedure(Program* program, int procedureIndex, int wanted)
     const size_t stackSize = program->stackValues->size();
     const size_t returnStackSize = program->returnStackValues->size();
     jmp_buf env;
+    static std::vector<std::pair<int, ProgramValue>> stored;
+    stored.clear();
     memcpy(env, program->env, sizeof(env));
 
-    volatile bool found = false;
     gInterpreterCurrentProgram = program;
     if (setjmp(program->env) == 0) {
         programSetupCall(program, stackReadInt32(procedurePtr, offsetof(Procedure, bodyOffset)), 24);
-        for (int count = 0; count < 5000; count++) {
+        // A script's own variables live on the stack under the call; put back what it stores.
+        for (int count = 0; count < 20000; count++) {
             opcode_t opcode = programGetNextOpcode(program);
             OpcodeHandler* handler = gInterpreterOpcodeHandlers[opcode & 0x3FF];
-            if (((opcode >> 8) & 0x80) == 0 || handler == nullptr || (opcode != wanted && !programPeekMayRun(opcode))) {
+            if (((opcode >> 8) & 0x80) == 0 || handler == nullptr) {
                 break;
             }
-            program->flags &= 0xFFFF;
-            program->flags |= (opcode << 16);
-            handler(program);
-            if (opcode == wanted) {
-                found = true;
+            if (opcode == OPCODE_STORE_GLOBAL) {
+                const ProgramValue address = program->stackValues->back();
+                const int index = program->basePointer + address.integerValue;
+                const ProgramValue value = program->stackValues->at(program->stackValues->size() - 2);
+                const ProgramValue before = program->stackValues->at(index);
+                // Strings are counted; a script that stores one here has gone too far.
+                if (value.opcode == VALUE_TYPE_DYNAMIC_STRING || before.opcode == VALUE_TYPE_DYNAMIC_STRING) {
+                    break;
+                }
+                stored.push_back({ index, before });
+            }
+            const ProgramSandboxStep step = filter(program, opcode, context);
+            if (step == ProgramSandboxStep::Stop) {
+                break;
+            }
+            if (step != ProgramSandboxStep::Skipped) {
+                program->flags &= 0xFFFF;
+                program->flags |= (opcode << 16);
+                handler(program);
+            }
+            if (step == ProgramSandboxStep::Last || (program->flags & PROGRAM_FLAG_FINISHED) != 0) {
                 break;
             }
             // What was there before the call is not this call's to take.
@@ -3090,6 +3108,9 @@ bool programPeekProcedure(Program* program, int procedureIndex, int wanted)
     while (program->returnStackValues->size() > returnStackSize) {
         programReturnStackPopValue(program);
     }
+    for (auto it = stored.rbegin(); it != stored.rend(); ++it) {
+        program->stackValues->at(it->first) = it->second;
+    }
     program->flags = savedFlags;
     program->instructionPointer = savedInstructionPointer;
     program->framePointer = savedFramePointer;
@@ -3097,7 +3118,51 @@ bool programPeekProcedure(Program* program, int procedureIndex, int wanted)
     program->windowId = savedWindowId;
     program->checkWaitFunc = savedCheckWaitFunc;
     gInterpreterCurrentProgram = oldCurrentProgram;
-    return found;
+}
+
+struct ProgramPeek {
+    int wanted;
+    bool found;
+};
+
+static ProgramSandboxStep programPeekStep(Program* program, int opcode, void* context)
+{
+    (void)program;
+    ProgramPeek* peek = static_cast<ProgramPeek*>(context);
+    if (opcode == peek->wanted) {
+        peek->found = true;
+        return ProgramSandboxStep::Last;
+    }
+    return programPeekMayRun(static_cast<opcode_t>(opcode)) ? ProgramSandboxStep::Run : ProgramSandboxStep::Stop;
+}
+
+bool programPeekProcedure(Program* program, int procedureIndex, int wanted)
+{
+    if ((program->flags & PROGRAM_FLAG_EXITED) != 0) {
+        return false;
+    }
+    ProgramPeek peek = { wanted, false };
+    programRunSandboxed(program, procedureIndex, programPeekStep, &peek);
+    return peek.found;
+}
+
+bool programOpcodeIsPlain(int opcode)
+{
+    switch (opcode) {
+    case OPCODE_CALL:
+    case OPCODE_POP_RETURN:
+    case OPCODE_POP_EXIT:
+    case OPCODE_POP_ADDRESS:
+    case OPCODE_POP_FLAGS:
+    case OPCODE_POP_FLAGS_RETURN:
+    case OPCODE_POP_FLAGS_EXIT:
+    case OPCODE_CHECK_PROCEDURE_ARGUMENT_COUNT:
+    case OPCODE_FETCH_EXTERNAL:
+    case OPCODE_STORE_GLOBAL: // put back afterwards
+        return true;
+    default:
+        return programPeekMayRun(static_cast<opcode_t>(opcode)) && ((opcode & 0xF000) != 0x8000 || opcode < 0x8080 || (opcode >= OPCODE_EQUAL && opcode <= OPCODE_NEGATE));
+    }
 }
 
 // 0x46DEE4

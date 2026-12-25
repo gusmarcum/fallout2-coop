@@ -16,6 +16,7 @@
 #include "combat.h"
 #include "combat_ap.h"
 #include "server_players.h"
+#include "server_script_rules.h" // ServerPlayerScript
 #include "critter.h"
 #include "debug.h"
 #include "display_monitor.h"
@@ -29,7 +30,9 @@
 #include "inventory.h"
 #include "item.h"
 #include "map.h"
+#include "memory.h"
 #include "message.h"
+#include "msg_channel.h"
 #include "object.h"
 #include "object_delta.h" // objectDeltaNotePresentedFrame — suppress door/container frame double-stream
 #include "palette.h"
@@ -784,8 +787,9 @@ int objectDrop(Object* invenObj, Object* itemObj)
     }
 
     bool scriptOverrides = false;
-    if (invenObj->sid != -1) {
-        int scriptProcResult = scriptExecProcWithObjects(invenObj->sid, itemObj, nullptr, SCRIPT_PROC_IS_DROPPING);
+    ServerPlayerScript own(invenObj);
+    if (own.sid() != -1) {
+        int scriptProcResult = scriptExecProcWithObjects(own.sid(), itemObj, nullptr, SCRIPT_PROC_IS_DROPPING);
         if (scriptProcResult == -1) {
             return -1;
         }
@@ -922,15 +926,29 @@ static UseItemResultCode _obj_use_book(Object* book)
 
     presenter()->screenFadeIn(gDude != nullptr ? gDude->netId : 0);
 
+    // Co-op: what was learned is the reader's; the others are told why the clock jumped.
+    int reader = 0;
+    if (playerActorCount() > 1 && gDude != nullptr) {
+        reader = gDude->netId;
+        char line[256];
+        snprintf(line, sizeof(line), "%s is reading. Time passes for everyone.", critterGetName(gDude));
+        for (int slot = 0; slot < playerActorCount(); slot++) {
+            Object* other = playerActorAt(slot);
+            if (other != nullptr && other != gDude) {
+                presenter()->consoleMessageStyled(other->netId, kMsgChannelSystem, line);
+            }
+        }
+    }
+
     // You read the book.
     messageListItem.num = 800;
     if (messageListGetItem(&gProtoMessageList, &messageListItem)) {
-        presenter()->consoleMessage(messageListItem.text);
+        presenter()->consoleMessageFor(reader, messageListItem.text);
     }
 
     messageListItem.num = messageId;
     if (messageListGetItem(&gProtoMessageList, &messageListItem)) {
-        presenter()->consoleMessage(messageListItem.text);
+        presenter()->consoleMessageFor(reader, messageListItem.text);
     }
 
     return USE_ITEM_RESULT_REMOVE;
@@ -1079,7 +1097,12 @@ void _obj_arm_explosive(Object* explosive, int seconds)
     // function was extracted from, so it has to arrive here or the hook stops
     // firing for every path, including the server's armexplosive verb.
     if (scriptHooks_ExplosiveTimer(explosive, 10 * seconds, eventType) == -1) {
-        queueAddEvent(delay, explosive, nullptr, eventType);
+        // Co-op: whose charge it is goes with the fuse. A save does not keep it.
+        int* armedBy = (int*)internal_malloc(sizeof(*armedBy));
+        if (armedBy != nullptr) {
+            *armedBy = playerActorSlotOf(gDude);
+        }
+        queueAddEvent(delay, explosive, armedBy, eventType);
     }
 }
 
@@ -1489,7 +1512,9 @@ UseItemResultCode objectUseItemOnInternal(Object* critter, Object* targetObj, Ob
             }
         }
 
-        const int targetSid = targetObj->sid;
+        // Using a thing on yourself asks your own script.
+        ServerPlayerScript own(critter == targetObj ? targetObj : nullptr);
+        const int targetSid = critter == targetObj ? own.sid() : targetObj->sid;
         if (targetSid == -1) {
             return _protinst_default_use_item(critter, targetObj, item);
         }
@@ -1684,6 +1709,18 @@ int objectUse(Object* user, Object* targetObj)
 
     modocCaveReopenLadder(targetObj);
 
+    // The car's script sets the story going as soon as it runs, so the others are asked
+    // before that. A car it would refuse anyway (not repaired, no fuel) asks nothing.
+    if (ProtoId(targetObj) == SceneryProtoTypeId::Car && playerInteractionActor() == user
+        && gameGetGlobalVar(GVAR_PLAYER_GOT_CAR) != 0 && !wmCarIsOutOfGas()) {
+        MapTransition transition;
+        memset(&transition, 0, sizeof(transition));
+        transition.map = MAP_TRANSITION;
+        if (mapExitGateHolds(&transition, user, targetObj)) {
+            return 0;
+        }
+    }
+
     if (targetObj->sid != -1) {
         int scriptProcResult = scriptExecProcWithObjects(targetObj->sid, user, targetObj, SCRIPT_PROC_USE);
         if (scriptProcResult == -1) {
@@ -1751,9 +1788,12 @@ static int useLadderDown(Object* user, Object* ladder)
         transition.tile = tile;
         transition.rotation = builtTileGetRotation(builtTile);
 
-        mapSetTransition(&transition);
+        // A player's own climb may be held while the others are asked, a script's never is.
+        if (playerInteractionActor() != user || !mapExitGateHolds(&transition, user)) {
+            mapSetTransition(&transition);
 
-        wmMapMarkMapEntranceState(transition.map, elevation, 1);
+            wmMapMarkMapEntranceState(transition.map, elevation, 1);
+        }
     } else {
         Rect updatedRect;
         if (objectSetLocation(user, tile, elevation, &updatedRect) == -1) {
@@ -1785,9 +1825,12 @@ static int useLadderUp(Object* user, Object* ladder)
         transition.tile = tile;
         transition.rotation = builtTileGetRotation(builtTile);
 
-        mapSetTransition(&transition);
+        // A player's own climb may be held while the others are asked, a script's never is.
+        if (playerInteractionActor() != user || !mapExitGateHolds(&transition, user)) {
+            mapSetTransition(&transition);
 
-        wmMapMarkMapEntranceState(transition.map, elevation, 1);
+            wmMapMarkMapEntranceState(transition.map, elevation, 1);
+        }
     } else {
         Rect updatedRect;
         if (objectSetLocation(user, tile, elevation, &updatedRect) == -1) {
@@ -1819,9 +1862,12 @@ static int useStairs(Object* user, Object* stairs)
         transition.tile = tile;
         transition.rotation = builtTileGetRotation(builtTile);
 
-        mapSetTransition(&transition);
+        // A player's own climb may be held while the others are asked, a script's never is.
+        if (playerInteractionActor() != user || !mapExitGateHolds(&transition, user)) {
+            mapSetTransition(&transition);
 
-        wmMapMarkMapEntranceState(transition.map, elevation, 1);
+            wmMapMarkMapEntranceState(transition.map, elevation, 1);
+        }
     } else {
         Rect updatedRect;
         if (objectSetLocation(user, tile, elevation, &updatedRect) == -1) {

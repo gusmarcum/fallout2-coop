@@ -30,7 +30,10 @@ printf 'status\n' | nc -q1 127.0.0.1 9201
 ```
 
 Set `F2_SERVER_CMD_BIND=0.0.0.0` only when a firewall or private network protects
-the port.
+the port. That variable sets the host address Compose publishes the port on. Inside the
+container the server listens on every address (`F2_SERVER_CMD_ADDR`, set in `compose.yaml`);
+if you run the image without Compose and want the port published, pass
+`-e F2_SERVER_CMD_ADDR=0.0.0.0` yourself.
 
 ### Client launch commands
 

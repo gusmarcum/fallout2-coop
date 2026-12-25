@@ -17,6 +17,7 @@
 #include "object.h"
 #include "platform_compat.h"
 #include "scripts.h"
+#include "server_loop.h" // serverDedicatedActive
 #include "server_players.h"
 #include "sfall_config.h"
 #include "sfall_global_vars.h"
@@ -295,6 +296,11 @@ void sfall_gl_scr_process_main()
 
 void sfall_gl_scr_process_input()
 {
+    // The server's background pump runs this ticker too. It runs these scripts from its
+    // own beat instead, with a player to be dude_obj and at the game's rate.
+    if (serverDedicatedActive()) {
+        return;
+    }
     sfall_gl_scr_process_simple(1, 1);
 }
 
@@ -347,7 +353,7 @@ void sfall_gl_scr_process_server(bool onWorldmap)
 
     const int ownMode = onWorldmap ? 2 : 0;
     for (auto& scr : state->globalScripts) {
-        if (scr.repeat == 0 || (scr.mode != ownMode && scr.mode != 3)) {
+        if (scr.repeat == 0 || (scr.mode != ownMode && scr.mode != 1 && scr.mode != 3)) {
             continue;
         }
 

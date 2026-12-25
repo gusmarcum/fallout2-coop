@@ -12,6 +12,7 @@
 #include "art.h"
 #include "automap.h"
 #include "client_net.h"
+#include "client_say.h"
 #include "color.h"
 #include "combat.h"
 #include "combat_ai.h"
@@ -245,6 +246,13 @@ static int wmWorldMapFunc(int a1)
         }
 
         int keyCode = inputGetInput();
+        if (streamingEntered) {
+            if (keyCode == KEY_RETURN) {
+                clientSayOpen(); // it takes the keys itself from here (client_say.cc)
+                keyCode = -1;
+            }
+            clientViewerPlayPendingMovie();
+        }
 
         // SFALL: WorldmapLoopHook.
         sfall_gl_scr_process_worldmap();
@@ -1628,9 +1636,13 @@ static int wmTownMapFunc(Map* mapIdxPtr, int* entranceIdxPtr)
     }
 
     CityInfo* city = &(wmAreaInfoList[wmGenData.currentAreaId]);
+    const bool streamed = gWorldmapStreaming;
 
     for (;;) {
         int keyCode = inputGetInput();
+        if (streamed && !gWorldmapStreaming) {
+            break; // the server ended the trip: a map is loading, or a fight
+        }
         if (keyCode == KEY_CTRL_Q || keyCode == KEY_CTRL_X || keyCode == KEY_F10) {
             showQuitConfirmationDialog();
         }

@@ -18,6 +18,7 @@
 
 #include "client_present.h" // one owner for glide / attack-replay / door-slide presentation
 #include "client_barter.h"
+#include "client_say.h" // what is said, over a screen that covers the log
 #include "client_dialog.h" // dialog viewer render (A3 — DIALOG_STREAMING_PLAN Stage 3)
 #include "client_steal.h" // viewer half of a server-owned steal session
 #include "client_trade.h" // the player-to-player trade stream
@@ -70,6 +71,7 @@
 #include "text_object.h" // floating combat text (§3.e S2)
 #include "svga.h" // screenGetWidth / screenGetVisibleHeight: is the local actor on the screen
 #include "tile.h" // tileWindowRefreshRect (float-text redraw)
+#include "coop_data.h"
 #include "wire_defs.h" // kWireVersion / kWirePreambleLen / kNoSessionId
 
 namespace fallout {
@@ -231,7 +233,10 @@ enum : unsigned char {
     EVENT_SCRIPT_SETTINGS = 71, // rules and labels set by a mod's scripts (script_settings.h)
     EVENT_DIALOG_PICK = 72, // the answer the driver of a conversation picked: (driver, option index)
     EVENT_FLOOR_LIGHT = 73, // the light level of each of the map's three floors
-    EVENT_ACCOUNT_STATE = 70, // reply to our pre-join account query: (sessionId, known)
+    EVENT_SERVER_INFO = 80, // ahead of every join blob: (release, world id, game data)
+    EVENT_KILL_COUNTS = 81, // the party's kills by creature type
+    EVENT_IFACE_TAGS = 82, // scripts' indicator boxes, one word per player slot
+    EVENT_ACCOUNT_STATE = 70, // reply to our pre-join account query: (sessionId, 0 new / 1 known / 2 no free character)
 };
 
 // crc32 (IEEE, reflected) — MUST match server_loop.cc's joinBlobCrc32.
@@ -255,7 +260,8 @@ static const int kViewerModalMask = GameMode::kOptions | GameMode::kQuitConfirma
     | GameMode::kCounter | GameMode::kInventory | GameMode::kSkilldex
     | GameMode::kEditor | GameMode::kPipboy | GameMode::kLoot | GameMode::kUseOn
     | GameMode::kDialog | GameMode::kWorldmap | GameMode::kBarter
-    | GameMode::kPreferences | GameMode::kAutomap | GameMode::kHelp;
+    | GameMode::kPreferences | GameMode::kAutomap | GameMode::kHelp
+    | GameMode::kElevator | GameMode::kViewerHold;
 
 // ─── Combat outlines on the wire viewer (COMBAT_CLIENT_DESIGN #8) ────────────
 // Vanilla draws colored critter outlines in combat (red=hostile / green=friendly by
@@ -595,7 +601,28 @@ public:
     // (onBlobEnd deferred it). The main loop applies it via applyDeferredBlob once no modal
     // is up, so mapLoad never frees gDude under the modal's static pointers.
     bool blobDeferred() const { return _blobDeferred; }
-    void applyDeferredBlob() { applyBlob(); }
+    void applyDeferredBlob() { applyBlobOrFail(); }
+
+    bool moviePending() const { return _moviePending; }
+    bool takeMovie(int* movie, int* flags)
+    {
+        if (!_moviePending) {
+            return false;
+        }
+        _moviePending = false;
+        *movie = _movieId;
+        *flags = _movieFlags;
+        return true;
+    }
+    // The server is another release: stop reading, its world may not load here.
+    bool otherRelease() const { return _otherRelease; }
+    const std::string& serverRelease() const { return _serverRelease; }
+    // The same for a server whose game files are not ours.
+    bool otherData() const { return _otherData; }
+    // Different, but close enough to play: the player is only told.
+    bool otherFiles() const { return _otherFiles; }
+    const std::string& serverDataName() const { return _serverDataName; }
+    bool loadFailed() const { return _loadFailed; }
 
     // This viewer's sessionId, handed over by the frame walker the moment it
     // parses the accept preamble — the one per-client fact in the protocol, and
@@ -613,6 +640,21 @@ public:
     // the server never bound us to a slot — which is what a REFUSED LOGIN looks like from
     // this side, since the wire has no per-session channel to explain a refusal over.
     bool everBoundToSlot() const { return _everBoundToSlot; }
+    bool worldFull() const { return _worldFull; }
+    bool tradeWait() const { return _tradeWait; }
+
+    // Our own character stands in the world. Not while the login is held, and not while a
+    // returning player's body is still parked (tile -1).
+    bool bodyPlaced() const
+    {
+        for (const PlayerRosterRow& row : gClientRoster) {
+            if (row.sessionId == _mySessionId && _mySessionId != kNoSessionId) {
+                Object* mine = playerActorAt(row.slot);
+                return mine != nullptr && mine->tile != -1;
+            }
+        }
+        return false;
+    }
 
     // In-combat inventory grant (Stage 4). `take` consumes the one-shot latch set
     // by onInventoryGrant; `open` tracks whether the granted screen is currently
@@ -1233,13 +1275,15 @@ public:
         // above all, must not be applied by a connection that is not the viewer: with
         // the viewer flag down the snapshot would be applied at once, rebuilding the
         // local world under the character screen that has not opened yet.
-        if (_queryOnly && type != EVENT_ACCOUNT_STATE) {
+        if (_queryOnly && type != EVENT_ACCOUNT_STATE && type != EVENT_SERVER_INFO) {
             r.skip(r.remaining());
             return;
         }
         if (!_loaded && type != EVENT_SNAPSHOT_BLOB_BEGIN
             && type != EVENT_SNAPSHOT_BLOB_CHUNK && type != EVENT_SNAPSHOT_BLOB_END
-            && type != EVENT_CONSOLE && type != EVENT_ACCOUNT_STATE) {
+            && type != EVENT_CONSOLE && type != EVENT_ACCOUNT_STATE
+            // Both are sent ahead of the join blob, before there is a world.
+            && type != EVENT_SERVER_INFO && type != EVENT_KILL_COUNTS && type != EVENT_IFACE_TAGS) {
             return;
         }
         // ►► §12.2 FEEDER — the ONE rule: a state event addressing a presentation-
@@ -1296,6 +1340,9 @@ public:
         case EVENT_DIALOG_NODE: onDialogNode(r); break;
         case EVENT_DIALOG_PICK: onDialogPick(r); break;
         case EVENT_FLOOR_LIGHT: onFloorLight(r); break;
+        case EVENT_SERVER_INFO: onServerInfo(r); break;
+        case EVENT_KILL_COUNTS: onKillCounts(r); break;
+        case EVENT_IFACE_TAGS: onIfaceTags(r); break;
         case EVENT_DIALOG_END: onDialogEnd(r); break;
         case EVENT_WORLDMAP_BEGIN: onWorldmapBegin(r); break;
         case EVENT_WORLDMAP_END: onWorldmapEnd(r); break;
@@ -1622,6 +1669,12 @@ private:
 
     void onBlobBegin(Reader& r)
     {
+        if (clientViewerActive() && _serverRelease.empty()) {
+            fprintf(stderr, "client-viewer: the server runs an older co-op than %s. Everyone needs the same one.\n",
+                kCoopRelease);
+            _otherRelease = true;
+        }
+
         // Per-baseline tripwire counts: each blob's SNAPSHOT_OBJECT walk gets a
         // fresh score, so the summary line names THIS baseline's alignment.
         _tripwireOk = 0;
@@ -1662,7 +1715,18 @@ private:
             _blobDeferred = true;
             return;
         }
+        applyBlobOrFail();
+    }
+
+    // A world that will not load leaves nothing to draw, so the game has to end.
+    void applyBlobOrFail()
+    {
+        int before = _loadCount;
         applyBlob();
+        if (_loadCount == before) {
+            fprintf(stderr, "client-viewer: the server's world did not load here\n");
+            _loadFailed = true;
+        }
     }
 
     // The server granted an in-combat inventory screen. It is BROADCAST and
@@ -1825,6 +1889,7 @@ private:
         // roll has nothing to do.
         _dudeHpAuth = gDude->data.critter.hp;
         _dudeHpSeeded = true;
+        applyIfaceTags();
 
         // The inventory screen does NOT read gDude — it operates through its own
         // _inven_dude anchor, set only by _inven_reset_dude(). Every rebaseline
@@ -1873,9 +1938,34 @@ private:
             gDude != nullptr ? gDude->netId : 0);
     }
 
+    // This world's and character's own automap file (automap.cc). Recorded before the
+    // world is replaced, then switched if the new one is another world's.
+    void useWorldAutomap()
+    {
+        if (!clientViewerActive()) {
+            return;
+        }
+        if (_loaded) {
+            automapSaveCurrent();
+        }
+        const char* name = getenv("F2_PLAYER_NAME");
+        if (name == nullptr) {
+            name = "";
+        }
+        char stem[40];
+        snprintf(stem, sizeof(stem), "am%08x%08x_%08x", _worldIdHigh, _worldIdLow,
+            crc32Of(reinterpret_cast<const unsigned char*>(name), static_cast<int>(strlen(name))));
+        automapUseCoopFile(stem);
+    }
+
     void applyBlob()
     {
         _blobDeferred = false;
+        useWorldAutomap();
+        // A baseline can arrive before this client has a world to put them in.
+        if (_haveKillCounts) {
+            killsSetAll(_killCounts, KILL_TYPE_DEFAULT_COUNT);
+        }
         unsigned int expected = _blobMapLen + _blobDudeLen;
         if (_blob.size() != expected) {
             debugPrint("client_net: blob length mismatch got=%zu expected=%u\n", _blob.size(), expected);
@@ -2087,6 +2177,7 @@ private:
 
         _loaded = true;
         _loadCount++;
+        applyIfaceTags();
         _muteOldWorld = false; // the new world is up: its sounds and floats are welcome
         _dudeHpAuth = (gDude != nullptr) ? gDude->data.critter.hp : 0; // per-hit HP baseline
         _dudeHpSeeded = (gDude != nullptr); // shown == auth at (re)baseline; no spurious roll
@@ -4562,7 +4653,8 @@ private:
             _inCombat ? 1 : 0, channel,
             (_inCombat && channel != kMsgChannelRefusal) ? "QUEUED (paced)" : "shown now",
             text.c_str());
-        if (_inCombat && channel != kMsgChannelRefusal) {
+        // Nor is what a player says: they talk to each other, not about the replay.
+        if (_inCombat && channel != kMsgChannelRefusal && channel != kMsgChannelChat) {
             PresEvent e;
             e.kind = PresKind::kConsole;
             e.text = text;
@@ -4577,6 +4669,9 @@ private:
     {
         // The interface bar's message log — "You were hit for N points…".
         displayMonitorAddMessageStyled(const_cast<char*>(text.c_str()), channel);
+        if (channel == kMsgChannelChat) {
+            clientSayHeard(text.c_str());
+        }
         if (getenv("F2_TRACE_EVENTS") != nullptr) {
             fprintf(stderr, "[console] shown: %s\n", text.c_str());
         }
@@ -4821,11 +4916,19 @@ private:
     void onAccountState(Reader& r)
     {
         int sessionId = r.i32();
-        bool known = r.i32() != 0;
+        int state = r.i32();
+        if (!r.overflow() && state == kAccountStateTradeWait) {
+            _tradeWait = !_loaded;
+            return;
+        }
         if (r.overflow() || sessionId != _mySessionId) {
             return;
         }
-        _accountState = known ? kAccountKnown : kAccountNew;
+        if (state == kAccountStateWorldFull) {
+            _worldFull = true; // the login's answer: no character is free
+            return;
+        }
+        _accountState = state != 0 ? kAccountKnown : kAccountNew;
     }
     void onMoviePlay(Reader& r)
     {
@@ -4833,18 +4936,12 @@ private:
         int flags = r.i32();
         if (!clientViewerActive()) return;
 
-        // gameMoviePlay BLOCKS in its own pump until the movie ends or the user
-        // skips it, so nothing of ours runs for its duration — the server is parked
-        // in the movie barrier meanwhile and is not producing world state to miss.
-        //
-        // Marking seen locally too keeps the viewer's own ledger honest for anything
-        // client-side that reads it; the server's copy is the authority and the one
-        // that reaches the save.
-        gameMoviePlay(static_cast<GameMovie>(movie), static_cast<GameMovieFlags>(flags));
-
-        // Release the room. FIRST ACK WINS by design (game_movie.h): whoever gets
-        // here first — finished or skipped — ends it for everybody.
-        clientViewerMovieAck();
+        // LATCH, DO NOT PLAY: this is inside pump(), and the movie's loop could not
+        // service the wire from here, so another player's skip never reached it.
+        // clientViewerPlayPendingMovie plays it.
+        _moviePending = true;
+        _movieId = movie;
+        _movieFlags = flags;
     }
 
     // Another viewer skipped/finished, so the server freed the movie barrier and told
@@ -4855,10 +4952,13 @@ private:
     // inputGetInput pump the movie loop spins on. [[movie-playback-coop]]
     void onMovieStop(Reader& r)
     {
-        if (!clientViewerActive() || !gameMovieIsPlaying()) {
+        if (!clientViewerActive()) {
             return;
         }
-        _movieStop();
+        _moviePending = false; // skipped before we got to it
+        if (gameMovieIsPlaying()) {
+            _movieStop();
+        }
     }
 
     // Co-op WORLD-STATE (baseline): the movie SEEN ledger. A viewer that joined
@@ -5353,6 +5453,93 @@ private:
             optionReactions, speakerIsPartyMember);
     }
 
+    void onServerInfo(Reader& r)
+    {
+        std::string release = r.str();
+        unsigned int high = static_cast<unsigned int>(r.i32());
+        unsigned int low = static_cast<unsigned int>(r.i32());
+        // The account question is asked before the viewer is up, and wants this too.
+        if (r.overflow() || (!clientViewerActive() && !_queryOnly)) return;
+        _serverRelease = release;
+        if (release != kCoopRelease) {
+            fprintf(stderr, "client-viewer: the server runs co-op %s, this game is %s. Everyone needs the same one.\n",
+                release.c_str(), kCoopRelease);
+            _otherRelease = true;
+        } else if (r.remaining() >= 4) {
+            unsigned int theirs = static_cast<unsigned int>(r.i32());
+            std::string name = r.str();
+            // 0: the host takes any game. Only another game is turned away; other
+            // versions and files of the same one get in and are told.
+            if (!r.overflow() && theirs != 0
+                && (theirs != coopDataFingerprint() || !coopDataSameGame(name.c_str()))) {
+                fprintf(stderr, "client-viewer: the game files differ from the host's (host: %s %08X, here: %s %08X)\n",
+                    name.c_str(), theirs, coopDataName(), coopDataFingerprint());
+                _serverDataName = name;
+                if (!coopDataSameGame(name.c_str()) && getenv("F2_ANY_GAME_DATA") == nullptr) {
+                    _otherData = true;
+                } else {
+                    _otherFiles = true;
+                }
+            }
+        }
+        if (_queryOnly) return;
+        _worldIdHigh = high;
+        _worldIdLow = low;
+    }
+
+    void onIfaceTags(Reader& r)
+    {
+        int count = r.u8();
+        unsigned int tags[kCoopTagSlots] = {};
+        for (int i = 0; i < count; i++) {
+            unsigned int value = static_cast<unsigned int>(r.i32());
+            if (i < kCoopTagSlots) {
+                tags[i] = value;
+            }
+        }
+        if (r.overflow() || !clientViewerActive()) return;
+        memcpy(gCoopIfaceTags, tags, sizeof(tags));
+        if (_loaded) {
+            applyIfaceTags();
+        }
+    }
+
+    // Draw this player's script boxes (tags 0 to 4 are the game's own).
+    void applyIfaceTags()
+    {
+        int slot = playerActorSlotOf(gDude);
+        if (slot < 0 || slot >= kCoopTagSlots) return;
+        if (getenv("F2_TRACE_EVENTS") != nullptr) {
+            fprintf(stderr, "[tags] slot=%d tags=%08X addicted=%d\n", slot, gCoopIfaceTags[slot],
+                dudeHasState(DUDE_STATE_ADDICTED) ? 1 : 0);
+        }
+        for (int tag = DUDE_STATE_COUNT; tag < 32; tag++) {
+            if ((gCoopIfaceTags[slot] & (1u << tag)) != 0) {
+                interfaceTagShow(tag);
+            } else {
+                interfaceTagHide(tag);
+            }
+        }
+    }
+
+    void onKillCounts(Reader& r)
+    {
+        int count = r.u16();
+        int counts[KILL_TYPE_DEFAULT_COUNT] = {};
+        for (int i = 0; i < count; i++) {
+            int value = r.i32();
+            if (i < KILL_TYPE_DEFAULT_COUNT) {
+                counts[i] = value;
+            }
+        }
+        if (r.overflow() || !clientViewerActive()) return;
+        for (int i = 0; i < KILL_TYPE_DEFAULT_COUNT; i++) {
+            _killCounts[i] = counts[i];
+        }
+        _haveKillCounts = true;
+        killsSetAll(_killCounts, KILL_TYPE_DEFAULT_COUNT);
+    }
+
     void onFloorLight(Reader& r)
     {
         int levels[ELEVATION_COUNT];
@@ -5615,6 +5802,8 @@ private:
     bool _wipePending = false; // EVENT_PARTY_WIPE, consumed by the main loop
     int _endgameParts = 0; // EVENT_ENDGAME, consumed by the main loop
     int _accountState = kAccountUnanswered; // EVENT_ACCOUNT_STATE, read by the pre-join query
+    bool _worldFull = false;
+    bool _tradeWait = false;
     bool _holdForLoad = false; // worldmap ended with a map load pending: hold on black (bugs/021)
     bool _muteOldWorld = false; // drop sfx/floats of the map we left until the new one is applied
     bool _queryOnly = false; // decode only EVENT_ACCOUNT_STATE (the pre-join query connection)
@@ -5630,6 +5819,19 @@ private:
     int _lootGrantNetId = 0;
     bool _automapPending = false;
     bool _automapUsingScanner = false;
+    bool _moviePending = false;
+    int _movieId = 0;
+    int _movieFlags = 0;
+    std::string _serverRelease;
+    bool _otherRelease = false;
+    bool _otherData = false;
+    bool _otherFiles = false;
+    std::string _serverDataName;
+    bool _loadFailed = false;
+    int _killCounts[KILL_TYPE_DEFAULT_COUNT] = {};
+    bool _haveKillCounts = false;
+    unsigned int _worldIdHigh = 0;
+    unsigned int _worldIdLow = 0;
     int _elevatorType = -1;
     int _elevatorStartLevel = 0;
     bool _combatModalOpen = false; // that granted screen is up right now
@@ -5713,6 +5915,7 @@ public:
             }
             unsigned short version = (unsigned short)(_buf[_pos + 4] | (_buf[_pos + 5] << 8));
             if (version != kWireVersion) {
+                _otherWire = true;
                 // No compat shim by design: server and viewer ship together, so
                 // a mismatch is a build/deploy mistake and must fail loudly
                 // rather than misparse every frame after this point.
@@ -5783,6 +5986,9 @@ public:
                 }
                 Reader ev(frame.here(), len);
                 _decoder.event(type, ev, entryBase + e);
+                if (_decoder.otherRelease() || _decoder.otherData() || _decoder.loadFailed()) {
+                    return false;
+                }
                 frame.skip(len); // advance past the event regardless of what ev read
             }
 
@@ -5807,6 +6013,9 @@ public:
     void hudPump() { _decoder.screenPump(); }
     void recomputeCombatOutlines() { _decoder.recomputeCombatOutlines(); }
     bool everBoundToSlot() const { return _decoder.everBoundToSlot(); }
+    bool worldFull() const { return _decoder.worldFull(); }
+    bool tradeWait() const { return _decoder.tradeWait(); }
+    bool bodyPlaced() const { return _decoder.bodyPlaced(); }
     bool combatPresentationBusy() const { return _decoder.combatPresentationBusy(); }
     bool blobDeferred() const { return _decoder.blobDeferred(); }
     void applyDeferredBlob() { _decoder.applyDeferredBlob(); }
@@ -5848,6 +6057,18 @@ private:
     bool _magicDone = false;
     // This viewer's session, learned from the accept preamble. 0 = a file
     // stream (no session) or nothing read yet.
+public:
+    bool otherRelease() const { return _otherWire || _decoder.otherRelease(); }
+    std::string serverRelease() const { return _decoder.serverRelease(); }
+    bool otherData() const { return _decoder.otherData(); }
+    bool otherFiles() const { return _decoder.otherFiles(); }
+    std::string serverDataName() const { return _decoder.serverDataName(); }
+    bool loadFailed() const { return _decoder.loadFailed(); }
+    bool moviePending() const { return _decoder.moviePending(); }
+    bool takeMovie(int* movie, int* flags) { return _decoder.takeMovie(movie, flags); }
+
+private:
+    bool _otherWire = false;
     int _mySessionId = kNoSessionId;
     unsigned int _expectSeq = 0;
     bool _seqSeeded = false;
@@ -5982,6 +6203,9 @@ bool ClientConnection::pump()
     if (!netSocketValid(_impl->fd) || _impl->stream == nullptr) {
         return false;
     }
+    if (_impl->stream->loadFailed()) {
+        return false; // a deferred baseline that did not load
+    }
     _impl->stream->musicWatchdog();
     unsigned char buf[8192];
     // Bound the bytes ingested per pump so a peer that streams as fast as the socket
@@ -6069,6 +6293,61 @@ bool ClientConnection::inCombat() const
 bool ClientConnection::myTurn() const
 {
     return _impl->stream != nullptr && _impl->stream->myTurn();
+}
+
+bool ClientConnection::otherRelease() const
+{
+    return _impl->stream != nullptr && _impl->stream->otherRelease();
+}
+
+std::string ClientConnection::serverRelease() const
+{
+    return _impl->stream != nullptr ? _impl->stream->serverRelease() : std::string();
+}
+
+bool ClientConnection::otherData() const
+{
+    return _impl->stream != nullptr && _impl->stream->otherData();
+}
+
+bool ClientConnection::otherFiles() const
+{
+    return _impl->stream != nullptr && _impl->stream->otherFiles();
+}
+
+std::string ClientConnection::serverDataName() const
+{
+    return _impl->stream != nullptr ? _impl->stream->serverDataName() : std::string();
+}
+
+bool ClientConnection::loadFailed() const
+{
+    return _impl->stream != nullptr && _impl->stream->loadFailed();
+}
+
+bool ClientConnection::moviePending() const
+{
+    return _impl->stream != nullptr && _impl->stream->moviePending();
+}
+
+bool ClientConnection::takeMovie(int* movie, int* flags)
+{
+    return _impl->stream != nullptr && _impl->stream->takeMovie(movie, flags);
+}
+
+bool ClientConnection::worldFull() const
+{
+    return _impl->stream != nullptr && _impl->stream->worldFull();
+}
+
+bool ClientConnection::tradeWait() const
+{
+    return _impl->stream != nullptr && _impl->stream->tradeWait();
+}
+
+bool ClientConnection::bodyPlaced() const
+{
+    return _impl->stream != nullptr && _impl->stream->bodyPlaced();
 }
 
 bool ClientConnection::everBoundToSlot() const
@@ -6292,9 +6571,17 @@ static void showPendingEncounterPrompt()
     unsigned int openedAt = getTicks();
     fprintf(stderr, "[wmenc] prompt box OPEN: \"%s\"\n", title.c_str());
     dialogBoxTraceNext("wmenc");
-    int rc = showDialogBox(title.c_str(), &bodyPtr, 1, 169, 116,
-        _colorTable[32328], nullptr, _colorTable[32328],
-        DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons);
+    int rc;
+    {
+        // Over the plain map nothing would service the wire, and the other player's
+        // answer could not close the box.
+        ScopedGameMode gm((GameMode::getCurrentGameMode() & kViewerModalMask) == 0
+                ? GameMode::kViewerHold
+                : GameMode::kNone);
+        rc = showDialogBox(title.c_str(), &bodyPtr, 1, 169, 116,
+            _colorTable[32328], nullptr, _colorTable[32328],
+            DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons);
+    }
     fprintf(stderr, "[wmenc] prompt box CLOSED after %ums: rc=%d -> %s\n",
         getTicksSince(openedAt), rc, rc != 0 ? "encaccept" : "encdecline");
     gEncounterPromptActive = false;
@@ -6367,7 +6654,7 @@ static void showPendingYesNoPrompt()
 // them. A fight that STARTS while one is open still closes it; one opened DURING the
 // fight stays until the player closes it (bugs/035).
 static const int kViewerFreeInCombatMask = GameMode::kEditor | GameMode::kPreferences
-    | GameMode::kSkilldex | GameMode::kHelp | GameMode::kOptions;
+    | GameMode::kSkilldex | GameMode::kHelp | GameMode::kOptions | GameMode::kElevator;
 
 // Whether the ticker's last call saw the viewer in combat, and whether the fight began
 // while the screen that is open now was already up. Both are updated at the top of
@@ -6424,11 +6711,38 @@ static void viewerServiceTicker()
     // test. showPendingEncounterPrompt guards its own re-entry.
     showPendingEncounterPrompt();
     showPendingYesNoPrompt(); // same placement, same reason (trade invitation / accept)
+    clientSayRender(); // what is said, and the box, also over a screen
     if ((GameMode::getCurrentGameMode() & kViewerModalMask) == 0) {
         return; // not in a modal — the main loop pumps the wire itself
     }
     if (!gViewerConn->pump()) {
+        if ((GameMode::getCurrentGameMode() & GameMode::kWorldmap) != 0 && gWorldmapStreaming) {
+            // ESC only asks the server on this screen (see blobDeferred below), and there is
+            // none any more. A box that is open over it still gets its ESC, the next time.
+            gWorldmapStreaming = false;
+            return;
+        }
+        if (clientBarterActive() || clientStealActive()) {
+            // The same for a barter, a player trade and the steal screen: they close when the
+            // server says so, and Esc only asks it.
+            clientBarterOnEnd();
+            clientStealOnEnd();
+            return;
+        }
         viewerForceCloseScreen("ticker: pump() failed / server gone"); // main loop handles it
+        return;
+    }
+    const int screen = GameMode::getCurrentGameMode() & kViewerModalMask;
+    if ((screen & GameMode::kViewerHold) != 0) {
+        return; // a movie, or a box over the plain map: only the wire needs service
+    }
+    if (gViewerConn->moviePending()
+        && (screen & ~(GameMode::kWorldmap | GameMode::kDialog)) != 0) {
+        viewerForceCloseScreen("ticker: a movie is waiting");
+        return;
+    }
+    if ((screen & GameMode::kElevator) != 0 && gDude != nullptr && critterIsDead(gDude)) {
+        viewerForceCloseScreen("ticker: died in the elevator panel");
         return;
     }
     if (gViewerConn->blobDeferred()) {
@@ -6582,7 +6896,7 @@ static void viewerServiceTicker()
     const int backgroundMovementScreens = GameMode::kInventory | GameMode::kEditor
         | GameMode::kPipboy | GameMode::kAutomap | GameMode::kSkilldex
         | GameMode::kOptions | GameMode::kPreferences | GameMode::kQuitConfirmation
-        | GameMode::kUseOn | GameMode::kLoot | GameMode::kCounter;
+        | GameMode::kUseOn | GameMode::kLoot | GameMode::kCounter | GameMode::kElevator;
     const bool presentBehindScreen = !gViewerConn->inCombat()
         && !clientStealActive()
         && !clientStealEndPending()
@@ -6676,6 +6990,27 @@ void clientViewerMovieAck()
         return;
     }
     gViewerConn->sendLine("movdone");
+}
+
+void clientViewerPlayPendingMovie()
+{
+    int movie;
+    int flags;
+    if (gViewerConn == nullptr || !gViewerConn->takeMovie(&movie, &flags)) {
+        return;
+    }
+    {
+        // gameMoviePlay blocks in its own loop; the mode keeps the wire serviced, so
+        // that another player's skip ends it here too.
+        ScopedGameMode gm(GameMode::kViewerHold);
+        unsigned int started = getTicks();
+        int rc = gameMoviePlay(static_cast<GameMovie>(movie), static_cast<GameMovieFlags>(flags));
+        if (getenv("F2_TRACE_EVENTS") != nullptr) {
+            fprintf(stderr, "[movie] %d rc=%d ran %u ms\n", movie, rc, getTicks() - started);
+        }
+    }
+    // Release the room. FIRST ACK WINS (game_movie.h).
+    clientViewerMovieAck();
 }
 
 void clientViewerEncounterAnswer(bool accept)

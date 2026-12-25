@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -20,6 +21,9 @@ namespace {
 // newline (or one absurd "line") must not grow it without bound (memory DoS).
 // The v1 command vocabulary is tiny "verb arg arg2"; 1 KB is generous.
 constexpr size_t kMaxInbuf = 1024;
+// The most read from one connection in one poll. The rest waits in the socket for the
+// next one, so somebody sending without pause cannot stop the server's beat.
+constexpr size_t kMaxReadPerPoll = 8192;
 
 // Outbound is NON-BLOCKING with a per-client queue (pump). The old path sent
 // with a blocking write bounded by a 5 s timeout, so a client that stopped
@@ -413,7 +417,11 @@ void SocketByteSink::pollInbound(const std::function<void(int sessionId, const c
             if (n > 0) {
                 client.inbuf.append(buf, static_cast<size_t>(n));
                 // A large read may hold several lines; keep draining until the
-                // socket has nothing more pending (would-block below).
+                // socket has nothing more pending (would-block below) or the
+                // per-poll cap is reached.
+                if (client.inbuf.size() >= kMaxReadPerPoll) {
+                    break;
+                }
                 continue;
             }
             if (n == 0) {
@@ -435,9 +443,9 @@ void SocketByteSink::pollInbound(const std::function<void(int sessionId, const c
         // Extract every complete line accumulated so far into a local list; the
         // partial tail stays in inbuf for the next poll. We collect FIRST and
         // dispatch AFTER, so no reference into _clients is held across onLine
-        // (which runs commandDispatch). Contract: onLine must not mutate the
-        // client set — it dispatches a sim command and returns; it never touches
-        // the sink. If that ever changes, this index walk needs revisiting.
+        // (which runs commandDispatch). onLine CAN change the client set: a
+        // duplicate login is kicked from inside it, and anything it sends may drop a
+        // stalled reader. So the client is looked up again by id afterwards.
         std::vector<std::string> lines;
         size_t startPos = 0;
         size_t nl;
@@ -460,18 +468,27 @@ void SocketByteSink::pollInbound(const std::function<void(int sessionId, const c
             closed = true;
         }
 
-        // Capture the identity before dispatch: onLine may not mutate the client
-        // set, but a copy is cheap and keeps no _clients reference live across it.
         int sessionId = client.sessionId;
         for (const std::string& line : lines) {
+            if (!hasSession(sessionId)) {
+                break; // kicked: the rest of what it sent is nobody's
+            }
             onLine(sessionId, line.c_str());
         }
 
-        if (closed) {
-            dropClient(i, "closed/overlong");
-            continue; // do not advance i
+        size_t at = 0;
+        while (at < _clients.size() && _clients[at].sessionId != sessionId) {
+            at++;
         }
-        i++;
+        if (at == _clients.size()) {
+            continue; // already gone; the next client is at i or before it
+        }
+        if (closed) {
+            dropClient(at, "closed/overlong");
+            i = at;
+            continue;
+        }
+        i = at + 1;
     }
 }
 
@@ -609,7 +626,18 @@ bool CommandListener::listen(uint16_t port)
     sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    // It takes orders with no password, so it is this computer only unless the
+    // operator names another address (0.0.0.0 = every one).
+    const char* bindAddress = getenv("F2_SERVER_CMD_ADDR");
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bindAddress != nullptr && bindAddress[0] != '\0') {
+        unsigned long parsed = inet_addr(bindAddress);
+        if (parsed != INADDR_NONE) {
+            addr.sin_addr.s_addr = parsed;
+        } else {
+            fprintf(stderr, "f2_server: F2_SERVER_CMD_ADDR='%s' is not an IPv4 address; using 127.0.0.1\n", bindAddress);
+        }
+    }
     addr.sin_port = htons(port);
 
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
@@ -695,6 +723,9 @@ void CommandListener::pollCommands(const std::function<void(const char* line, co
             long n = netRecvNoWait(client.fd, buf, sizeof(buf));
             if (n > 0) {
                 client.inbuf.append(buf, static_cast<size_t>(n));
+                if (client.inbuf.size() >= kMaxReadPerPoll) {
+                    break;
+                }
                 continue;
             }
             if (n == 0) {

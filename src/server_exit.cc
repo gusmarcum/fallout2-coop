@@ -14,9 +14,11 @@
 #include "obj_types.h"
 #include "object.h" // isExitGridAt
 #include "presenter.h"
+#include "proto_instance.h" // objectUse
 #include "server_control.h" // serverControlSessionForSlot
 #include "server_players.h"
 #include "server_trade.h" // serverTradeInvolves
+#include "tile.h" // tileDistanceBetween
 #include "wire_defs.h" // kNoSessionId
 
 namespace fallout {
@@ -34,6 +36,10 @@ bool gPending = false;
 MapTransition gTransition;
 int gLeaderSlot = -1;
 unsigned int gGeneration = 0;
+bool gFromGrid = false; // an exit grid; otherwise a ladder, stairs, an elevator or the car
+Object* gCar = nullptr; // the trip is the car's
+int gFromTile = 0;
+int gFromElevation = 0;
 int gPromptIds[kMaxSlots]; // 0 = this slot has nothing to answer
 int gNextPromptId = kFirstPromptId;
 Clock::time_point gDeadline;
@@ -101,11 +107,29 @@ void go(const char* why)
     Object* leader = playerActorAt(gLeaderSlot);
     fprintf(stderr, "f2_server: exit question: leaving (%s)\n", why);
     reset();
+    if (gCar != nullptr) {
+        // Its script runs only now, so a "no" leaves the story and the car as they were.
+        ServerActorScope scope(leader);
+        objectUse(leader, gCar);
+        return;
+    }
     mapTakeExit(&transition, leader);
 }
 
+// Something else may have taken the car off the map while the question was up.
+bool carStillHere(int elevation)
+{
+    for (Object* obj = objectFindFirstAtElevation(static_cast<MapElevation>(elevation)); obj != nullptr;
+         obj = objectFindNextAtElevation()) {
+        if (obj == gCar) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // mapSetExitGate's callback: true = hold the trip, we will take it ourselves.
-bool holdExit(const MapTransition* transition, Object* actor)
+bool holdExit(const MapTransition* transition, Object* actor, Object* car)
 {
     const int leader = playerActorSlotOf(actor);
     if (leader < 0 || leader >= kMaxSlots || isInCombat()) {
@@ -120,7 +144,7 @@ bool holdExit(const MapTransition* transition, Object* actor)
 
     if (gPending) {
         // Walking onto the same exit is as good as pressing Yes.
-        if (leader != gLeaderSlot && transition->map == gTransition.map && gPromptIds[leader] != 0) {
+        if (leader != gLeaderSlot && transition->map == gTransition.map && car == gCar && gPromptIds[leader] != 0) {
             serverExitAnswer(actor, gPromptIds[leader], true);
         }
         return true;
@@ -141,6 +165,10 @@ bool holdExit(const MapTransition* transition, Object* actor)
     gTransition = *transition;
     gLeaderSlot = leader;
     gGeneration = mapGetLoadGeneration();
+    gCar = car;
+    gFromGrid = car == nullptr && isExitGridAt(actor->tile, actor->elevation);
+    gFromTile = actor->tile;
+    gFromElevation = actor->elevation;
     gDeadline = Clock::now() + std::chrono::seconds(kAnswerSeconds);
 
     char name[64];
@@ -222,8 +250,11 @@ void serverExitTick()
     } else if (gameDialogServerNodeActive()
         || GameMode::isInGameMode(GameMode::kDialog | GameMode::kBarter | GameMode::kWorldmap)) {
         why = "something else took the screen";
-    } else if (!isExitGridAt(leader->tile, leader->elevation)) {
+    } else if (gFromGrid ? !isExitGridAt(leader->tile, leader->elevation)
+                         : leader->elevation != gFromElevation || tileDistanceBetween(leader->tile, gFromTile) > 3) {
         why = "the player walked away from the exit";
+    } else if (gCar != nullptr && !carStillHere(gFromElevation)) {
+        why = "the car is gone";
     }
     if (why != nullptr) {
         fprintf(stderr, "f2_server: exit question dropped: %s\n", why);

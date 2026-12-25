@@ -57,6 +57,8 @@ public:
     // interaction fired the script, so their dsay/dend are accepted.
     virtual void dialogDriveBegin() {}
     virtual void dialogDriveEnd() {}
+    // A node of the conversation is about to be streamed.
+    virtual void dialogNodeComing() {}
 
     // SCRIPT_REQUEST_ENDGAME: play the ending slideshow then movie.
     virtual void endgame() {}

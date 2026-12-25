@@ -268,6 +268,11 @@ bool clientDialogActive()
     return gClientDialogActive;
 }
 
+bool clientDialogWatching()
+{
+    return gClientDialogActive && (gDude == nullptr || gDude->netId != gClientDialogDriverNetId);
+}
+
 bool clientDialogHandleKey(int keyCode)
 {
     if (!gClientDialogActive) {

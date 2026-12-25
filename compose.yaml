@@ -19,6 +19,8 @@ services:
       # Container ports stay fixed; the corresponding host ports are configurable below.
       F2_SERVER_NET: "9200"
       F2_SERVER_CMD: "9201"
+      # Listen on every address inside the container; "ports" below limits who reaches it.
+      F2_SERVER_CMD_ADDR: "0.0.0.0"
       F2_SERVER_KEEPALIVE: "1"
       F2_SERVER_PACE_MS: "${F2_SERVER_PACE_MS:-100}"
       F2_AUTOSAVE_SECS: "${F2_AUTOSAVE_SECS:-300}"

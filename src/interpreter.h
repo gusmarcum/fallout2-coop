@@ -249,6 +249,19 @@ int programFindProcedure(Program* prg, const char* name);
 // back exactly as it was. Only instructions that read are let through: anything that would
 // change the world, or a variable of the script, ends it there. True if `wanted` was run.
 bool programPeekProcedure(Program* program, int procedureIndex, int wanted);
+
+// The same kind of run, with the caller deciding instruction by instruction: run it, run it
+// and stop there, do nothing (the caller has taken its arguments), or stop before it.
+enum class ProgramSandboxStep {
+    Run,
+    Last,
+    Skipped,
+    Stop,
+};
+typedef ProgramSandboxStep ProgramSandboxFilter(Program* program, int opcode, void* context);
+// Whether an instruction only moves values about: stack, jumps, calls, arithmetic.
+bool programOpcodeIsPlain(int opcode);
+void programRunSandboxed(Program* program, int procedureIndex, ProgramSandboxFilter* filter, void* context);
 void programExecuteProcedure(Program* program, int procedureIndex);
 void programProcessProcedureEvents(Program* program);
 void programListNodeCreate(Program* program);

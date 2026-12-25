@@ -25,7 +25,7 @@ gamedir, slot, port, cmdport = "D:/Games/F2-Dev", "9", 9500, 9501
 NL = chr(10)
 OBJECT_HIDDEN = 0x1
 env = dict(os.environ)
-env.update({"F2_SERVER_LOAD": slot, "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
+env.update({"F2_SERVER_LOAD": slot, "F2_SERVER_CLAIM_ANY": "1", "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
             "F2_SERVER_PACE_MS": "100", "F2_MOVIES": "0", "F2_AUTOSAVE_SECS": "0",
             "F2_TRACE_EVENTS": "1"})
 logpath = os.path.join(gamedir, "ghosttest-server.log")

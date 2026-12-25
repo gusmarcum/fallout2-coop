@@ -2236,6 +2236,7 @@ static void dialogEmitNode()
         optionReactions[i] = dialogOptionEntries[i].reaction;
     }
 
+    scriptRequestHandler()->dialogNodeComing();
     presenter()->dialogNode(gGameDialogSpeaker, gDude, gGameDialogFidget,
         dialogReplyText, optionPtrs, count,
         gDialogPendingAudio[0] != '\0' ? gDialogPendingAudio : nullptr,

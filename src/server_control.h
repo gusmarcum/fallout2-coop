@@ -144,6 +144,8 @@ void serverControlCancelPendingForCombat();
 // because it is installed into f2_core as the coarse "someone is driving"
 // query; M3 refines the combat barrier to the per-slot form below.
 bool serverControlHasClaimant();
+// Is a new player waiting to be spawned?
+bool serverControlLoginPending();
 
 // -- Per-session actor binding (MP_PROPOSAL.md Ch 6.1) ------------------------
 // Identity chain: sessionId -> registry SLOT -> actor Object*. The slot is the
@@ -198,20 +200,17 @@ void serverControlDropPendingFor(int sessionId);
 // Identity is the registry SLOT, not the session or the netId, for the usual
 // reason: a conversation can outlive neither, but the slot is durable.
 
-// Latch the slot whose TALK asked for the conversation that is about to open.
-// Consumed by the dialog entry point in the same tick (scriptsHandleRequests
-// drains the request the tick it is made), so this is a handoff, not state.
-void serverControlSetPendingDialogRequester(int slot);
-// Has a player asked for the conversation that is about to start?
-bool serverControlDialogRequested();
-
-// Take the latched requester and make it the live conversation's DRIVER, or -1
-// when nobody asked — an NPC-initiated conversation has no initiator, so it stays
-// host-driven exactly as it is today. Returns the driver slot.
-int serverControlBeginDialogDrive();
+// Who that player is, is decided in one place (conversationPlayer,
+// script_request_handler_server.cc). -1: nobody was named, and the host rule applies.
+void serverControlBeginDialogDrive(int slot);
 
 // The conversation is over; nobody drives.
 void serverControlEndDialogDrive();
+
+// Alive, in the game and connected: somebody who can answer a conversation.
+bool serverControlCanAnswer(int slot);
+// The open conversation can no longer be answered (its player died or left). The pumps end it.
+bool serverControlDialogDriverLost();
 
 // True iff a conversation is live AND its driver's session is still bound.
 //

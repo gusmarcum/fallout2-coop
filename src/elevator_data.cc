@@ -12,6 +12,7 @@
 #include "light.h" // _obj_rebuild_all_light — the closing doors change the lighting
 #include "map.h" // gMapHeader / mapSetTransition
 #include "object.h"
+#include "party_member.h" // _partyMemberSyncPosition
 #include "proto_types.h" // PROTO_ID_* — the three elevator-door scenery pids
 #include "proto_instance.h" // objectAttemptPlacement
 #include "server_players.h" // playerActorAt/Count/Online — the party rides together
@@ -481,7 +482,9 @@ void elevatorRideApply(Object* rider, int map, int elevation, int tile)
         transition.elevation = static_cast<MapElevation>(elevation);
         transition.tile = tile;
         transition.rotation = ROTATION_SE;
-        mapSetTransitionForActor(&transition, rider);
+        if (!mapExitGateHolds(&transition, rider)) {
+            mapSetTransitionForActor(&transition, rider);
+        }
         return;
     }
 
@@ -494,11 +497,11 @@ void elevatorRideApply(Object* rider, int map, int elevation, int tile)
     objectSetRotation(rider, ROTATION_SE, nullptr);
     objectAttemptPlacement(rider, tile, static_cast<MapElevation>(elevation), 0);
 
-    // Everyone else who is online and not the rider, onto free tiles beside it. A
-    // radius of 1 lets objectAttemptPlacement itself spread them if the free-tile
-    // search comes up empty; co-locating is better than stranding a player on a
-    // floor the party has left (map.cc's own rule for reattach). Picking the floor
-    // the rider is already on leaves no one behind, so no one else is moved.
+    // Everyone else who is online and not the rider, onto free tiles one can walk to
+    // from it. With none left they share its tile: objectAttemptPlacement would look
+    // farther and put them behind a wall, and co-locating is better than that or than
+    // stranding a player on a floor the party has left (map.cc's own rule for reattach).
+    // Picking the floor the rider is already on leaves no one behind, so no one else is moved.
     for (int slot = 0; changesFloor && slot < playerActorCount(); slot++) {
         Object* actor = playerActorAt(slot);
         if (actor == nullptr || actor == rider || !playerActorOnline(slot)) {
@@ -508,7 +511,13 @@ void elevatorRideApply(Object* rider, int map, int elevation, int tile)
         int freeTile = playerActorFindFreeTileNear(tile, elevation);
         reg_anim_clear(actor);
         objectSetRotation(actor, ROTATION_SE, nullptr);
-        objectAttemptPlacement(actor, freeTile != -1 ? freeTile : tile, static_cast<MapElevation>(elevation), 1);
+        objectSetLocation(actor, freeTile != -1 ? freeTile : tile, static_cast<MapElevation>(elevation), nullptr);
+    }
+
+    // Companions of the other players, and the ones nobody owns: those players were moved
+    // without being "the player", so nobody has brought them along yet.
+    if (changesFloor && playerActorCount() > 1) {
+        _partyMemberSyncPosition();
     }
 
     if (doors != nullptr) {

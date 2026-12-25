@@ -93,7 +93,9 @@ int fileCopyCompressed(const std::string& existingFilePath, const std::string& n
         }
 
         fclose(inStream);
-        gzclose(outStream);
+        if (gzclose(outStream) != Z_OK) {
+            return -1;
+        }
     }
 
     return 0;

@@ -128,6 +128,10 @@ public:
         kHero = 0x40000,
         kDialogReview = 0x80000,
         kCounter = 0x100000,
+        // Co-op viewer only: the elevator panel, and a wait that only needs the wire
+        // serviced (a movie, a box over the plain map).
+        kElevator = 0x200000,
+        kViewerHold = 0x400000,
         kSpecial = 0x80000000,
     };
 

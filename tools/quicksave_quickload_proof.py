@@ -15,7 +15,7 @@ import os, re, socket, subprocess, sys, threading, time
 exe, gamedir, slot, port, cmdport = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 NL = chr(10)
 env = dict(os.environ)
-env.update({"F2_SERVER_LOAD": slot, "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
+env.update({"F2_SERVER_LOAD": slot, "F2_SERVER_CLAIM_ANY": "1", "F2_SERVER_NET": str(port), "F2_SERVER_CMD": str(cmdport),
             "F2_SERVER_PACE_MS": "100", "F2_MOVIES": "0", "F2_AUTOSAVE_SECS": "40",
             "F2_TRACE_EVENTS": "1"})
 logpath = os.path.join(gamedir, "quicktest-server.log")

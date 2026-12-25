@@ -35,12 +35,14 @@
 #include "debug.h" // TEMP DIAGNOSTIC (revert): _debug_register_env
 #include "game.h"
 #include "game_dialog.h" // gameDialogSetServerPump — A2 dialog block-and-pump seam
+#include "map.h" // mapSetBeforeUnloadHook
 #include "inventory.h" // barterSetServerPump — modal block-and-pump seam
 #include "server_players.h" // playerActorOnline — the steal barrier bails when its thief drops
 #include "server_worldmap.h" // worldmapSetServerPump — worldmap block-and-pump seam
 #include "worldmap.h" // worldmapEncounterSetServerPump — random-encounter prompt barrier
 #include "object.h"
 #include "pres_record.h"
+#include "presenter.h"
 #include "presenter_network.h"
 #include "server_admin.h"
 #include "server_anim.h"
@@ -51,12 +53,15 @@
 #include "server_exit.h"
 #include "server_loop.h"
 #include "server_net.h"
+#include "server_trade.h"
 #include "state_dump.h"
 
 int main(int argc, char** argv)
 {
     fallout::serverSetWorldmapBaseline(fallout::worldmapServerEmitBaseline);
     fallout::serverSetWorldmapBeat(fallout::worldmapServerEmitAreasIfChanged);
+    // Goods on a player trade's tables would be freed with the map they lie on.
+    fallout::mapSetBeforeUnloadHook([] { fallout::serverTradeCancel("the map is changing"); });
     using namespace fallout;
 
     // F2_SERVER_MAP=<map.map>: boot the headless simulation core, load the map,
@@ -373,6 +378,7 @@ int main(int argc, char** argv)
             // needs to refuse a duplicate login (server_control.h). netSink outlives the
             // serve loop below, and the lambda is cleared with the process.
             serverControlSetKicker([&netSink](int sid) { return netSink.closeSession(sid); });
+            serverSetRebaselineHold(serverTradeActive);
             haveNet = true;
         }
 
@@ -408,6 +414,11 @@ int main(int argc, char** argv)
             dispatchLine(tick, line);
         };
 
+        // The loops below hold the beat that would send what is queued. Without this, a chat
+        // line or a refusal said during a conversation, a trade, a movie or on the travel
+        // map waited until it was over.
+        auto sendWhileWaiting = []() { presenter()->flushNow(); };
+
         // A2 (dialog streaming, DIALOG_STREAMING_PLAN): install the block-and-pump
         // seam so a live dialog node parks the server tick and services the control
         // channel until the owner's dsay/dend lands (game_dialog.cc _gdProcess).
@@ -438,7 +449,7 @@ int main(int argc, char** argv)
                 // this loop), so "which condition fired" is the whole diagnosis for
                 // the "buttons do nothing / dsay ignored (no active dialog)" class.
                 // Unconditional: these fire at most once per conversation.
-                if (gameTerminalQuitRequested()) {
+                if (gameTerminalQuitRequested() || serverAdminQuitPending()) {
                     fprintf(stderr, "f2_server: [dialog] PUMP BAIL — terminal quit requested\n");
                     return false;
                 }
@@ -476,8 +487,9 @@ int main(int argc, char** argv)
                 // was left — the barrier then spun forever. serverControlDialogDriver
                 // Present() asks the question that actually matters, and answers true
                 // when no conversation is driven, so this stays a NARROWING.
-                if (!((haveNet && serverControlHasClaimant()
-                          && serverControlDialogDriverPresent())
+                if (serverControlDialogDriverLost()
+                    || !((haveNet && serverControlHasClaimant()
+                             && serverControlDialogDriverPresent())
                         || haveCmd)) {
                     fprintf(stderr, "f2_server: [dialog] PUMP BAIL — nobody can answer "
                                     "(claimant gone, no cmd channel)\n");
@@ -486,6 +498,7 @@ int main(int argc, char** argv)
 
                 // Yield so the barrier doesn't busy-spin while the owner reads the
                 // node; PACE if set, else a small fixed nap.
+                sendWhileWaiting();
                 std::this_thread::sleep_for(std::chrono::milliseconds(paceMs > 0 ? paceMs : 10));
                 return true;
             });
@@ -499,7 +512,7 @@ int main(int argc, char** argv)
             // the combat one — combat cannot start while the world is frozen in a
             // trade, and there is no barter analog of "a script started a fight".
             barterSetServerPump([&]() -> bool {
-                if (gameTerminalQuitRequested()) {
+                if (gameTerminalQuitRequested() || serverAdminQuitPending()) {
                     fprintf(stderr, "f2_server: [barter] PUMP BAIL — terminal quit requested\n");
                     return false;
                 }
@@ -522,14 +535,16 @@ int main(int argc, char** argv)
                 // move an item or press Offer. "Anyone is connected" would wedge the
                 // server the moment that one player dropped — the softlock the dialog
                 // barrier already had.
-                if (!((haveNet && serverControlHasClaimant()
-                          && serverControlDialogDriverPresent())
+                if (serverControlDialogDriverLost()
+                    || !((haveNet && serverControlHasClaimant()
+                             && serverControlDialogDriverPresent())
                         || haveCmd)) {
                     fprintf(stderr, "f2_server: [barter] PUMP BAIL — nobody can trade "
                                     "(driver gone, no cmd channel)\n");
                     return false;
                 }
 
+                sendWhileWaiting();
                 std::this_thread::sleep_for(std::chrono::milliseconds(paceMs > 0 ? paceMs : 10));
                 return true;
             });
@@ -544,7 +559,7 @@ int main(int argc, char** argv)
         // `if (haveNet && count == 0)` test would NOT have covered, and which would
         // then have hung forever on the first script-triggered movie.
         gameMovieSetServerPump([&]() -> bool {
-            if (gameTerminalQuitRequested()) {
+            if (gameTerminalQuitRequested() || serverAdminQuitPending()) {
                 return false;
             }
             if (!haveNet || netSink.clientCount() == 0) {
@@ -562,6 +577,7 @@ int main(int argc, char** argv)
                 cmdListener.pollCommands([&](const char* line, const CommandListener::ReplyFn& reply) { dispatchControlLine(0, line, reply); });
             }
 
+            sendWhileWaiting();
             std::this_thread::sleep_for(std::chrono::milliseconds(paceMs > 0 ? paceMs : 10));
             return true;
         });
@@ -579,7 +595,7 @@ int main(int argc, char** argv)
         if (serverFeatureEnabled("F2_WORLDMAP_STREAM")) {
             fprintf(stderr, "f2_server: F2_WORLDMAP_STREAM set — worldmap block-and-pump ACTIVE\n");
             worldmapSetServerPump([&]() -> bool {
-                if (gameTerminalQuitRequested()) {
+                if (gameTerminalQuitRequested() || serverAdminQuitPending()) {
                     fprintf(stderr, "f2_server: wm-pump bail: terminal quit\n");
                     return false;
                 }
@@ -630,6 +646,7 @@ int main(int argc, char** argv)
                         haveNet, serverControlHasClaimant() ? 1 : 0, haveCmd ? 1 : 0);
                     return false;
                 }
+                sendWhileWaiting();
                 std::this_thread::sleep_for(std::chrono::milliseconds(paceMs > 0 ? paceMs : 10));
                 return true;
             });
@@ -642,7 +659,7 @@ int main(int argc, char** argv)
         // the worldmap pump it does NOT gate on claimant (first-answer-wins, any viewer)
         // or combat (an encounter prompt is out of combat).
         worldmapEncounterSetServerPump([&]() -> bool {
-            if (gameTerminalQuitRequested()) {
+            if (gameTerminalQuitRequested() || serverAdminQuitPending()) {
                 return false;
             }
             if (haveNet && netSink.clientCount() == 0) {
@@ -657,6 +674,7 @@ int main(int argc, char** argv)
             if (haveCmd) {
                 cmdListener.pollCommands([&](const char* line, const CommandListener::ReplyFn& reply) { dispatchControlLine(0, line, reply); });
             }
+            sendWhileWaiting();
             std::this_thread::sleep_for(std::chrono::milliseconds(paceMs > 0 ? paceMs : 10));
             return true;
         });

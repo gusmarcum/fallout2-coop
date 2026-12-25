@@ -1,3 +1,5 @@
+#include "wire_defs.h"
+#include "coop_data.h"
 #include "server_loop.h"
 
 #include <climits> // INT_MAX — an absent damage cap, see the CombatStartData note below
@@ -295,6 +297,32 @@ static unsigned int joinBlobCrc32(const unsigned char* data, int length)
     return ~crc;
 }
 
+// The party's kills by creature type. No object or sheet carries them, so they are
+// said outright: with every baseline, and again when one changes.
+static void ifaceTagsEmit(bool always)
+{
+    static unsigned int sent[kCoopTagSlots];
+    if (always || memcmp(sent, gCoopIfaceTags, sizeof(sent)) != 0) {
+        memcpy(sent, gCoopIfaceTags, sizeof(sent));
+        presenter()->ifaceTags(gCoopIfaceTags, kCoopTagSlots);
+    }
+}
+
+static void killCountsEmit(bool always)
+{
+    static int sent[KILL_TYPE_DEFAULT_COUNT];
+    int counts[KILL_TYPE_DEFAULT_COUNT];
+    bool changed = always;
+    for (int type = 0; type < KILL_TYPE_DEFAULT_COUNT; type++) {
+        counts[type] = killsGetByType(static_cast<KillType>(type));
+        changed = changed || counts[type] != sent[type];
+    }
+    if (changed) {
+        memcpy(sent, counts, sizeof(sent));
+        presenter()->killCounts(counts, KILL_TYPE_DEFAULT_COUNT);
+    }
+}
+
 // STEP-4 join blob (CLIENT_JOIN_DESIGN.md §B/§2): serialize the live map+dude via
 // the save pipeline and stream it (BLOB_BEGIN/CHUNK/END) so a joining viewer loads
 // it and becomes fully present. Skipped entirely unless the presenter wants it
@@ -344,10 +372,22 @@ static void serverEmitJoinBlob()
 
     // dudeBlobLen is the whole post-map APPENDIX (dude + any extra actors); the
     // sections self-delimit, and actorCount tells the viewer how many to read.
+    unsigned int worldIdHigh;
+    unsigned int worldIdLow;
+    coopWorldId(&worldIdHigh, &worldIdLow);
+    const char* release = getenv("F2_SERVER_RELEASE"); // tests pretend to be another release
+    const char* game = getenv("F2_SERVER_GAME_NAME"); // tests pretend to run another game
+    unsigned int gameData = getenv("F2_ANY_GAME_DATA") != nullptr ? 0 : coopDataFingerprint() + (game != nullptr ? 1 : 0);
+    presenter()->serverInfo(release != nullptr ? release : kCoopRelease, worldIdHigh, worldIdLow,
+        gameData, game != nullptr ? game : coopDataName());
+    killCountsEmit(true);
+    ifaceTagsEmit(true);
+
     presenter()->snapshotBlobBegin(mapGetCurrentMap(), gElevation,
         gDude != nullptr ? gDude->netId : 0, gameTimeGetTime(),
         mapSaveVersion, mapBodyLen, totalLen - mapBodyLen,
-        joinBlobCrc32(blob.data(), totalLen), playerActorCount());
+        joinBlobCrc32(blob.data(), totalLen) ^ (getenv("F2_SERVER_BAD_WORLD") != nullptr ? 1u : 0u), // test hook
+        playerActorCount());
 
     const int kChunk = 32768; // within the u16 event-len ceiling (0xFFFB)
     for (int off = 0; off < totalLen; off += kChunk) {
@@ -546,10 +586,18 @@ static void serverEmitBaselineIfMapChanged()
 // every client's map, so a "targeted" blob is impossible without netIds on the
 // wire (rejected sidecar) — existing viewers pay a world-reload hitch per join.
 static bool gRebaselineRequested = false;
+static bool gTradeHoldSaid = false;
+static bool (*gRebaselineHold)() = nullptr; // f2_server: two players are trading
+
+void serverSetRebaselineHold(bool (*hold)())
+{
+    gRebaselineHold = hold;
+}
 
 void serverRequestRebaseline()
 {
     gRebaselineRequested = true;
+    gTradeHoldSaid = false;
 }
 
 // A rebaseline re-seeds every client's world from the join blob, but the blob
@@ -774,6 +822,8 @@ void serverTick(int tick, const std::function<void(int)>& intentsDrain, bool adv
     // gvars before, so every client froze its pipboy/character-screen state at its
     // baseline. See object_delta.h.
     gvarDeltaScan();
+    killCountsEmit(false);
+    ifaceTagsEmit(false);
 
     // Ship any per-actor sheet rows that changed this beat (chem stat mods, etc.).
     // Same discipline as objectDeltaScan: no-op off a network presenter, so
@@ -798,7 +848,14 @@ void serverTick(int tick, const std::function<void(int)>& intentsDrain, bool adv
     // broadcast blob + baseline. Skipped when a map-change baseline just went out:
     // that one already carried a fresh walk to everyone this beat.
     bool rebaselined = baselineEmitted;
-    if (gRebaselineRequested) {
+    // Not while two players trade: a new world closes their screens. Whoever is waiting for
+    // one (the only game with no world yet) is told why.
+    if (gRebaselineRequested && gRebaselineHold != nullptr && gRebaselineHold()) {
+        if (!gTradeHoldSaid) {
+            gTradeHoldSaid = true;
+            presenter()->accountState(0, kAccountStateTradeWait);
+        }
+    } else if (gRebaselineRequested) {
         gRebaselineRequested = false;
         if (!baselineEmitted) {
             objectDeltaReset();

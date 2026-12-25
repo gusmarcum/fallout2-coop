@@ -326,7 +326,21 @@ void displayMonitorAddMessageStyled(const char* str, int channel)
         }
     }
 
-    std::string mutableMessage(str);
+    // The wrap below only breaks at spaces and drops the rest of a word wider than the
+    // log, so such a word (a long chat line without spaces) is broken up first.
+    std::string mutableMessage;
+    size_t wordStart = 0;
+    for (const char* p = str; *p != '\0'; p++) {
+        if (*p != ' ' && mutableMessage.size() > wordStart
+            && fontGetStringWidth((mutableMessage.substr(wordStart) + *p).c_str()) > DISPLAY_MONITOR_WIDTH - _max_disp - knobWidth) {
+            mutableMessage += ' ';
+            wordStart = mutableMessage.size();
+        }
+        mutableMessage += *p;
+        if (*p == ' ') {
+            wordStart = mutableMessage.size();
+        }
+    }
     char* mutableStr = mutableMessage.data();
 
     // TODO: Refactor these two loops.

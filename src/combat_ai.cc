@@ -1475,10 +1475,11 @@ static void _ai_sort_list_weakness(Object** critterList, int length)
 
 // 0x428C3C
 // Everybody on the roster used to be on one floor. With the party on several (combat.h,
-// combatSpansFloors) nobody can hit, follow or flee from somebody on another one.
+// combatSpansFloors) nobody can hit, follow or flee from somebody on another one. Nor
+// from the first player's body while its player is gone.
 static bool aiOnAnotherFloor(Object* a1, Object* a2)
 {
-    return a1 != nullptr && a2 != nullptr && a1->elevation != a2->elevation && combatSpansFloors();
+    return a1 != nullptr && a2 != nullptr && (playerActorAway(a2) || (a1->elevation != a2->elevation && combatSpansFloors()));
 }
 
 static Object* _ai_find_nearest_team(Object* a1, Object* a2, int flags)
@@ -1580,7 +1581,7 @@ static Object* aiHostilePackPrey(Object* critter)
     Object* nearest = nullptr;
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* player = playerActorAt(slot);
-        if (player != nullptr && playerActorOnline(slot) && !critterIsDead(player)
+        if (player != nullptr && playerActorOnline(slot) && !critterIsDead(player) && !playerActorAway(player)
             && player->elevation == critter->elevation
             && (nearest == nullptr || objectGetDistanceBetween(critter, player) < objectGetDistanceBetween(critter, nearest))) {
             nearest = player;
@@ -3485,6 +3486,11 @@ void _combat_ai(Object* a1, Object* a2)
         int currentHitPoints = critterGetStat(a1, STAT_CURRENT_HIT_POINTS);
         const char* name = critterGetName(a1);
         debugPrint("\n%s minHp = %d; curHp = %d", name, minimumHitPoints, currentHitPoints);
+    }
+
+    // The one who started the fight was aimed at a player who is gone since, or never here.
+    if (playerActorAway(a2)) {
+        a2 = nullptr;
     }
 
     CritterCombatData* combatData = &(a1->data.critter.combat);

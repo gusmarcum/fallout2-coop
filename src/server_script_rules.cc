@@ -5,12 +5,16 @@
 
 #include <string.h>
 
+#include <map>
 #include <vector>
 
 #include "combat.h"
 #include "critter.h"
+#include "game.h" // gGameGlobalVars
+#include "server_loop.h" // serverDedicatedActive
 #include "interpreter.h"
 #include "interpreter_extra.h"
+#include "inventory.h"
 #include "item.h"
 #include "map.h"
 #include "msg_channel.h"
@@ -20,6 +24,7 @@
 #include "platform_compat.h"
 #include "presenter.h"
 #include "proto.h"
+#include "queue.h"
 #include "scripts.h"
 #include "server_players.h"
 #include "tile.h"
@@ -31,6 +36,8 @@ namespace fallout {
 // sites in interpreter_extra.cc.)
 #define OPCODE_ADD_OBJ_TO_INVEN 0x80D8 // add_obj_to_inven(owner, item)
 #define OPCODE_ADD_MULT_OBJS_TO_INVEN 0x8116 // add_mult_objs_to_inven(owner, item, count)
+#define OPCODE_SET_GLOBAL_VAR 0x80C6 // set_global_var(var, value)
+#define OPCODE_ATTACK_SETUP 0x8143 // attack_setup(attacker, defender)
 
 // ---------------------------------------------------------------------------
 // RULE: mirror ARMOR granted to a player actor onto every other player actor.
@@ -118,6 +125,9 @@ static void serverMirrorArmorGrant(int opcode, Program* program)
             item->pid, slot, other->netId);
     }
 }
+
+static std::map<int, int> gCompanionOwners; // pid -> slot
+static int gLaddieSlot = -1;
 
 // Is this the program compiled from `name` (lower case, no extension)?
 static bool programIsNamed(Program* program, const char* name)
@@ -267,15 +277,168 @@ static void serverTempleGuardTakesAll(int opcode, Program* program)
 
 #define MATCH_TIMER_START 46 // Stuart's: gear off, gloves on, into the corner
 #define MATCH_TIMER_OVER 34 // Stuart's: the purse, and his talk
+#define MATCH_TIMER_CLEANUP 211 // the announcer's: gloves off, gear back, out of the ring
+
+#define GVAR_MATCH_STATUS static_cast<GameGlobalVar>(510) // fight_status: 0 undecided, above 0 won, below 0 lost
 
 static int gMatchFighterSlot = -1;
 static unsigned int gMatchMap = 0;
 static bool gMatchInRing = false;
+static bool gMatchLeft = false; // the boxer's game is gone, the match is being closed
+static bool gMatchGearTaken = false;
+static bool gMatchCleaned = false;
+static int gMatchListenerSlot = -1; // hears the closing talk instead of a boxer who left
 
 static bool programRunsTheMatch(Program* program)
 {
     return programIsNamed(program, "ncstulit") || programIsNamed(program, "ncanounc")
         || programIsNamed(program, "ncprzftr");
+}
+
+// The Dragon's and Lo Pan's duels in San Francisco, and Merk's fight with Lenny in NCR. The
+// challenger is remembered from the moment their things are put away (or the fight is set up)
+// until the things are back.
+static int gDuelSlot = -1;
+static unsigned int gDuelMap = 0;
+static Object* gDuelBox = nullptr; // holds the things; nullptr once they are given back
+static const char* gDuelScript = nullptr;
+static int gDuelSid = -1; // the master's script
+
+#define DUEL_TIMER_LOST 4 // fcdragon / fclopan: the challenger is beaten
+#define DUEL_BOX_LVAR 16 // fcdragon / fclopan: the box the things are in
+
+static const char* duelScriptName(Program* program)
+{
+    return programIsNamed(program, "fcdragon") ? "fcdragon"
+        : programIsNamed(program, "fclopan")   ? "fclopan"
+        : programIsNamed(program, "scmerk")    ? "scmerk"
+                                               : nullptr;
+}
+
+static bool duelIsLenny()
+{
+    return gDuelScript != nullptr && strcmp(gDuelScript, "scmerk") == 0;
+}
+
+static Object* duelFighter()
+{
+    if (gDuelSlot < 0 || gDuelMap != mapGetLoadGeneration()) {
+        gDuelSlot = -1;
+        return nullptr;
+    }
+    return playerActorAt(gDuelSlot);
+}
+
+static void serverDuelThings(int opcode, Program* program)
+{
+    ProgramValue to;
+    ProgramValue from;
+    const char* script = playerActorCount() < 2 ? nullptr : duelScriptName(program);
+    if (script == nullptr
+        || !programStackPeekValue(program, 0, &to) || to.opcode != VALUE_TYPE_PTR || to.pointerValue == nullptr
+        || !programStackPeekValue(program, 1, &from) || from.opcode != VALUE_TYPE_PTR || from.pointerValue == nullptr) {
+        return;
+    }
+    Object* source = static_cast<Object*>(from.pointerValue);
+    Object* target = static_cast<Object*>(to.pointerValue);
+    if (playerActorIs(source)) {
+        gDuelSlot = playerActorSlotOf(source);
+        gDuelMap = mapGetLoadGeneration();
+        gDuelBox = target;
+        gDuelScript = script;
+        Object* master = scriptGetSelf(program);
+        gDuelSid = master != nullptr ? master->sid : -1;
+        fprintf(stderr, "f2_server: a duel for slot=%d net=%d\n", gDuelSlot, source->netId);
+    } else if (playerActorIs(target) && duelFighter() != nullptr) {
+        gDuelBox = nullptr;
+        if (duelIsLenny()) {
+            fprintf(stderr, "f2_server: the duel of slot=%d gives the things back\n", gDuelSlot);
+            gDuelSlot = -1;
+        }
+    }
+}
+
+// Merk moves the weapons into his box one kind at a time, then sets the fight up.
+static Object* gLennyBox = nullptr;
+static unsigned int gLennyMap = 0;
+
+static void serverLennyThings(int opcode, Program* program)
+{
+    ProgramValue owner;
+    if (playerActorCount() < 2 || !programIsNamed(program, "scmerk")
+        || !programStackPeekValue(program, 2, &owner) || owner.opcode != VALUE_TYPE_PTR || owner.pointerValue == nullptr
+        || playerActorIs(static_cast<Object*>(owner.pointerValue))) {
+        return;
+    }
+    gLennyBox = static_cast<Object*>(owner.pointerValue);
+    gLennyMap = mapGetLoadGeneration();
+}
+
+static void serverLennyBegins(int opcode, Program* program)
+{
+    ProgramValue defender;
+    if (playerActorCount() < 2 || !programIsNamed(program, "scmerk")
+        || !programStackPeekValue(program, 0, &defender) || defender.opcode != VALUE_TYPE_PTR) {
+        return;
+    }
+    Object* fighter = static_cast<Object*>(defender.pointerValue);
+    if (fighter == nullptr || !playerActorIs(fighter)) {
+        return;
+    }
+    gDuelSlot = playerActorSlotOf(fighter);
+    gDuelMap = mapGetLoadGeneration();
+    gDuelBox = gLennyMap == gDuelMap ? gLennyBox : nullptr;
+    gDuelScript = duelScriptName(program);
+    gDuelSid = -1;
+    fprintf(stderr, "f2_server: a duel for slot=%d net=%d\n", gDuelSlot, fighter->netId);
+}
+
+// Merk hides the party's companions for the fight and shows them again in his closing talk.
+static void showCompanions()
+{
+    for (Object* object = objectFindFirst(); object != nullptr; object = objectFindNext()) {
+        if ((object->flags & OBJECT_HIDDEN) != OBJECT_NONE && !playerActorIs(object) && objectIsPartyMember(object)) {
+            objectShow(object, nullptr);
+        }
+    }
+}
+
+// The challenger dies or leaves: their things go back to them now. The script would only do it
+// for somebody who is still standing there, and takes no new things while it has a box.
+static void duelGiveBack(Object* player)
+{
+    Object* fighter = duelFighter();
+    if (fighter == nullptr || player != fighter) {
+        return;
+    }
+    bool lenny = duelIsLenny();
+    if (lenny) {
+        showCompanions();
+    }
+    if (gDuelBox == nullptr) {
+        gDuelSlot = lenny ? -1 : gDuelSlot;
+        return;
+    }
+    scriptMoveInventory(gDuelBox, fighter);
+    // Merk's box is part of the map and serves again.
+    if (!lenny) {
+        objectDestroy(gDuelBox, nullptr);
+    }
+    gDuelBox = nullptr;
+    if (gDuelSid != -1) {
+        ProgramValue none(0);
+        scriptSetLocalVar(gDuelSid, DUEL_BOX_LVAR, none);
+    }
+    fprintf(stderr, "f2_server: the duel of slot=%d gives the things back\n", gDuelSlot);
+    if (lenny) {
+        gDuelSlot = -1;
+    }
+}
+
+// A dead challenger is still the one the master's script means.
+void serverMatchPlayerDied(Object* player)
+{
+    duelGiveBack(player);
 }
 
 static void serverMatchForget()
@@ -285,6 +448,7 @@ static void serverMatchForget()
     }
     gMatchFighterSlot = -1;
     gMatchInRing = false;
+    gMatchLeft = false;
 }
 
 Object* serverMatchFighter()
@@ -302,34 +466,164 @@ Object* serverMatchFighter()
 
 Object* serverMatchFighterFor(Program* program)
 {
+    if (gDuelSlot >= 0 && program != nullptr) {
+        const char* script = duelScriptName(program);
+        if (script != nullptr && script == gDuelScript) {
+            return duelFighter();
+        }
+    }
     return gMatchFighterSlot >= 0 && programRunsTheMatch(program) ? serverMatchFighter() : nullptr;
+}
+
+Object* serverMatchWatched()
+{
+    // Not Merk's fight: Lenny goes for whoever is in the basement, and they must have their turns.
+    Object* fighter = duelFighter();
+    if (fighter == nullptr || duelIsLenny() || gDuelBox == nullptr) {
+        fighter = gMatchFighterSlot >= 0 && gMatchInRing ? serverMatchFighter() : nullptr;
+    }
+    return fighter != nullptr && !critterIsDead(fighter) ? fighter : nullptr;
 }
 
 bool serverMatchSitsOut(Object* actor)
 {
-    if (gMatchFighterSlot < 0 || !gMatchInRing) {
+    Object* fighter = serverMatchWatched();
+    return fighter != nullptr && actor != fighter && playerActorIs(actor);
+}
+
+bool serverMatchMovesAlone(Program* program)
+{
+    // Merk takes the whole party to the basement and back.
+    return !programIsNamed(program, "scmerk") && serverMatchFighterFor(program) != nullptr;
+}
+
+bool serverMatchHoldsThings()
+{
+    Object* fighter = duelFighter();
+    if (fighter != nullptr && (gDuelBox != nullptr || duelIsLenny())) {
+        return true;
+    }
+    fighter = serverMatchFighter();
+    return fighter != nullptr && !critterIsDead(fighter) && (gMatchInRing || (gMatchGearTaken && !gMatchCleaned));
+}
+
+Object* serverLennyTalk(Object* speaker)
+{
+    Object* fighter = duelFighter();
+    Script* script;
+    ProgramValue lennyDead;
+    if (fighter == nullptr || !duelIsLenny() || speaker == nullptr || critterIsDead(fighter)
+        || scriptGetScript(speaker->sid, &script) == -1 || !programIsNamed(script->program, "scmerk")
+        || mapGetGlobalVar(2, lennyDead) != 0 || lennyDead.integerValue != 1) {
+        return nullptr;
+    }
+    return fighter;
+}
+
+bool serverMatchInRing()
+{
+    if (!gMatchInRing) {
         return false;
     }
     Object* fighter = serverMatchFighter();
-    return fighter != nullptr && !critterIsDead(fighter) && actor != fighter && playerActorIs(actor);
+    return fighter != nullptr && !critterIsDead(fighter);
 }
 
 void serverMatchPlayerLeft(Object* player)
 {
+    if (player == duelFighter()) {
+        duelGiveBack(player);
+        gDuelSlot = -1;
+    }
     if (gMatchFighterSlot >= 0 && player == serverMatchFighter()) {
         gMatchInRing = false;
+        gMatchLeft = true;
+        fprintf(stderr, "f2_server: the boxer of slot=%d left, the match is lost\n", gMatchFighterSlot);
     }
+}
+
+bool serverMatchHoldsBody(int slot)
+{
+    return gMatchLeft && slot == gMatchFighterSlot && serverMatchFighter() != nullptr;
+}
+
+// The announcer, whose last step undoes what the start of a match did.
+static Object* serverMatchAnnouncer()
+{
+    Object* announcer = nullptr;
+    for (Object* object = objectFindFirst(); object != nullptr; object = objectFindNext()) {
+        Script* script;
+        if (object->sid != -1 && scriptGetScript(object->sid, &script) != -1
+            && script->program != nullptr && programIsNamed(script->program, "ncanounc")) {
+            announcer = object;
+        }
+    }
+    return announcer;
+}
+
+// Once a beat. A boxer who is gone loses: the round stops, and the script's own cleanup
+// runs at once, instead of the next round's bell against an empty corner.
+void serverMatchCloseLeft(int listenerSlot)
+{
+    Object* fighter = gMatchLeft ? serverMatchFighter() : nullptr;
+    if (fighter == nullptr) {
+        return;
+    }
+    if (isInCombat()) {
+        _game_user_wants_to_quit = GAME_QUIT_REQUEST_END_COMBAT;
+        return;
+    }
+    if (!gMatchGearTaken) {
+        return; // Stuart's starting timer is about to run
+    }
+    Object* announcer = serverMatchAnnouncer();
+    Script* script;
+    if (!gMatchCleaned && announcer != nullptr && scriptGetScript(announcer->sid, &script) != -1) {
+        if (gameGetGlobalVar(GVAR_MATCH_STATUS) == 0) {
+            gameSetGlobalVar(GVAR_MATCH_STATUS, -1);
+        }
+        queueRemoveEventsByType(announcer, EVENT_TYPE_SCRIPT);
+        // He is off the screen during a round, and his script does nothing while he is.
+        objectShow(announcer, nullptr);
+        ServerActorScope scope(fighter);
+        script->fixedParam = MATCH_TIMER_CLEANUP;
+        scriptExecProc(announcer->sid, SCRIPT_PROC_TIMED);
+    }
+    gMatchListenerSlot = listenerSlot;
+    gMatchLeft = false;
 }
 
 void serverMatchTimerRan(Program* program, int param)
 {
-    if (gMatchFighterSlot >= 0 && param == MATCH_TIMER_OVER && programIsNamed(program, "ncstulit")) {
+    // A lost duel ends with no talk.
+    if (gDuelSlot >= 0 && gDuelBox == nullptr && param == DUEL_TIMER_LOST && duelScriptName(program) != nullptr) {
+        gDuelSlot = -1;
+    }
+    if (gMatchFighterSlot < 0) {
+        return;
+    }
+    if (param == MATCH_TIMER_START && programIsNamed(program, "ncstulit")) {
+        gMatchGearTaken = true;
+    }
+    if (param == MATCH_TIMER_CLEANUP && programIsNamed(program, "ncanounc")) {
+        gMatchCleaned = true;
+    }
+    if (param == MATCH_TIMER_OVER && programIsNamed(program, "ncstulit")) {
         gMatchInRing = false;
     }
 }
 
 Object* serverMatchTalk(Object* speaker)
 {
+    // The Dragon's words after a won duel are for the one who fought it.
+    if (gDuelSlot >= 0 && gDuelBox == nullptr && speaker != nullptr) {
+        Script* script;
+        if (scriptGetScript(speaker->sid, &script) != -1 && duelScriptName(script->program) == gDuelScript) {
+            Object* fighter = duelFighter();
+            gDuelSlot = -1;
+            return fighter != nullptr && !critterIsDead(fighter) ? fighter : nullptr;
+        }
+    }
     if (gMatchFighterSlot < 0 || gMatchInRing || speaker == nullptr) {
         return nullptr;
     }
@@ -342,10 +636,15 @@ Object* serverMatchTalk(Object* speaker)
         return nullptr;
     }
     serverMatchForget();
-    if (!critterIsDead(fighter)) {
+    if (gMatchListenerSlot >= 0) {
+        Object* listener = playerActorAt(gMatchListenerSlot);
+        if (listener != nullptr && !critterIsDead(listener)) {
+            return listener;
+        }
+    } else if (!critterIsDead(fighter)) {
         return fighter;
     }
-    // Dead in the ring: somebody has to hear him out, or everybody waits for an answer.
+    // Dead in the ring, or gone: somebody has to hear him out, or everybody waits for an answer.
     for (int slot = 0; slot < playerActorCount(); slot++) {
         Object* other = playerActorAt(slot);
         if (other != nullptr && playerActorOnline(slot) && !critterIsDead(other)) {
@@ -353,6 +652,254 @@ Object* serverMatchTalk(Object* speaker)
         }
     }
     return nullptr;
+}
+
+struct DialogOpener {
+    Object* speaker;
+    int slot;
+};
+// Two ways to ask for a conversation (talk, dialogue_system_enter) can be pending at once.
+static DialogOpener gDialogOpeners[4];
+static int gDialogOpenerNext = 0;
+static Object* gDialogPlayer = nullptr;
+
+void serverDialogNoteOpener(Program* program, Object* speaker, Object* actor)
+{
+    if (actor == nullptr) {
+        actor = playerInteractionActor();
+    }
+    if (actor == nullptr) {
+        actor = serverActorContext();
+    }
+    if (actor == nullptr && program != nullptr) {
+        Script* script;
+        if (scriptGetScript(scriptGetSid(program), &script) != -1) {
+            actor = script->source;
+        }
+    }
+
+    int index = -1;
+    for (int i = 0; i < 4; i++) {
+        if (gDialogOpeners[i].speaker == speaker) {
+            index = i;
+        }
+    }
+    if (index == -1) {
+        index = gDialogOpenerNext;
+        gDialogOpenerNext = (gDialogOpenerNext + 1) % 4;
+    }
+    gDialogOpeners[index].speaker = speaker;
+    gDialogOpeners[index].slot = actor != nullptr && playerActorIs(actor) ? playerActorSlotOf(actor) : -1;
+}
+
+Object* serverDialogTakeOpener(Object* speaker)
+{
+    for (DialogOpener& opener : gDialogOpeners) {
+        if (speaker != nullptr && opener.speaker == speaker) {
+            opener.speaker = nullptr;
+            return opener.slot >= 0 ? playerActorAt(opener.slot) : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+void serverDialogSetPlayer(Object* player)
+{
+    gDialogPlayer = player;
+}
+
+// Scenes run on timers of a few seconds. Anything longer is a heartbeat or a later event,
+// and must not stay with one player; the depth bounds a short one that re-arms for ever.
+#define SCENE_TIMER_MAX_DELAY 100
+#define SCENE_TIMER_MAX_DEPTH 64
+
+struct SceneTimer {
+    int sid;
+    int param;
+    int slot;
+    int depth;
+};
+static std::vector<SceneTimer> gSceneTimers;
+static SceneTimer gRunningSceneTimer = { -1, 0, -1, 0 };
+// The extra player whose borrowed script is running (ServerPlayerScript).
+static Object* gOwnScriptPlayer = nullptr;
+
+void serverSceneTimerArmed(int sid, int param, int delay)
+{
+    for (size_t i = 0; i < gSceneTimers.size(); i++) {
+        if (gSceneTimers[i].sid == sid && gSceneTimers[i].param == param) {
+            gSceneTimers.erase(gSceneTimers.begin() + i);
+            break;
+        }
+    }
+
+    Object* actor = serverActorContext();
+    if (actor == nullptr || delay > SCENE_TIMER_MAX_DELAY || playerActorCount() < 2) {
+        return;
+    }
+
+    if (actor == gDialogPlayer || actor == gOwnScriptPlayer) {
+        gSceneTimers.push_back({ sid, param, playerActorSlotOf(actor), 0 });
+    } else if (gRunningSceneTimer.sid == sid && actor == playerActorAt(gRunningSceneTimer.slot)
+        && gRunningSceneTimer.depth < SCENE_TIMER_MAX_DEPTH) {
+        gSceneTimers.push_back({ sid, param, gRunningSceneTimer.slot, gRunningSceneTimer.depth + 1 });
+    }
+}
+
+Object* serverSceneTimerBegin(int sid, int param)
+{
+    for (size_t i = 0; i < gSceneTimers.size(); i++) {
+        if (gSceneTimers[i].sid == sid && gSceneTimers[i].param == param) {
+            SceneTimer timer = gSceneTimers[i];
+            gSceneTimers.erase(gSceneTimers.begin() + i);
+            Object* actor = playerActorAt(timer.slot);
+            if (actor == nullptr || critterIsDead(actor) || !playerActorOnline(timer.slot)) {
+                return nullptr;
+            }
+            gRunningSceneTimer = timer;
+            return actor;
+        }
+    }
+    return nullptr;
+}
+
+void serverSceneTimerEnd()
+{
+    gRunningSceneTimer = { -1, 0, -1, 0 };
+}
+
+void serverScriptRulesForget()
+{
+    gCompanionOwners.clear();
+    gDuelSlot = -1;
+    gDuelScript = nullptr;
+    gLennyBox = nullptr;
+    gMatchFighterSlot = -1;
+    gLaddieSlot = -1;
+    for (DialogOpener& opener : gDialogOpeners) {
+        opener.speaker = nullptr;
+    }
+    gSceneTimers.clear();
+    serverSceneTimerEnd();
+}
+
+ServerPlayerScript::ServerPlayerScript(Object* player)
+    : _sid(player != nullptr ? player->sid : -1)
+{
+    Object* first = playerActorAt(0);
+    Script* script;
+    if (_sid != -1 || player == nullptr || first == nullptr || player == first || !playerActorIs(player)
+        || scriptGetScript(first->sid, &script) == -1) {
+        return;
+    }
+    _sid = first->sid;
+    _borrowed = true;
+    _owner = script->owner;
+    _source = script->source;
+    script->owner = player;
+    _previous = gOwnScriptPlayer;
+    gOwnScriptPlayer = player;
+}
+
+ServerPlayerScript::~ServerPlayerScript()
+{
+    Script* script;
+    if (!_borrowed) {
+        return;
+    }
+    gOwnScriptPlayer = _previous;
+    if (scriptGetScript(_sid, &script) != -1) {
+        script->owner = _owner;
+        script->source = _source;
+    }
+}
+
+Object* serverPartyCarrier(Program* program, Object* object, ProtoId protoId)
+{
+    constexpr int kGeckPid = 366;
+    if (protoId.pid() != kGeckPid || object == nullptr || !playerActorIs(object)
+        || !programIsNamed(program, "obj_dude") || objectGetCarriedObjectByProtoId(object, protoId) != nullptr) {
+        return object;
+    }
+    // Players only, in the game or not; what a companion carries does not count, as in vanilla.
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* player = playerActorAt(slot);
+        if (player != nullptr && objectGetCarriedObjectByProtoId(player, protoId) != nullptr) {
+            return player;
+        }
+    }
+    return object;
+}
+
+void serverCompanionNoteOwner(Object* companion, Object* player)
+{
+    int slot = playerActorSlotOf(player);
+    if (companion != nullptr && slot >= 0 && playerActorCount() >= 2) {
+        gCompanionOwners[companion->pid] = slot;
+    }
+}
+
+Object* serverCompanionOwner(Program* program, Object* companion)
+{
+    int slot = -1;
+    auto it = gCompanionOwners.find(companion->pid);
+    if (it != gCompanionOwners.end()) {
+        slot = it->second;
+    } else if (programIsNamed(program, "mcladdie")) {
+        slot = gLaddieSlot;
+    }
+    return slot >= 0 && slot < playerActorCount() && playerActorOnline(slot) ? playerActorAt(slot) : nullptr;
+}
+
+static int slaveBuyersCustomerSlot(Program* program)
+{
+    if (playerActorCount() < 2
+        || !(programIsNamed(program, "dcmetzge") || programIsNamed(program, "ncbigjes") || programIsNamed(program, "vcbarkus"))) {
+        return -1;
+    }
+    return playerActorSlotOf(scriptContextDude(program));
+}
+
+static bool belongsToAnother(Object* companion, int customer)
+{
+    int owner = companion != nullptr && customer >= 0 ? partyMemberOwnerSlot(companion) : -1;
+    return owner >= 0 && owner != customer;
+}
+
+bool serverCompanionNotForSale(Program* program, Object* companion)
+{
+    return belongsToAnother(companion, slaveBuyersCustomerSlot(program));
+}
+
+int serverCompanionsNotForSale(Program* program)
+{
+    int customer = slaveBuyersCustomerSlot(program);
+    int count = 0;
+    for (int index = 1; customer >= 0 && index < partyMemberCount(); index++) {
+        // Counted as _getPartyMemberCount does.
+        Object* member = partyMemberAt(index);
+        if (member != nullptr && ProtoId(member).objectType() == OBJ_TYPE_CRITTER && !critterIsDead(member)
+            && (member->flags & OBJECT_HIDDEN) == OBJECT_NONE && belongsToAnother(member, customer)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// Balthas promises the dog in his conversation; the dog joins by itself later.
+#define GVAR_LADDIE_PROMISED 126
+
+static void serverLaddiePromised(int opcode, Program* program)
+{
+    ProgramValue value;
+    ProgramValue var;
+    if (playerActorCount() < 2 || !programIsNamed(program, "mcbaltha")
+        || !programStackPeekValue(program, 0, &value) || value.opcode != VALUE_TYPE_INT || value.integerValue != 1
+        || !programStackPeekValue(program, 1, &var) || var.opcode != VALUE_TYPE_INT
+        || var.integerValue != GVAR_LADDIE_PROMISED) {
+        return;
+    }
+    gLaddieSlot = playerActorSlotOf(scriptContextDude(program));
 }
 
 static void serverMatchBegins(int opcode, Program* program)
@@ -371,6 +918,10 @@ static void serverMatchBegins(int opcode, Program* program)
     gMatchFighterSlot = slot;
     gMatchMap = mapGetLoadGeneration();
     gMatchInRing = true;
+    gMatchLeft = false;
+    gMatchGearTaken = false;
+    gMatchCleaned = false;
+    gMatchListenerSlot = -1;
     fprintf(stderr, "f2_server: a boxing match for slot=%d net=%d\n", slot, fighter->netId);
     for (int index = 0; index < playerActorCount(); index++) {
         Object* other = playerActorAt(index);
@@ -382,8 +933,152 @@ static void serverMatchBegins(int opcode, Program* program)
     }
 }
 
+// ---------------------------------------------------------------------------
+// RULE: WHEN THE OIL RIG BLOWS, THE PARTY DIES.
+//
+// The rig's maps end the game if the party is still there ten minutes after the reactor. A
+// server does not end, so the players die and the party-wipe rules take over.
+// ---------------------------------------------------------------------------
+
+#define OPCODE_METARULE 0x810B // metarule(rule, param)
+#define RULE_SIGNAL_END_GAME 13
+#define GVAR_RIG_COUNTDOWN 498 // game time the reactor went
+#define RIG_COUNTDOWN_TICKS (10 * 60 * 10)
+
+static bool gCountdownWiped = false;
+
+// The six maps' own scripts. The variable's number means something else in another game.
+static bool programIsOnTheRig(Program* program)
+{
+    for (const char* name : { "encdet", "encdock", "encfite", "encgd", "encpres", "encretr", "enctrp" }) {
+        if (programIsNamed(program, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool killTheParty()
+{
+    bool killed = false;
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor != nullptr && playerActorOnline(slot) && !critterIsDead(actor)) {
+            killed = true;
+            critterKill(actor, ANIM_INVALID, true);
+        }
+    }
+    return killed;
+}
+
+static void serverRigBlows(int opcode, Program* program)
+{
+    ProgramValue rule;
+    if (!serverDedicatedActive() || !programIsOnTheRig(program) || !programStackPeekValue(program, 1, &rule) || rule.opcode != VALUE_TYPE_INT
+        || rule.integerValue != RULE_SIGNAL_END_GAME || gGameGlobalVarsLength <= GVAR_RIG_COUNTDOWN
+        || gGameGlobalVars[GVAR_RIG_COUNTDOWN] == 0
+        || gameTimeGetTime() - gGameGlobalVars[GVAR_RIG_COUNTDOWN] < RIG_COUNTDOWN_TICKS) {
+        return;
+    }
+    if (killTheParty()) {
+        gCountdownWiped = true;
+    }
+}
+
+// A save made with the time (almost) gone would blow up again at once, for ever.
+void serverCountdownAfterWipe()
+{
+    const int enough = RIG_COUNTDOWN_TICKS / 2;
+    if (gCountdownWiped && gGameGlobalVarsLength > GVAR_RIG_COUNTDOWN && gGameGlobalVars[GVAR_RIG_COUNTDOWN] != 0
+        && gameTimeGetTime() - gGameGlobalVars[GVAR_RIG_COUNTDOWN] > enough) {
+        gGameGlobalVars[GVAR_RIG_COUNTDOWN] = gameTimeGetTime() - enough;
+        fprintf(stderr, "f2_server: the rig countdown is set back to five minutes\n");
+        presenter()->consoleMessageStyled(0, kMsgChannelSystem, "You have five minutes to get off the rig.");
+    }
+    gCountdownWiped = false;
+}
+
+// ---------------------------------------------------------------------------
+// RULE: WHEN THE STORY IS LOST, THE PARTY DIES.
+//
+// The same for the big mods' game overs. Only the scripts listed here signal the end for a
+// loss. Any other signal is a win or the end of the slides, and the server goes on.
+// ---------------------------------------------------------------------------
+
+struct LosingScript {
+    const char* name;
+    // True where it can come about again by itself after the reload (a date, a countdown,
+    // a fuse), false where a player has to choose it or do it again.
+    bool onItsOwn;
+};
+
+static const LosingScript kLosingScripts[] = {
+    { "gl_pipboytimer", true }, // Et Tu: the water runs out, Vault 13 is overrun
+    { "obj_dude", true }, // Et Tu: the Military Base and Cathedral countdowns
+    { "cavewall", true }, // Et Tu: sealed inside the radscorpion cave
+    { "master", false }, // Et Tu: joining the Master
+    { "lt", false }, // Et Tu: joining the Lieutenant
+    { "ztmap", true }, // Sonora: still there when the place explodes
+    { "mttank", false }, // Sonora: beside the tank when it explodes
+};
+
+// The newest save at the last loss that can come about by itself.
+static long long gLostSave = -1;
+static long long (*gNewestSave)() = nullptr;
+
+void serverScriptRulesSetNewestSave(long long (*newestSave)())
+{
+    gNewestSave = newestSave;
+}
+
+static void serverStoryLost(int opcode, Program* program)
+{
+    ProgramValue rule;
+    if (!serverDedicatedActive() || !programStackPeekValue(program, 1, &rule) || rule.opcode != VALUE_TYPE_INT
+        || rule.integerValue != RULE_SIGNAL_END_GAME || !playerActorAnyAlive()) {
+        return;
+    }
+    const LosingScript* losing = nullptr;
+    for (const LosingScript& candidate : kLosingScripts) {
+        if (programIsNamed(program, candidate.name)) {
+            losing = &candidate;
+        }
+    }
+    // Sonora's map script also signals, from a timer, after the slides of a won game.
+    Script* script;
+    if (losing == nullptr
+        || (programIsNamed(program, "ztmap") && scriptGetScript(scriptGetSid(program), &script) != -1
+            && script->action == SCRIPT_PROC_TIMED)) {
+        return;
+    }
+
+    // The reload would bring the same end again: once is enough, or it never stops.
+    const long long save = gNewestSave != nullptr ? gNewestSave() : -1;
+    if (losing->onItsOwn && save != -1 && save == gLostSave) {
+        fprintf(stderr, "f2_server: the story is lost again from the same save; the party is spared\n");
+        presenter()->consoleMessageStyled(0, kMsgChannelSystem,
+            "The last save leads to the same end again, so the party lives. The host can start an older save with start-server.cmd.");
+        return;
+    }
+    if (!killTheParty()) {
+        return;
+    }
+    if (losing->onItsOwn) {
+        gLostSave = save;
+    }
+    fprintf(stderr, "f2_server: the story is lost (%s): the party dies\n", losing->name);
+    presenter()->consoleMessageStyled(0, kMsgChannelSystem,
+        "The game is lost and the party dies. The host can start an older save with start-server.cmd.");
+}
+
 void serverScriptRulesInstall()
 {
+    interpreterAddOpcodePreHook(OPCODE_METARULE, serverRigBlows);
+    interpreterAddOpcodePreHook(OPCODE_ADD_MULT_OBJS_TO_INVEN, serverLennyThings);
+    interpreterAddOpcodePreHook(OPCODE_ATTACK_SETUP, serverLennyBegins);
+    interpreterAddOpcodePreHook(OPCODE_SET_GLOBAL_VAR, serverLaddiePromised);
+    interpreterAddOpcodePreHook(OPCODE_METARULE, serverStoryLost);
+    interpreterAddOpcodePreHook(OPCODE_MOVE_OBJ_INVEN_TO_OBJ, serverDuelThings);
     interpreterAddOpcodePreHook(OPCODE_ADD_TIMER_EVENT, serverMatchBegins);
     interpreterAddOpcodePreHook(OPCODE_HAS_TRAIT, serverShareGeckoSkinningAsked);
     interpreterAddOpcodePreHook(OPCODE_CRITTER_ADD_TRAIT, serverShareGeckoSkinningLesson);

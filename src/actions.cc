@@ -2500,7 +2500,9 @@ int _report_explosion(Attack* attack, Object* sourceObj)
                 }
             } else {
                 critterSetWhoHitMe(attack->defender, sourceObj);
-                anyDefender = attack->defender;
+                if (!(playerActorIs(attack->defender) && playerActorIs(sourceObj))) {
+                    anyDefender = attack->defender;
+                }
             }
         }
 
@@ -2514,7 +2516,9 @@ int _report_explosion(Attack* attack, Object* sourceObj)
                 } else {
                     critterSetWhoHitMe(critter, sourceObj);
 
-                    if (anyDefender == nullptr) {
+                    // Not another player: a fight opened in their name has them
+                    // attack whoever set the charge on their first turn.
+                    if (anyDefender == nullptr && !(playerActorIs(critter) && playerActorIs(sourceObj))) {
                         anyDefender = critter;
                     }
                 }
