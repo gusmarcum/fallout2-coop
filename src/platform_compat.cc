@@ -52,7 +52,10 @@ static std::unordered_map<std::string, CompatDirectoryCacheEntry> compatDirector
 static std::string compatLowercase(std::string value)
 {
     for (char& ch : value) {
-        ch = static_cast<char>(SDL_tolower(static_cast<unsigned char>(ch)));
+        // As SDL_tolower does; the server is built without SDL.
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
     }
     return value;
 }
