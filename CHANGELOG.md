@@ -148,6 +148,9 @@ Everybody has to update. Saves from 1.4.2 and later load.
 
 ### Fixed: fights
 
+- **Nobody is locked out of the fight with Frank Horrigan.** He shuts and locks his door when he sees the
+  first player, and whoever was still in the hall missed the whole fight. The door now closes behind the
+  whole party.
 - **A hit on a teammate no longer keeps a fight going.** After one player hit another in a fight,
   even with a miss, the fight often could not be ended once the enemies were dead: "Combat cannot
   end with nearby hostile creatures." Two players who fight only each other carry on as before.

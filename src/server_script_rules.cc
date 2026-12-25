@@ -8,6 +8,7 @@
 #include <map>
 #include <vector>
 
+#include "animation.h"
 #include "combat.h"
 #include "critter.h"
 #include "game.h" // gGameGlobalVars
@@ -1071,9 +1072,80 @@ static void serverStoryLost(int opcode, Program* program)
         "The game is lost and the party dies. The host can start an older save with start-server.cmd.");
 }
 
+// ---------------------------------------------------------------------------
+// RULE: NOBODY IS LOCKED OUT OF THE LAST FIGHT (bugs/132).
+// ---------------------------------------------------------------------------
+//
+// Frank Horrigan shuts and locks the door of his room the moment he sees "the player", then he
+// talks and attacks. In the original that is one person, on their way in. With several, whoever
+// had not come through yet stood behind a locked door for the whole fight (no lock is picked in
+// a fight), and when he saw somebody through the open door everybody did, until the reactor
+// went up. So the door closes behind the party: who is still in the hall comes in with them.
+
+#define OPCODE_OBJ_LOCK 0x812E // obj_lock(object)
+
+// The door is the only way between the hall and the room, and it stands in column 80: every hex
+// of the hall lies before it, every hex of the room behind it.
+static constexpr int kLastFightDoorTile = 19280;
+static constexpr int kLastFightInsideTile = 19284;
+
+static bool lastFightTileIsInside(int tile)
+{
+    return tile >= 0 && tile % HEX_GRID_WIDTH > kLastFightDoorTile % HEX_GRID_WIDTH;
+}
+
+// A free hex of the room for `actor`, as close to the door as there is one.
+static int lastFightFreeTile(Object* actor)
+{
+    for (int distance = 0; distance <= 6; distance++) {
+        for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
+            int tile = tileGetTileInDirection(kLastFightInsideTile, static_cast<Rotation>(rotation), distance);
+            if (lastFightTileIsInside(tile) && _obj_blocking_at(actor, tile, actor->elevation) == nullptr
+                && (distance == 0 || _make_path(actor, kLastFightInsideTile, tile, nullptr, 0) != 0)) {
+                return tile;
+            }
+        }
+    }
+    return -1;
+}
+
+static void serverLastFightDoor(int opcode, Program* program)
+{
+    ProgramValue value;
+    if (playerActorCount() < 2 || !programIsNamed(program, "qcfrank")
+        || !programStackPeekValue(program, 0, &value) || value.opcode != VALUE_TYPE_PTR || value.pointerValue == nullptr) {
+        return;
+    }
+    Object* door = static_cast<Object*>(value.pointerValue);
+    if (door->tile != kLastFightDoorTile) {
+        return;
+    }
+    bool moved = false;
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* actor = playerActorAt(slot);
+        if (actor == nullptr || !playerActorOnline(slot) || actor->elevation != door->elevation
+            || lastFightTileIsInside(actor->tile)) {
+            continue;
+        }
+        int tile = lastFightFreeTile(actor);
+        if (tile == -1) {
+            continue;
+        }
+        reg_anim_clear(actor);
+        objectSetLocation(actor, tile, actor->elevation, nullptr);
+        moved = true;
+        fprintf(stderr, "f2_server: Horrigan locks his door, slot=%d net=%d comes in with the party (tile %d)\n", slot, actor->netId, tile);
+        presenter()->consoleMessageStyled(actor->netId, kMsgChannelReward, "The door locks behind you.");
+    }
+    if (moved) {
+        _partyMemberSyncPosition(); // and their companions with them
+    }
+}
+
 void serverScriptRulesInstall()
 {
     interpreterAddOpcodePreHook(OPCODE_METARULE, serverRigBlows);
+    interpreterAddOpcodePreHook(OPCODE_OBJ_LOCK, serverLastFightDoor);
     interpreterAddOpcodePreHook(OPCODE_ADD_MULT_OBJS_TO_INVEN, serverLennyThings);
     interpreterAddOpcodePreHook(OPCODE_ATTACK_SETUP, serverLennyBegins);
     interpreterAddOpcodePreHook(OPCODE_SET_GLOBAL_VAR, serverLaddiePromised);
