@@ -4,6 +4,19 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
+## Unreleased
+
+### Fixed
+
+- **Fallout Et Tu: elevators go where they should.** Every elevator took you to one of Fallout 2's
+  maps, so nobody could reach the water chip or the Overseer. The server now reads the mod's own
+  list ([bugs/139](bugs/139-elevators-of-a-mod-lead-to-fallout-2.md)).
+- **You can talk to people you cannot stand next to**, like Et Tu's Overseer on his chair, or somebody
+  behind a counter. You still walk up first when there is a way
+  ([bugs/140](bugs/140-talk-to-somebody-you-cannot-stand-next-to.md)).
+- **Fallout Et Tu: if one player gives up to a mutant, everybody is taken along.** The others were left
+  behind on another floor ([bugs/141](bugs/141-one-player-gives-up-and-the-others-stay-behind.md)).
+
 ## v2.0.2 (2026-12-25)
 
 Everybody has to update. Saves from 1.4.2 and later load.
