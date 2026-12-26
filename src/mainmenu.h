@@ -17,6 +17,8 @@ enum MainMenuOption : int {
     Exit,
     SelfRun,
     Options,
+    HostGame,
+    JoinGame,
 };
 
 int mainMenuWindowInit();

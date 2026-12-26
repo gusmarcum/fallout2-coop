@@ -363,6 +363,31 @@ int main(int argc, char** argv)
                 return 1;
             }
             fprintf(stderr, "f2_server: listening on :%u — waiting for a client...\n", port);
+            // With an operator's console open, answer it while nobody is here yet: the co-op
+            // menu asks `info` to know that the world is up before it starts the game, and
+            // `quit` has to work on a server nobody ever joined. Only what reads or stops:
+            // the serve loop, which the other verbs count on, is not running.
+            while (haveCmd && netSink.clientCount() == 0 && netSink.acceptPending() == 0) {
+                cmdListener.pollCommands([](const char* line, const CommandListener::ReplyFn& reply) {
+                    char verb[16] = "";
+                    sscanf(line, "%15s", verb);
+                    for (const char* allowed : { "info", "status", "saves", "help", "?", "quit", "shutdown" }) {
+                        if (strcmp(verb, allowed) == 0) {
+                            serverAdminLine(line, reply, true);
+                            return;
+                        }
+                    }
+                    reply("nobody has joined yet: only info, status, saves, help and quit work until then");
+                });
+                if (serverAdminQuitPending()) {
+                    fprintf(stderr, "f2_server: shutdown requested on the command channel\n");
+                    cmdListener.closeAll();
+                    netSink.closeAll();
+                    serverShutdown();
+                    return 0;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
             if (!netSink.acceptClients(1)) {
                 netSink.closeAll();
                 serverShutdown();

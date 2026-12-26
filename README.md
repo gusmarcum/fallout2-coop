@@ -51,19 +51,24 @@ Everybody uses the same version.
 1. **Copy your Fallout 2 folder** to a new place, for example `D:\Games\Fallout2Coop`. The copy
    is your co-op world, and your normal game stays untouched.
 2. **Extract the zip into that copy**, next to `master.dat`.
-3. **Double-click `start-server.cmd`** and press Enter. The first time this starts a new game,
-   and after that it continues your newest save. Leave the window open while you play.
-4. **Double-click `join.cmd`**, type a character name, and leave the address empty.
+3. **Double-click `fallout2-ce.exe`** and pick **Host Game**. Pick New Game, or a save to go on
+   from, and type a character name. The server starts by itself and puts you in the game.
+4. When you quit the game you are back on the server screen. It shows the address to send your
+   friends, who is playing, and buttons to save, load an older save, or stop. Your friends can
+   keep playing while you are out.
 
 ### If you are joining a friend
 
 1. **Copy your own Fallout 2 folder** to a new place and extract the same zip into the copy.
-2. **Double-click `join.cmd`**, type a character name, then type the host's address (their
-   ZeroTier IP, for example).
+2. **Double-click `fallout2-ce.exe`**, pick **Join Game**, type a character name, then type the
+   host's address (their ZeroTier IP, for example).
 
 The first time a name joins, you make a character. After that the same name brings back the same
 character, so use the same one every time. A name can have letters, digits, `-` and `_`, but no
-spaces. `join.cmd` remembers your answers in `join-settings.cmd`. Delete that file to change them.
+spaces. The game remembers your name and the address for the next time.
+
+Screen size, full screen and the port are under **Options**. If you would rather use the two command
+windows, `start-server.cmd` and `join.cmd` still work the way they always did.
 
 > [!WARNING]
 > Play over a VPN such as ZeroTier. Do not forward the game port (9300) or the admin port to the
@@ -105,14 +110,15 @@ Three rules cover all of them:
 3. Double-click `rpu-install.bat` in that folder. A black window opens and closes by itself.
 4. Check that there is now a folder named `backup\rpu`. If there isn't, step 3 did not run.
 5. Extract the co-op zip into the same folder.
-6. The host starts `start-server.cmd`, and everybody opens `join.cmd`, the same as in the
+6. Everybody starts `fallout2-ce.exe` and picks Host Game or Join Game, the same as in the
    [quick start](#quick-start).
 
-**How to tell it worked:** the server window says `21 of the mods' always-running scripts started`.
+**How to tell it worked:** host a game, then open `coop-server.log` in the game folder. It says
+`21 of the mods' always-running scripts started`.
 Without the mod it says 1.
 
 [RPU 2.4.35](https://github.com/BGforgeNet/Fallout2_Restoration_Project/releases/tag/v2.4.35) came out
-on 2026-12-25 and works too, and with it the server window says 22. It was tried on 16 maps so far,
+on 2026-12-25 and works too, and with it the line says 22. It was tried on 16 maps so far,
 and 2.4.34 on all of them. Pick one, and use the same one on every PC.
 
 ### Fallout Et Tu
@@ -126,16 +132,17 @@ and 2.4.34 on all of them. Pick one, and use the same one on every PC.
    choose `Fallout1in2` as the target, and let it finish.
 4. Extract the co-op zip **into `Fallout1in2`**, not into the folder around it. Let it replace
    `ce.dat` and `fallout2-ce.exe`, because the mod comes with older ones.
-5. Start `start-server.cmd` and `join.cmd` from inside `Fallout1in2`.
+5. Start `fallout2-ce.exe` from inside `Fallout1in2`, and pick Host Game or Join Game.
 
-**How to tell it worked:** the server window says `a new game starts on V13ent.map`. If it says
+**How to tell it worked:** the menu shows the picture of the first Fallout, and after New Game
+`coop-server.log` says `a new game starts on V13ent.map`. If it says
 `artemple.map`, the co-op zip went into the wrong folder and you are about to play plain Fallout 2.
 
 The mod's own options (the time limit, the party limit) are in `config\fo1_settings.ini`. Change
 them before you start the world, and keep them the same on every PC.
 
 The Vault's water really runs out here. If the game is lost, the party dies and the newest save is
-loaded. The host can go back further by picking an older slot in `start-server.cmd`.
+loaded. The host can go back further with Load a Save on the server screen.
 
 ### Fallout: Sonora
 
@@ -148,7 +155,7 @@ loaded. The host can go back further by picking an older slot in `start-server.c
 2. Extract the co-op zip into `Fallout_Sonora_1_16_E`.
 3. Open the new folder `extras\sonora`, copy the `data` folder you find there, and paste it into
    `Fallout_Sonora_1_16_E`. Windows asks to merge the folders. Say yes.
-4. Start `start-server.cmd` and `join.cmd` from `Fallout_Sonora_1_16_E`.
+4. Start `fallout2-ce.exe` from `Fallout_Sonora_1_16_E`, and pick Host Game or Join Game.
 
 **How to tell it worked:** the Pip-Boy says the year is **2167**. If it says 2241, step 3 was skipped.
 
@@ -235,8 +242,12 @@ new zip over the old files. Saves from 1.4.2 and later load.
 
 ## Running your own server
 
-`start-server.cmd` is enough for most groups. It uses port 9300 and saves every five minutes. When it
-starts it lists your saves: press Enter for the newest one, type a slot number for another one, or
+Host Game in the menu is enough for most groups. It uses port 9300 and saves every five minutes. What
+the server says goes to `coop-server.log`. If the menu is closed by accident the server keeps running,
+and the menu finds it again when you open it.
+
+`start-server.cmd` does the same in a window of its own, without the menu. When it starts it lists your
+saves: press Enter for the newest one, type a slot number for another one, or
 type `NEW` for a new game. Slots 11 to 15 are the autosaves and 16 is the quicksave.
 
 <details>

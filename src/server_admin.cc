@@ -39,6 +39,8 @@
 #include "inventory.h" // _invenWieldFunc / HAND_RIGHT — arm stress hostiles
 #include "item.h" // itemAdd
 #include "path.h" // _make_path — stress spawns must be REACHABLE, not merely unblocked
+#include "coop_launch.h" // coopFolder
+#include "server_accounts.h" // accountNameForSlot
 #include "server_players.h"
 #include "server_script_rules.h" // serverMatchInRing
 #include "server_boot.h" // serverReloadSlot — the live load (F7 / `load` while running)
@@ -733,6 +735,7 @@ static void writeHelp(const std::function<void(const char* text)>& reply, bool w
     reply("  load <1-16>           restore a slot; with a world running it is reloaded in place for everyone");
     reply("  new <map.map>         boot a fresh world      (lobby only)");
     reply("  status                what is running right now");
+    reply("  info                  release, place and players, for the co-op menu");
     reply("  say <chan> <text>     push a styled line to every message log");
     reply("  saydemo               one line per channel (style eyeball test)");
     reply("  movie <0-16>          project a movie to every viewer (4 = VSUIT)");
@@ -788,6 +791,33 @@ bool serverAdminLine(const char* line,
 
     if (strcmp(verb, "status") == 0) {
         reply(worldLoaded ? "world: LOADED" : "world: LOBBY (nothing loaded)");
+        return true;
+    }
+
+    if (strcmp(verb, "info") == 0) {
+        // For the co-op menu's server screen (coop_launch.cc reads it): one fact a
+        // line, between info-begin and info-end.
+        reply("info-begin");
+        snprintf(msg, sizeof(msg), "release %s", kCoopRelease);
+        reply(msg);
+        reply(("folder " + coopFolder()).c_str());
+        reply(worldLoaded ? "world 1" : "world 0");
+        if (worldLoaded) {
+            snprintf(msg, sizeof(msg), "place %s", mapPlaceName(mapGetCurrentMap(), gElevation));
+            reply(msg);
+            for (int slot = 0; slot < playerActorCount(); slot++) {
+                Object* actor = playerActorAt(slot);
+                if (actor == nullptr) {
+                    continue;
+                }
+                const char* account = accountNameForSlot(slot);
+                snprintf(msg, sizeof(msg), "player %d %d %d %s", slot,
+                    serverControlSessionForSlot(slot) != kNoSessionId ? 1 : 0, pcGetStat(PC_STAT_LEVEL, actor),
+                    account[0] != '\0' ? account : critterGetName(actor));
+                reply(msg);
+            }
+        }
+        reply("info-end");
         return true;
     }
 

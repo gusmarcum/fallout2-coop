@@ -9,19 +9,23 @@ HOST
    That copy is the co-op world. Use it for co-op only: never start the
    original game from it.
 2. Extract this zip into that folder, next to master.dat.
-3. Double-click start-server.cmd and press Enter. The first time this starts a
-   new game. After that, Enter continues the newest co-op save.
-   Leave the window open while you play.
-4. Double-click join.cmd, type a character name, and leave the address empty.
+3. Double-click fallout2-ce.exe and pick HOST GAME. Pick NEW GAME, or a save to
+   go on from, and type a character name. The server starts by itself and puts
+   you in the game.
+4. When you quit the game you are back on the server screen. It has the address
+   to send your friends, who is playing, and buttons to save, load or stop.
 
 OTHER PLAYERS
 1. Copy your own Fallout 2 folder somewhere new and extract this zip into it.
-2. Double-click join.cmd, type a character name, then type the host's address
-   (for example their ZeroTier IP).
+2. Double-click fallout2-ce.exe, pick JOIN GAME, type a character name, then
+   type the host's address (for example their ZeroTier IP).
 
 Your name is your character: use the same one every time, and a different one
-from your friends. Letters, digits, - and _ only. join.cmd remembers your
-answers in join-settings.cmd. Delete that file to change them.
+from your friends. Letters, digits, - and _ only. The game remembers your name
+and the address.
+
+If you would rather use the command windows, start-server.cmd and join.cmd still
+work.
 
 BIG MODS
 Everybody installs the same mod, in the same version, on their own PC. The mod
@@ -32,8 +36,8 @@ Restoration Project (tested with RPU 2.4.34)
 1. Copy your Fallout 2 folder and extract the mod's zip into the copy.
 2. Double-click rpu-install.bat there. Afterwards there is a folder backup\rpu.
 3. Extract this zip into the same folder, next to master.dat.
-It worked if the server window says "21 of the mods' always-running scripts
-started".
+It worked if coop-server.log in the game folder says "21 of the mods'
+always-running scripts started" after you host a game.
 
 Fallout Et Tu (tested with 2.0, needs Fallout 1 as well)
 1. Copy your Fallout 2 folder and extract the mod's zip into the copy. You get
@@ -41,8 +45,8 @@ Fallout Et Tu (tested with 2.0, needs Fallout 1 as well)
 2. Run undat.exe in Fallout1in2. Choose the MASTER.DAT of your Fallout 1, and
    Fallout1in2 as the target.
 3. Extract this zip INTO Fallout1in2, not into the folder around it.
-4. Start start-server.cmd and join.cmd from inside Fallout1in2.
-It worked if the server window says "a new game starts on V13ent.map".
+4. Start fallout2-ce.exe from inside Fallout1in2.
+It worked if the menu shows the picture of the first Fallout.
 
 Fallout: Sonora (tested with the English 1.16.4, a complete game of its own)
 1. Extract the game to a new folder. Do not mix it with Fallout 2.
@@ -65,5 +69,4 @@ Play over a VPN such as ZeroTier, and never forward the game port (9300) to the
 internet. Check that Windows Firewall on the host allows f2_server.exe. Windows
 may warn about an unknown program the first time: More info, then Run anyway.
 
-To stop the server, press F6 in the game to quicksave, then close the server
-window.
+To stop the server, pick SAVE AND STOP on the server screen.

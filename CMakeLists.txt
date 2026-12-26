@@ -382,6 +382,10 @@ set(FALLOUT_CLIENT_SOURCES
     "src/loadsave.h"
     "src/loot_highlight.cc"
     "src/loot_highlight.h"
+    "src/coop_launch.cc"
+    "src/coop_launch.h"
+    "src/coop_menu.cc"
+    "src/coop_menu.h"
     "src/mainmenu.cc"
     "src/mainmenu.h"
     "src/map_edge.cc"
@@ -699,8 +703,8 @@ target_include_directories(${EXECUTABLE_NAME} PRIVATE ${SDL2_INCLUDE_DIRS})
 if(WIN32)
     # Winsock, for the multiplayer transport. src/platform_net.h hides the
     # difference from POSIX; this supplies the symbols. MinGW and MSVC both
-    # spell it ws2_32.
-    target_link_libraries(${EXECUTABLE_NAME} ws2_32)
+    # spell it ws2_32. iphlpapi: this computer's addresses (coop_launch.cc).
+    target_link_libraries(${EXECUTABLE_NAME} ws2_32 iphlpapi)
 endif()
 
 # --- Core/client library split ---

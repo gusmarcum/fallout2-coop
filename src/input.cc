@@ -8,6 +8,7 @@
 #include "audio_engine.h"
 #include "client_net.h"
 #include "color.h"
+#include "coop_menu.h"
 #include "dbox.h" // TEMP [wmenc]: dialogBoxTraceActiveTag, names the ESC producer
 #include "debug.h"
 #include "delay.h"
@@ -200,7 +201,8 @@ int inputGetInput()
     // A network viewer is a passive mirror: it must keep pumping the socket
     // and rendering while unfocused (the lost-focus block would freeze it and
     // backpressure the server). The normal game keeps its pause-on-focus-loss.
-    if (!gProgramIsActive && !clientViewerActive()) {
+    // So does the co-op menu: its server screen shows who comes and goes.
+    if (!gProgramIsActive && !clientViewerActive() && !coopMenuActive()) {
         _GNW95_lost_focus();
     }
 
@@ -1041,6 +1043,9 @@ void _GNW95_process_message()
             }
             break;
         case SDL_QUIT:
+            if (coopMenuTakesClose()) {
+                break;
+            }
             exit(EXIT_SUCCESS);
             break;
         }

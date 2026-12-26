@@ -35,6 +35,7 @@
 #include "combat_intent.h"
 #include "command.h"
 #include "content_config.h"
+#include "coop_menu.h"
 #include "credits.h"
 #include "critter.h"
 #include "display_monitor.h" // death / revive prompts
@@ -168,6 +169,8 @@ static bool commandLineDevEndgameMovie = false;
 // 0x48099C
 int falloutMain(int argc, char** argv)
 {
+    coopMenuDecide(argc, argv);
+
     if (!autorunMutexCreate()) {
         return 1;
     }
@@ -201,7 +204,8 @@ int falloutMain(int argc, char** argv)
 
     // SFALL: Allow to skip intro movies
     int skipOpeningMovies = settings.ui.skip_opening_movies;
-    if (skipOpeningMovies < 1) {
+    // The co-op menu opens at once: it is what people start every time, and it has Intro.
+    if (skipOpeningMovies < 1 && !coopMenuActive()) {
         gameMoviePlay(MOVIE_IPLOGO, GameMovieFlags::FadeIn);
         gameMoviePlay(MOVIE_INTRO, GameMovieFlags::None);
         gameMoviePlay(MOVIE_CREDITS, GameMovieFlags::None);
@@ -211,6 +215,7 @@ int falloutMain(int argc, char** argv)
         paletteFadeTo(gPaletteBlack);
     }
 
+    coopMenuInit();
     if (mainMenuWindowInit() == 0) {
         bool done = false;
         while (!done) {
@@ -297,14 +302,27 @@ int falloutMain(int argc, char** argv)
                 }
                 break;
             }
+            case MainMenuOption::HostGame:
+                coopMenuHost();
+                break;
+            case MainMenuOption::JoinGame:
+                coopMenuJoin();
+                break;
             case MainMenuOption::Timeout:
                 debugPrint("Main menu timed-out\n");
+                if (coopMenuServerRunning()) {
+                    break; // friends may be playing; the intro can wait
+                }
                 // FALLTHROUGH
             case MainMenuOption::ScreenSaver:
                 mainMenuWindowHide(true);
                 gameMoviePlay(MOVIE_INTRO, GameMovieFlags::PauseMusic);
                 break;
             case MainMenuOption::Options: {
+                if (coopMenuActive()) {
+                    coopMenuOptions();
+                    break;
+                }
                 mainMenuBeginSubscreen();
                 doPreferences(true);
                 mainMenuCancelSubscreen();
@@ -323,6 +341,10 @@ int falloutMain(int argc, char** argv)
                 break;
             case MainMenuOption::Exit:
             case MainMenuOption::Invalid:
+                if (coopMenuActive() && !coopMenuMayExit()) {
+                    _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
+                    break;
+                }
                 done = true;
                 mainMenuWindowHide(true);
                 mainMenuWindowFree();
@@ -333,6 +355,8 @@ int falloutMain(int argc, char** argv)
             }
         }
     }
+
+    coopMenuExit();
 
     // NOTE: Uninline.
     main_exit_system();
@@ -1511,7 +1535,7 @@ static void viewerTellWhyItEnded(ClientConnection& conn)
         snprintf(versions, sizeof(versions), "Server: %s. This game: %s.",
             server.empty() ? "older" : server.c_str(), kCoopRelease);
         viewerTellPlayer("The server runs another version.", versions,
-            "Everyone needs the same release.", "Update, then start join.cmd again.");
+            "Everyone needs the same release.", "Update, then join again.");
     } else if (conn.worldFull()) {
         viewerTellPlayer("The server would not let you in.", "This world already has 8 characters.",
             "Join with one of their names (delete", "join-settings.cmd) or ask the host.");
@@ -1588,7 +1612,12 @@ static int mainClientViewer(const char* connectSpec)
                     state == kAccountKnown ? "known" : state == kAccountNew ? "new" : "unanswered",
                     accountKnownOnServer ? "skipping the creation screen" : "opening the creation screen");
             } else {
-                debugPrint("client-viewer: account query could not connect; asking as before\n");
+                // The connection for playing would fail the same way, only after a
+                // character was made for nothing.
+                fprintf(stderr, "client-viewer: nobody answers at %s:%d\n", host, port);
+                viewerTellPlayer("Could not reach the server.", "Is it running, and is the address",
+                    "right? It is in join-settings.cmd.", "Then start join.cmd again.");
+                return 1;
             }
         }
     }

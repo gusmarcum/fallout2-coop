@@ -8,6 +8,7 @@
 #include "art.h"
 #include "color.h"
 #include "content_config.h"
+#include "coop_menu.h"
 #include "debug.h"
 #include "delay.h"
 #include "draw.h"
@@ -121,6 +122,22 @@ static const MainMenuButtonSpec mainMenuButtonSpecs[MAIN_MENU_BUTTON_COUNT] = {
     { KEY_LOWERCASE_E, MainMenuOption::Exit, 14 },
 };
 
+// The co-op menu's buttons. The same six places; Host Game and Join Game have no
+// line in the game's misc.msg.
+static const MainMenuButtonSpec mainMenuCoopButtonSpecs[MAIN_MENU_BUTTON_COUNT] = {
+    { KEY_LOWERCASE_H, MainMenuOption::HostGame, -1 },
+    { KEY_LOWERCASE_J, MainMenuOption::JoinGame, -2 },
+    { KEY_LOWERCASE_O, MainMenuOption::Options, 12 },
+    { KEY_LOWERCASE_I, MainMenuOption::Intro, 9 },
+    { KEY_LOWERCASE_C, MainMenuOption::Credits, 13 },
+    { KEY_LOWERCASE_E, MainMenuOption::Exit, 14 },
+};
+
+static const MainMenuButtonSpec& mainMenuButtonSpec(int index)
+{
+    return coopMenuActive() ? mainMenuCoopButtonSpecs[index] : mainMenuButtonSpecs[index];
+}
+
 // 0x614840 buttons
 static int gMainMenuButtons[MAIN_MENU_BUTTON_COUNT];
 
@@ -131,6 +148,7 @@ static bool mainMenuOverlayBackgroundEnabled = false;
 static int mainMenuSubscreenBackdrop = -1;
 
 static FrmImage mainMenuBackgroundFrmImage;
+static bool mainMenuCoopPicture = false;
 static FrmImage mainMenuButtonPanelFrmImage;
 static FrmImage mainMenuButtonNormalFrmImage;
 static FrmImage mainMenuButtonPressedFrmImage;
@@ -221,8 +239,19 @@ static bool mainMenuShouldUseVanillaArtForLayout(int backgroundWidth, int backgr
 
 static bool mainMenuLoadArt()
 {
+    // The co-op menu's own picture, where the plates for the buttons can go on it.
+    mainMenuCoopPicture = false;
+    if (const char* picture = coopMenuPictureName()) {
+        mainMenuCoopPicture = mainMenuButtonPanelFrmImage.lock(InterfaceFrmId("HR_MENU_BG.FRM"))
+            && mainMenuBackgroundFrmImage.lock(InterfaceFrmId(picture));
+        if (!mainMenuCoopPicture) {
+            debugPrint("MAINMENU: no co-op picture or no plates, using the game's own\n");
+            mainMenuButtonPanelFrmImage.unlock();
+        }
+    }
+
     bool canUseHiresArt = screenGetWidth() != MAIN_MENU_LOGICAL_WIDTH || screenGetHeight() != MAIN_MENU_LOGICAL_HEIGHT;
-    if (canUseHiresArt && mainMenuBackgroundFrmImage.lock(InterfaceFrmId("HR_MAINMENU.FRM"))) {
+    if (!mainMenuCoopPicture && canUseHiresArt && mainMenuBackgroundFrmImage.lock(InterfaceFrmId("HR_MAINMENU.FRM"))) {
         if (mainMenuShouldUseVanillaArtForLayout(mainMenuBackgroundFrmImage.getWidth(), mainMenuBackgroundFrmImage.getHeight())) {
             // use Vanilla art if not scaling to reduce artifacts
             mainMenuBackgroundFrmImage.unlock();
@@ -265,7 +294,7 @@ static MainMenuLayout mainMenuBuildLayout()
     int backgroundWidth = mainMenuBackgroundFrmImage.getWidth();
     int backgroundHeight = mainMenuBackgroundFrmImage.getHeight();
 
-    bool aspectFit = mainMenuShouldAspectFit(backgroundWidth, backgroundHeight);
+    bool aspectFit = mainMenuCoopPicture || mainMenuShouldAspectFit(backgroundWidth, backgroundHeight);
     if (aspectFit) {
         mainMenuComputeAspectFit(backgroundWidth, backgroundHeight, layout.backgroundX, layout.backgroundY, layout.backgroundWidth, layout.backgroundHeight);
     } else {
@@ -280,7 +309,7 @@ static MainMenuLayout mainMenuBuildLayout()
 
     bool scaleButtonsAndText = false;
     configGetBool(&gContentConfig, CONTENT_CONFIG_MAIN_MENU_SECTION, "scale_buttons_and_text", &scaleButtonsAndText, false);
-    layout.scaleControls = layout.art == MenuArt::Vanilla || settings.ui.main_menu_scale_mode >= 2 || scaleButtonsAndText;
+    layout.scaleControls = layout.art == MenuArt::Vanilla || mainMenuCoopPicture || settings.ui.main_menu_scale_mode >= 2 || scaleButtonsAndText;
     layout.scale = layout.scaleControls ? layout.scaleY : 1.0f;
     return layout;
 }
@@ -289,6 +318,12 @@ static void mainMenuDrawBackground(const MainMenuLayout& layout)
 {
     Buffer2D dest(gMainMenuWindowBuffer, layout.screenWidth, layout.screenHeight);
     bufferFill2D(dest, COLOR_FIRST);
+
+    if (mainMenuCoopPicture) {
+        coopMenuDrawPicture(mainMenuBackgroundFrmImage.getBuffer(), dest,
+            layout.backgroundX, layout.backgroundY, layout.backgroundWidth, layout.backgroundHeight);
+        return;
+    }
 
     if (layout.backgroundWidth == mainMenuBackgroundFrmImage.getWidth()
         && layout.backgroundHeight == mainMenuBackgroundFrmImage.getHeight()) {
@@ -394,7 +429,7 @@ static int mainMenuGetAnchoredRightX(const MainMenuLayout& layout, int rightMarg
 
 static bool mainMenuShouldEnableOverlayBackground(const MainMenuLayout& layout)
 {
-    return settings.ui.main_menu_overlay_subscreens
+    return (settings.ui.main_menu_overlay_subscreens || coopMenuActive())
         && (layout.backgroundWidth > mainMenuOverlayWindowWidth
             || layout.backgroundHeight > mainMenuOverlayWindowHeight);
 }
@@ -431,6 +466,11 @@ static void mainMenuDrawBuildInfo(const MainMenuLayout& layout, const MainMenuOf
 
     fontSettings &= ~DRAW_TEXT_FLAG_SHADOWED;
     ColorWithFlags versionFontSettings = fontSettings;
+    if (coopMenuActive()) {
+        const char* release = coopMenuVersion();
+        windowDrawText(gMainMenuWindow, release, 0, mainMenuGetAnchoredRightX(layout, MAIN_MENU_FOOTER_RIGHT_MARGIN, fontGetStringWidth(release)), mainMenuGetAnchoredY(layout, MAIN_MENU_BUILD_DATE_Y), versionFontSettings | (DRAW_TEXT_FLAG_NO_BG | DRAW_TEXT_FLAG_OVERFLOW));
+        return;
+    }
     char version[VERSION_MAX];
     versionGetVersion(version, sizeof(version));
     int len = fontGetStringWidth(version);
@@ -476,7 +516,7 @@ static bool mainMenuCreateButtons(const MainMenuLayout& layout, const MainMenuOf
             -1,
             -1,
             1111,
-            mainMenuButtonSpecs[index].keyCode,
+            mainMenuButtonSpec(index).keyCode,
             buttonNormalData,
             buttonPressedData,
             nullptr,
@@ -502,8 +542,10 @@ static void mainMenuDrawButtonLabels(const MainMenuLayout& layout, const MainMen
     }
 
     for (MainMenuButton index = MAIN_MENU_BUTTON_FIRST; index < MAIN_MENU_BUTTON_COUNT; index++) {
-        msg.num = mainMenuButtonSpecs[index].labelMessage;
-        if (!messageListGetItem(&gMiscMessageList, &msg)) {
+        msg.num = mainMenuButtonSpec(index).labelMessage;
+        if (msg.num < 0) {
+            msg.text = const_cast<char*>(msg.num == -1 ? coopMenuHostLabel() : coopMenuJoinLabel());
+        } else if (!messageListGetItem(&gMiscMessageList, &msg)) {
             continue;
         }
 
@@ -818,14 +860,14 @@ MainMenuOption mainMenuWindowHandleEvents()
         int keyCode = inputGetInput();
 
         for (MainMenuButton buttonIndex = MAIN_MENU_BUTTON_FIRST; buttonIndex < MAIN_MENU_BUTTON_COUNT; buttonIndex++) {
-            int buttonKeyCode = mainMenuButtonSpecs[buttonIndex].keyCode;
+            int buttonKeyCode = mainMenuButtonSpec(buttonIndex).keyCode;
             if (keyCode == buttonKeyCode || keyCode == toupper(buttonKeyCode)) {
                 // NOTE: Uninline.
                 main_menu_play_sound("nmselec1");
 
-                rc = mainMenuButtonSpecs[buttonIndex].returnValue;
+                rc = mainMenuButtonSpec(buttonIndex).returnValue;
 
-                if (buttonIndex == MAIN_MENU_BUTTON_CREDITS && (gPressedPhysicalKeys[SDL_SCANCODE_RSHIFT] != KEY_STATE_UP || gPressedPhysicalKeys[SDL_SCANCODE_LSHIFT] != KEY_STATE_UP)) {
+                if (rc == MainMenuOption::Credits && (gPressedPhysicalKeys[SDL_SCANCODE_RSHIFT] != KEY_STATE_UP || gPressedPhysicalKeys[SDL_SCANCODE_LSHIFT] != KEY_STATE_UP)) {
                     rc = MainMenuOption::Quotes;
                 }
 

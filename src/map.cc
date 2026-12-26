@@ -540,6 +540,16 @@ char* mapGetCityName(Map map)
     return name;
 }
 
+const char* mapPlaceName(Map map, MapElevation elevation)
+{
+    City city;
+    const char* name = wmMatchAreaContainingMapIdx(map, &city) != -1 ? mapGetCityName(map) : nullptr;
+    if (name == nullptr || name[0] == '\0' || strcmp(name, "Error") == 0) {
+        name = mapGetName(map, elevation);
+    }
+    return name != nullptr && strcmp(name, "Error") != 0 ? name : "";
+}
+
 // 0x48268C
 char* mapDescriptionById(Map map)
 {

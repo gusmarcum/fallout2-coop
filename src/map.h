@@ -100,6 +100,9 @@ char* mapGetName(Map map_num, MapElevation elev);
 bool mapAreSameArea(Map map_num1, Map map_num2);
 int _get_map_idx_same(Map map_num1, Map map_num2);
 char* mapGetCityName(Map map_num);
+// The town, or the name of the map itself where there is no town or it has no name.
+// Never null; empty when neither is known.
+const char* mapPlaceName(Map map, MapElevation elevation);
 char* mapDescriptionById(Map map_index);
 Map mapGetCurrentMap();
 

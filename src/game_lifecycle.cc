@@ -21,6 +21,7 @@
 #include "character_editor.h"
 #include "character_selector.h"
 #include "client_net.h" // clientViewerRequested
+#include "coop_menu.h" // coopMenuActive: so does the co-op menu
 #include "color.h"
 #include "combat.h"
 #include "combat_ai.h"
@@ -292,7 +293,7 @@ int gameInitWithOptions(const char* windowTitle, bool isMapper, int font, Window
 
     _InitLoadSave();
     // Same erase as the one _InitLoadSave skips for a joining client, same reason.
-    if (!clientViewerRequested()) {
+    if (!clientViewerRequested() && !coopMenuActive()) {
         lsgInit();
     }
     debugPrint(">InitLoadSave\t");

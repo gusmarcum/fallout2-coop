@@ -12,6 +12,7 @@
 #include "ce_save_game.h"
 #include "character_editor.h"
 #include "client_net.h" // clientViewerRequested: a joining client leaves the world's files alone
+#include "coop_menu.h" // coopMenuActive: so does the co-op menu
 #include "color.h"
 #include "combat.h"
 #include "combat_ai.h"
@@ -386,7 +387,7 @@ void _InitLoadSave()
     // folder. There these files are the running world's record of every map the party
     // has visited, and erasing them reset every map but the one in memory each time
     // the host's client started (bugs/032).
-    if (!clientViewerRequested()) {
+    if (!clientViewerRequested() && !coopMenuActive()) {
         MapDirErase("MAPS\\", "SAV");
         MapDirErase(PROTO_DIR_NAME "\\" CRITTERS_DIR_NAME "\\", PROTO_FILE_EXT);
         MapDirErase(PROTO_DIR_NAME "\\" ITEMS_DIR_NAME "\\", PROTO_FILE_EXT);

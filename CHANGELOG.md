@@ -4,6 +4,21 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
+## Unreleased
+
+### New
+
+- **A menu instead of the command windows.** Start `fallout2-ce.exe` and pick Host Game or Join Game. Host Game
+  lists your saves, starts the server without a window and puts you in the game. When you quit you are on
+  the server screen, with the address for your friends, who is playing, and buttons to save, load an older
+  save, or stop. Et Tu and Sonora keep their own menu picture. `start-server.cmd` and `join.cmd` still work,
+  and `fallout2-ce.exe --single` opens the old menu for one player.
+
+### Fixed
+
+- **A wrong address says so right away.** Before, you made a whole character first and only then heard that
+  the server could not be reached. This also goes for `join.cmd`.
+
 ## v2.0.5 (2026-12-26)
 
 ### Fixed
