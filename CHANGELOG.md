@@ -4,6 +4,15 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
+## Not released yet
+
+### Fixed
+
+- **When everybody dies, the party stays in its own journey.** After going back to an older save, or in a new
+  world with old saves beside it, a party that died before the next save woke up in the newest save on disk,
+  even if that was the journey they had left
+  ([bugs/148](bugs/148-a-dead-party-wakes-up-in-a-journey-they-left.md)).
+
 ## v2.0.4 (2026-12-26)
 
 Fallout Sonora from the start to the ending. Everybody has to update. Saves from 1.4.2 and later load.

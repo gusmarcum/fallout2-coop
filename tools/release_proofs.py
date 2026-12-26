@@ -75,7 +75,7 @@ WIRE = ["hostaway", "ghostlight", "placewalk", "slavesale", "timer", "templexp",
         "pendinglogin", "claimowned", "flood", "perkdrop", "wmclamp", "cmdlocal", "powercut",
         "staleback", "talkchat", "itemscript", "quitwait", "abandoned", "geck", "useline",
         "restparty", "restbusy", "cartcharge", "mapharm", "onscreen", "dogowner", "lenny",
-        "boxsave", "joinwait"]
+        "boxsave", "joinwait", "oldjourney"]
 
 runs = []
 for mode in SCREEN:

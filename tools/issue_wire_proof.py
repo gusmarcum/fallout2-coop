@@ -4716,6 +4716,56 @@ def prove_dupkick():
     third.close()
 
 
+def prove_oldjourney():
+    # Bug 148: everybody dies, and the party woke up in the newest save on disk even when that
+    # save belonged to a journey they had left by loading an older one, or to another world.
+    def wipe():
+        """kills both players, returns the line that says where the party went"""
+        mark = len(logtext())
+        admin("kill 0")
+        admin("kill 1")
+        until = time.time() + 45
+        while time.time() < until:
+            for client in clients:
+                client.send("wipeack", 0.2)
+            said = re.findall(r"party wipe(?: -> reload slot \d+|: There is no save)", logtext()[mark:])
+            if said:
+                time.sleep(4.0)
+                return said[0]
+        return "nothing"
+
+    boot("arvillag.map")
+    clients = two_players()
+    admin("save 1 where-we-go-on", 2.0)
+    admin("save 2 given-up", 2.0)
+    shutdown()
+
+    boot("arvillag.map", load_slot=1)
+    clients = two_players()
+    went = wipe()
+    fixed("a server started from an older save goes back to that save", went.endswith("slot 1"), went)
+    admin("save 3 also-given-up", 2.0)
+    admin("load 1", 5.0)
+    went = wipe()
+    fixed("after loading an older save the party goes back to that save", went.endswith("slot 1"), went)
+    if not expect_defect:
+        time.sleep(1.5)
+        admin("save 4 newer", 2.0)
+        went = [wipe() for _ in range(3)]
+        check("a save made since then counts, twice", all(w.endswith("slot 4") for w in went[:2]), str(went))
+        check("the third time it is the save they started from", went[2].endswith("slot 1"), str(went))
+    shutdown()
+
+    boot("arvillag.map", load_slot=0, extra={"F2_SERVER_MAP": "arvillag.map"})  # a new world, old saves on disk
+    clients = two_players()
+    went = wipe()
+    fixed("a new world does not wake up in an old one", went.endswith("no save"), went)
+    if not expect_defect:
+        life = [(player_row(net_of_slot(q)) or [0] * 11)[10] for q in (0, 1)]
+        check("both got up where they fell", all(hp > 0 for hp in life), str(life))
+    shutdown()
+
+
 def prove_wipesave():
     boot("arvillag.map", extra={"F2_AUTOSAVE_SECS": "15"})
     host, second = two_players()
@@ -6221,7 +6271,7 @@ modes = {"slavesale": prove_slavesale, "floorlight": prove_floorlight, "chestclo
          "joinwait": prove_joinwait,
          "ghostlight": prove_ghostlight,
          "ettuitems": prove_ettuitems, "lostgame": prove_lostgame, "invasion": prove_invasion,
-         "hostaway": prove_hostaway}
+         "hostaway": prove_hostaway, "oldjourney": prove_oldjourney}
 try:
     for name in ([m for m in modes if not m.startswith("mod") and m not in ("lostgame", "invasion", "ettuitems")]
                  if what == "all" else [what]):

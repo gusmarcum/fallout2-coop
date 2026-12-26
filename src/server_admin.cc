@@ -2403,6 +2403,45 @@ struct AbandonedWatch {
 };
 static AbandonedWatch gAbandoned;
 
+// When a save's SAVE.DAT was written, 0 without one.
+static time_t slotFileTime(int slot)
+{
+    char path[COMPAT_MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s\\%s%.2d\\%s", settings.system.master_patches_path.c_str(),
+        "SAVEGAME", "SLOT", slot + 1, "SAVE.DAT");
+    compat_windows_path_to_native(path);
+    struct stat st;
+    return stat(path, &st) == 0 ? st.st_mtime : 0;
+}
+
+// The journey the party is on: the save it was started from, and every save that lay on
+// disk at that moment. Those belong to journeys that were left behind, or to other worlds,
+// and a party that dies must not wake up in one of them (bugs/148).
+struct Journey {
+    int loadedSlot = -1;
+    time_t loadedTime = 0;
+    time_t before[kAdminSlotCount] = {};
+};
+static Journey gJourney;
+
+void serverAdminNoteJourney(int loadedSlot)
+{
+    gJourney = Journey();
+    for (int slot = 0; slot < kAdminSlotCount; slot++) {
+        gJourney.before[slot] = slotFileTime(slot);
+    }
+    if (loadedSlot >= 0 && loadedSlot < kAdminSlotCount) {
+        gJourney.loadedSlot = loadedSlot;
+        gJourney.loadedTime = gJourney.before[loadedSlot];
+    }
+}
+
+// The save the journey started from, or one written since.
+static bool saveIsOfThisJourney(int slot, time_t time)
+{
+    return time != gJourney.before[slot] || (slot == gJourney.loadedSlot && time == gJourney.loadedTime);
+}
+
 static void performLiveLoad(int slot, int requesterSlot, const char* announce = nullptr)
 {
     LoadSaveSlotData data;
@@ -2420,6 +2459,9 @@ static void performLiveLoad(int slot, int requesterSlot, const char* announce = 
     gAbandoned = AbandonedWatch(); // nobody has left THIS world yet
     serverControlPrepareForWorldReload();
     combatSessionEndForLoad();
+    if (announce == nullptr) {
+        serverAdminNoteJourney(slot); // somebody chose this save; a wipe's reload goes on with the same journey
+    }
     if (serverReloadSlot(slot) != 0) {
         // The loader resets the world on failure (gameReset): there is no map left
         // to serve. Stop cleanly so the operator restarts from a slot that loads,
@@ -2497,8 +2539,8 @@ void serverAdminNotePlayerDied(Object* actor)
     fprintf(stderr, "f2_server: PARTY WIPE — no player left standing; the death screen and a reload follow\n");
 }
 
-// The slot whose SAVE.DAT was written most recently, any slot (manual, autosave
-// window, the quicksave), or -1 with nothing on disk. By FILE time, not the
+// The slot of this journey whose SAVE.DAT was written most recently, any slot (manual,
+// autosave window, the quicksave), or -1 without one. By FILE time, not the
 // header's game clock: an operator who loads an older save and plays on makes the
 // abandoned timeline's saves the ones with the biggest clock, and those are exactly
 // the ones a wipe must not go back to.
@@ -2512,20 +2554,21 @@ static int newestSaveSlot(time_t* time = nullptr, unsigned int* clock = nullptr,
         if (!readSlotHeader(slot, data)) {
             continue;
         }
-        char path[COMPAT_MAX_PATH];
-        snprintf(path, sizeof(path), "%s\\%s\\%s%.2d\\%s", settings.system.master_patches_path.c_str(),
-            "SAVEGAME", "SLOT", slot + 1, "SAVE.DAT");
-        compat_windows_path_to_native(path);
-        struct stat st;
-        if (stat(path, &st) != 0) {
+        const time_t written = slotFileTime(slot);
+        if (written == 0) {
             continue;
         }
-        if (before != 0 && (st.st_mtime >= before || st.st_mtime < since || (clock != nullptr && data.gameTime > *clock))) {
-            continue; // looking for an older save of the same journey (olderSaveSlot)
+        if (before == 0) {
+            if (!saveIsOfThisJourney(slot, written)) {
+                continue;
+            }
+        } else if (written >= before || (clock != nullptr && data.gameTime > *clock)
+            || (!saveIsOfThisJourney(slot, written) && (written < since || written >= gJourney.loadedTime))) {
+            continue; // looking for an older save of the same journey (wipeReloadSlot)
         }
-        if (best < 0 || st.st_mtime > bestTime) {
+        if (best < 0 || written > bestTime) {
             best = slot;
-            bestTime = st.st_mtime;
+            bestTime = written;
             bestClock = data.gameTime;
         }
     }
@@ -2541,9 +2584,9 @@ static int newestSaveSlot(time_t* time = nullptr, unsigned int* clock = nullptr,
 // Entering a random encounter saves the game, so the newest save can stand right
 // in front of the guns that just killed everybody. A party that dies again and
 // again from the same save goes back further: two tries from each one, then the
-// one before it. Only saves written since this server started count, and only ones
-// whose game clock is not ahead: an old slot may hold a different world, or a
-// journey the players gave up.
+// one before it. Only the save this journey started from and saves written since this
+// server started count, and only ones whose game clock is not ahead: an old slot may
+// hold a different world, or a journey the players gave up.
 static const time_t gServerStarted = ::time(nullptr);
 static constexpr int kTriesPerSave = 2;
 static int wipeReloadSlot(bool* steppedBack)
@@ -2634,7 +2677,7 @@ static void performPartyWipeReload()
             : "The party is dead. Back to the last save: slot %d (%.30s).",
         slot + 1, data.description);
     fprintf(stderr, "f2_server: party wipe -> reload slot %d ('%.30s', %s)\n",
-        slot + 1, data.description, steppedBack ? "an earlier one, the newest kept killing them" : "the newest on disk");
+        slot + 1, data.description, steppedBack ? "an earlier one, the newest kept killing them" : "the newest of this journey");
     performLiveLoad(slot, -1, announce);
     if (partyWiped()) {
         // A save with nobody alive cannot normally exist (this very rule reloads

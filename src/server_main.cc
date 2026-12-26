@@ -245,6 +245,7 @@ int main(int argc, char** argv)
         // not the host's. A legacy single-player save carries no appendix, so only
         // slot 0 exists and the party spawns as on a fresh boot.
         const bool loadingSave = mapName == nullptr;
+        serverAdminNoteJourney(loadingSave ? loadSlot : -1);
         int bootRc = loadingSave ? serverBootLoadSlot(loadSlot) : serverBootNewWorld(mapName);
         if (bootRc != 0 || serverBootFinish(true) != 0) {
             fprintf(stderr, "f2_server: boot failed for %s\n", worldLabel);

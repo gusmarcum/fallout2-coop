@@ -91,7 +91,11 @@ void serverAdminNotePlayerDied(Object* actor);
 // reload runs once every connected player has acked, or when the wait times out.
 void serverAdminNoteWipeAck(int slot);
 
-// Names the most recently written save (its time and slot), -1 with none.
+// A world is about to start: from this save slot, or a new one (-1). Saves already on disk
+// belong to other journeys, and a party that dies is not sent into them.
+void serverAdminNoteJourney(int loadedSlot);
+
+// Names the most recently written save of this journey (its time and slot), -1 with none.
 long long serverAdminNewestSave();
 
 // Periodic unattended save into the dedicated autosave slot (SLOT11).
