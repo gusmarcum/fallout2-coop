@@ -1553,6 +1553,8 @@ static void opGetGlobalVar(Program* program)
         } else if (itemScriptGetAddiction(variable, &addiction)) {
             // Co-op: the addiction of the player this script is dealing with.
             programStackPushInteger(program, addiction);
+        } else if (serverNightSwitchGet(program, variable, &addiction)) {
+            programStackPushInteger(program, addiction);
         } else {
             programStackPushInteger(program, gameGetGlobalVar(variable));
         }
@@ -1590,7 +1592,7 @@ static void opSetGlobalVar(Program* program)
             int newValue = scriptHooks_SetGlobalVar(variable, value.integerValue);
             gameSetGlobalPointer(variable, nullptr);
             // Co-op: a doctor who cures an addiction cures the player in front of them.
-            if (!itemScriptSetAddiction(variable, newValue)) {
+            if (!itemScriptSetAddiction(variable, newValue) && !serverNightSwitchSet(program, variable, newValue)) {
                 gameSetGlobalVar(variable, newValue);
             }
         }
@@ -1656,6 +1658,10 @@ static void opGetCritterStat(Program* program)
     Stat stat = programStackPopEnum<Stat>(program);
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
+    if (stat == STAT_LUCK) {
+        object = serverJinxedPlayer(program, object);
+    }
+
     int value = -1;
     if (object != nullptr) {
         value = critterGetStat(object, stat);
@@ -1676,6 +1682,10 @@ static void opSetCritterStat(Program* program)
     int value = programStackPopInteger(program);
     Stat stat = programStackPopEnum<Stat>(program);
     Object* object = static_cast<Object*>(programStackPopPointer(program));
+
+    if (stat == STAT_LUCK) {
+        object = serverJinxedPlayer(program, object);
+    }
 
     int result = 0;
     if (object != nullptr) {
@@ -2044,7 +2054,10 @@ static void opGetTileInDirection(Program* program)
 {
     int distance = programStackPopInteger(program);
     Rotation rotation = programStackPopEnum<Rotation>(program);
-    int origin = programStackPopInteger(program);
+    // The pariah dog and the dogs of the wastes hand over the player instead of a tile. There is
+    // no such hex, so they stay where they are; an error here would end their script for good.
+    ProgramValue originValue = programStackPopValue(program);
+    int origin = originValue.isInt() ? originValue.integerValue : -1;
 
     int tile = -1;
 
@@ -3203,7 +3216,12 @@ static void opHasTrait(Program* program)
                 // uses it. Without it this asked whether the HOST has the trait
                 // no matter which critter the script named, which silently
                 // undoes per-actor traits for all script content.
-                result = traitIsSelected(static_cast<Trait>(param), object);
+                // Vanilla has the traits of its one player only, and the pariah dog asks for
+                // them with itself as the object.
+                if (!playerActorIs(object)) {
+                    object = scriptContextDude(program);
+                }
+                result = traitIsSelected(static_cast<Trait>(param), serverJinxedPlayer(program, object));
             } else {
                 scriptError("\nScript Error: %s: op_has_trait: Trait out of range", program->name);
             }
@@ -3497,6 +3515,9 @@ static void opCritterAddTrait(Program* program)
     int param = programStackPopInteger(program);
     int kind = programStackPopInteger(program);
     Object* object = static_cast<Object*>(programStackPopPointer(program));
+    if (kind == CRITTER_TRAIT_PERK && value <= 0) {
+        object = serverJinxedPlayer(program, object);
+    }
 
     if (object != nullptr) {
         if (ProtoId(object).objectType() == OBJ_TYPE_CRITTER) {

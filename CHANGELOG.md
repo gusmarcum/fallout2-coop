@@ -170,6 +170,10 @@ Everybody has to update. Saves from 1.4.2 and later load.
 - **Dying on drugs no longer changes your character for good.** A player who was revived kept the
   gain or the loss of the drug for ever. It is now taken off at death. Characters already changed
   by this stay as they are.
+- **The pariah dog's bad luck stays with the player it joined.** When another player killed the dog,
+  that player got the luck back and the one with the curse stayed unlucky for good. In the
+  Restoration Project the first player could be the one who lost it. The dog also no longer stands
+  still for ever after a player has passed its first roll of luck.
 - **A dead player's hit points stay at zero.** They went up while the others travelled or rested, and
   a critical that killed outright left the old number on the counter.
 - **Dying in a fight no longer stops what wears off in time.** Withdrawal and radiation sickness
@@ -235,6 +239,8 @@ Everybody has to update. Saves from 1.4.2 and later load.
   past such a date goes on as before.
 - **Et Tu's towns are overrun when their time has passed.** Travelling never brought it about. A
   world that is already past a town's day sees the town fall on its next trip.
+- **Et Tu's Night Person trait works for everybody who has it.** It was kept once for the whole
+  party, so only one player got the points at night and the extra skill points for a level.
 - **In Fallout Et Tu a quest item counts whoever carries it.** Its people only looked at what the
   first player and the companions had, so Cabbot's holodisk, Neal's urn, the farm parts and the
   like could not be handed over by or for anybody else.

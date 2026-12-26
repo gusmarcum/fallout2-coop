@@ -32,6 +32,7 @@
 #include "proto.h"
 #include "random.h"
 #include "scripts.h"
+#include "server_script_rules.h"
 #include "player_sheet.h" // playerSheetMarkDirty — stream runtime sheet changes
 #include "server_loop.h" // serverSessionForSlot / serverFeatureEnabled: who shares an award
 #include "server_players.h" // playerActorSlotOf — per-actor PC-stat rows
@@ -1185,6 +1186,10 @@ bool pcLevelUpApply(int fromLevel, int toLevel, Object* subject)
 {
     Object* earner = subject != nullptr ? subject : gDude;
     bool freePerk = false;
+
+    if (toLevel > fromLevel) {
+        serverBeforeLevelUp(earner);
+    }
 
     for (int nextLevel = fromLevel + 1; nextLevel <= toLevel; nextLevel++) {
         std::int64_t sp = pcGetStat(PC_STAT_UNSPENT_SKILL_POINTS, earner);

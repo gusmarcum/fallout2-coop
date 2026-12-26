@@ -19,6 +19,7 @@
 #include "scripts.h"
 #include "server_loop.h" // serverDedicatedActive
 #include "server_players.h"
+#include "server_script_rules.h"
 #include "sfall_config.h"
 #include "sfall_global_vars.h"
 
@@ -403,10 +404,23 @@ Object* sfall_gl_scr_player(Program* program)
         : nullptr;
 }
 
+Program* sfall_gl_scr_find(bool (*wanted)(Program* program))
+{
+    if (state != nullptr) {
+        for (const GlobalScript& scr : state->globalScripts) {
+            if (scr.program != nullptr && wanted(scr.program)) {
+                return scr.program;
+            }
+        }
+    }
+    return nullptr;
+}
+
 void sfall_gl_scr_set_player(Program* program, Object* player)
 {
     // Also with one player in the world: somebody may join later.
-    if (state == nullptr || playerActorCount() < 1) {
+    // Et Tu's script changes everybody's (serverScreenChangedForOthers).
+    if (state == nullptr || playerActorCount() < 1 || serverScriptIsEtTuMechanics(program)) {
         return;
     }
 

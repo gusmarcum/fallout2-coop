@@ -100,6 +100,24 @@ Object* serverCompanionOwner(Program* program, Object* companion);
 // another player are not in the party as far as these three are concerned.
 bool serverCompanionNotForSale(Program* program, Object* companion);
 int serverCompanionsNotForSale(Program* program);
+// THE PARIAH DOG'S BAD LUCK IS ONE PLAYER'S. The dog takes the luck of the player it joins and
+// gives it back when it dies, to dude_obj both times, and that is the one who killed it. The
+// cursed player has the Jinxed perk. That player if `program` is the dog's and `object` is any
+// player, otherwise `object`.
+Object* serverJinxedPlayer(Program* program, Object* object);
+
+// ET TU'S NIGHT PERSON IS EACH PLAYER'S OWN. Its script keeps "has the points of the night" in
+// one global variable. False: not that script and variable, or not a co-op world.
+bool serverNightSwitchGet(Program* program, int var, int* value);
+bool serverNightSwitchSet(Program* program, int var, int value);
+// Is `program` that script?
+bool serverScriptIsEtTuMechanics(Program* program);
+// It has run for `done` after a change of screen: do its steps about one player for the others.
+void serverScreenChangedForOthers(Program* program, Object* done);
+// The skill points and perks of a level hang on two of its traits, which a load forgets until
+// the next change of screen: look at them for the one who is about to gain a level.
+void serverBeforeLevelUp(Object* player);
+
 // Drop all of the above (the world is being replaced).
 void serverScriptRulesForget();
 

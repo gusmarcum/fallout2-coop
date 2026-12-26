@@ -2873,6 +2873,92 @@ def prove_modtrait():
           "gained %s, the usual is %s, the trait gives 2 more" % (gained, usual))
 
 
+def prove_nighttwo():
+    # The same trait for two players at once, and a third without it. The script has one switch
+    # for the whole game: whoever it ran for got the points, the other never did (or lost points
+    # they were never given). Three wire players; only the one without the trait talks.
+    def number(out, pattern):
+        return int(re.findall(pattern, out)[-1])
+
+    def special(slot):
+        out = admin("stat %d" % slot, 0.0).lower()
+        return [number(out, r"\b%s\s+base \d+, current (\d+)" % name) for name in ("pe", "in")]
+
+    def unspent(slot):
+        return number(admin("sheet %d" % slot, 0.0), r"unspent (\d+)")
+
+    players = []
+    for name, numbers in (("Tester", "5 6 5 7 6 6 5 -1 -1 -1 13 -1"), ("Brother", "5 5 5 7 5 8 5 -1 -1 -1 13 -1"),
+                          ("Sister", "5 7 5 6 4 8 5 -1 -1 -1 -1 -1")):
+        player = Host()
+        time.sleep(1.0)
+        player.send("create %s" % numbers, 0.3)
+        player.send("login %s" % name, 2.0)
+        players.append(player)
+    third = players[2]
+    people = list({(row[1], row[2]): row for row in third.objects()
+                   if row[1] >> 24 == 1 and row[2] > 0 and row[1] not in (0x1000000, 0x1FFFF01)}.values())
+
+    def talk():
+        for row in people:
+            mark = len(logtext())
+            admin("place 2 %d" % (row[2] + 1), 0.1)
+            third.send("talk %d" % row[0], 1.2)
+            if "[dialog] ENTER" in logtext()[mark:]:
+                people[:] = [row]
+                for _ in range(3):
+                    admin("dend", 0.2)
+                return True
+        return False
+
+    slots = (0, 1, 2)
+    base = [special(slot) for slot in slots]
+    night = [[value + 2 for value in base[0]], [value + 2 for value in base[1]], base[2]]
+    if not expect_defect:
+        # A world an older version saved at night: the one switch is on (2), the points are given.
+        admin("gvar 4988 2", 0.1)
+        for name, value in zip(("pe", "in"), night[0]):
+            admin("stat 0 %s %d" % (name, value), 0.1)
+        given = special(0)
+        talk()
+        check("an older world's points of the night go by day", given == night[0] and [special(slot) for slot in slots] == base,
+              "%s, then %s" % (given, [special(slot) for slot in slots]))
+    talks, seen = [talk()], []
+    for skip in (16 * 60, 0, 12 * 60, 12 * 60):  # night, the same night again, day, night
+        if skip:
+            admin("timeskip %d" % skip, 0.8)
+        talks.append(talk())
+        seen.append([special(slot) for slot in slots])
+    check("the third player could talk to somebody", all(talks), str(talks))
+    fixed("both have the trait's points at night and neither by day", seen == [night, night, base, night],
+          "%s by day; then %s" % (base, seen))
+
+    # A level right after a load, before anybody opened a screen.
+    admin("timeskip %d" % (12 * 60), 0.8)
+    talk()
+    admin("save 9", 2.0)
+    admin("load 9", 5.0)
+    before = [unspent(slot) for slot in slots]
+    for slot in slots:
+        admin("xp %d 1000" % slot, 0.4)
+    gained = [unspent(slot) - before[slot] for slot in slots]
+    # A level counts the Intelligence a character was made with. The step about an older world has
+    # put the first player's 2 points into that number.
+    usual = [5 + 2 * base[slot][1] for slot in slots]
+    if not expect_defect:
+        usual[0] += 2 * 2
+    fixed("after a load a level gives both of them the trait's two skill points", gained == [usual[0] + 2, usual[1] + 2, usual[2]],
+          "gained %s, without the trait it would be %s" % (gained, usual))
+    admin("timeskip %d" % (12 * 60), 0.8)
+    talk()
+    admin("save 9", 2.0)
+    admin("load 9", 5.0)
+    loaded = [special(slot) for slot in slots]
+    talk()
+    again = [special(slot) for slot in slots]
+    fixed("a night that is saved and loaded gives the points once", loaded == night and again == night, "%s, then %s" % (loaded, again))
+
+
 def prove_modstory():
     global game
     # Fallout Et Tu's way to its ending, by a party of two. The Cathedral and the Military Base
@@ -4264,6 +4350,8 @@ try:
         prove_modending()
     elif what == "modtrait":
         prove_modtrait()
+    elif what == "nighttwo":
+        prove_nighttwo()
     elif what == "scriptperk":
         prove_scriptperk()
     elif what == "modwalk":

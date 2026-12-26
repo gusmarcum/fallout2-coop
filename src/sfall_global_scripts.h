@@ -28,6 +28,8 @@ void sfall_gl_scr_process_server(bool onWorldmap);
 void sfall_gl_scr_set_player(Program* program, Object* player);
 // The body of that player, or null.
 Object* sfall_gl_scr_player(Program* program);
+// The first running global script that `wanted` says yes to, or null.
+Program* sfall_gl_scr_find(bool (*wanted)(Program* program));
 
 int sfall_gl_scr_count();
 std::optional<unsigned int> sfall_gl_scr_next_timer_time();

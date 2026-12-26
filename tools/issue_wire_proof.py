@@ -501,6 +501,102 @@ def prove_deadrest():
     shutdown()
 
 
+def created_players(first, second):
+    """Two players with characters of their own: seven numbers, three tags and two traits each."""
+    pair = []
+    for name, sheet_line in (("Tester", first), ("Brother", second)):
+        client = Client(name)
+        time.sleep(1.5)
+        client.send("create %s" % sheet_line, 0.5)
+        client.send("login %s" % name, 2.5)
+        pair.append(client)
+    pair[0].net, pair[1].net = net_of_slot(0), net_of_slot(1)
+    return pair
+
+
+def prove_pariah():
+    # The pariah dog takes the luck of the player it joins and gives it back when it dies: to
+    # dude_obj, who is then the player who killed it. That one kept the other's luck for good and
+    # the cursed one stayed cursed. The second player is cursed here, the first one kills the dog.
+    # The Restoration Project's dog does it with set_pc_base_stat (--game rpu).
+    # And the dog's script ended with an error as soon as a player passed its roll of luck.
+    PARIAH_DOG, PARIAH_SCRIPT, BOZAR, FMJ_223, POWER_ARMOR = 16777600, 1098, 350, 34, 3
+    boot("desert1.map", extra={"F2_SERVER_PACE_MS": "25", "F2_SERVER_DEBUG_LOG": "1"})
+    host, second = created_players("5 6 5 5 5 9 5 -1 -1 -1 -1 -1", "5 5 5 5 5 5 10 -1 -1 -1 -1 -1")
+
+    def luck(slot):
+        found = re.findall(r"\blk\s+base (-?\d+), current (-?\d+)", admin("stat %d" % slot, 0.0).lower())
+        return int(found[-1][1]) if found else None
+
+    def spawn_dog():
+        admin_lines(["spawn %d 1 %d %d" % (PARIAH_DOG, at, PARIAH_SCRIPT)], 0.1)
+        return int(re.findall(r"\[evt\] SPAWN\s+net=(\d+) pid=%d" % PARIAH_DOG, logtext())[-1])
+
+    def dog_at():
+        moves = re.findall(r"MOVE\s+net=%d -?\d+->(\d+)" % dog, logtext())
+        return int(moves[-1]) if moves else at
+
+    def dog_dead():
+        return any("Dog" in line[0] and re.search("kill|die|dead", line[0]) for line in host.console())
+
+    at = int(re.findall(r"\[actors\] srv slot=0 obj=\S+ netId=\d+ pid=\S+ tile=(-?\d+)", logtext())[-1])
+    admin_lines(["xp 0 200000", "stat 0 st 9", "sp 0 400"] + ["skillup 0 1"] * 60
+                + ["giveto 0 %d" % FMJ_223] * 6 + ["giveto 0 %d" % BOZAR, "giveto 0 %d" % POWER_ARMOR], 0)
+    for pid, hand in ((POWER_ARMOR, 2), (BOZAR, 1)):
+        net = pack_net(host, pid)
+        host.send("invopen", 0.2)
+        host.send("invwield %s %d" % (net, hand), 0.4)
+        host.send("invclose", 0.1)
+    host.send("hand 1", 0.1)
+
+    # The first player goes away and the dog comes up beside the second. One dog at a time: each
+    # remembers the luck it took itself.
+    admin_lines(["place 0 %d" % (at + 1000), "stat 1 lk 2"], 0.1)
+    before = [luck(0), luck(1)]
+    dog = spawn_dog()
+    until = time.time() + 20
+    while time.time() < until and luck(1) == before[1]:  # it joins at the first roll that fails
+        admin_lines(["timeskip 1"], 0.5)
+    cursed = [luck(0), luck(1)]
+    check("the dog's bad luck is the second player's alone", cursed == [before[0], 1], "%s, then %s" % (before, cursed))
+
+    bursts = 0
+    while bursts < 8 and not dog_dead():
+        bursts += 1
+        admin("place 0 %d" % (dog_at() + 5), 0)
+        mark, until = len(turn_starts(host)), time.time() + 5
+        host.send("cstart", 0.3)
+        while time.time() < until:
+            turns = turn_starts(host)[mark:]
+            if turns and turns[-1] == host.net:
+                break
+            if turns and turns[-1] == second.net:
+                second.send("cendturn", 0.05)
+            time.sleep(0.05)
+        host.send("reload 1", 0.2)
+        # The dog stands still in the first player's turn: up beside it, the second out of the way.
+        tile = dog_at()
+        admin_lines(["place 1 %d" % (tile + 3000), "place 0 %d" % (tile + 1), "crithit 0"], 0)
+        host.send("cattack %d 2" % dog, 0.9)
+        for _ in range(3):
+            host.send("cendturn", 0.05)
+            second.send("cendturn", 0.15)
+    after = [luck(0), luck(1)]
+    check("the first player killed the dog", dog_dead(), "%d bursts, %s" % (bursts, [line[0] for line in host.console()][-4:]))
+    fixed("the one who was cursed has their luck back, the one who killed the dog keeps their own", after == before,
+          "%s before, %s cursed, %s after" % (before, cursed, after))
+
+    # Luck of 10 passes every roll.
+    admin_lines(["place 1 %d" % at, "stat 1 lk 10"], 0.1)
+    spawn_dog()
+    for _ in range(4):
+        admin_lines(["timeskip 1"], 0.4)
+    with open(os.path.join(gamedir, "f2_server-debug.log"), errors="replace") as log:
+        errors = re.findall(r"(Error during execution:[^\n]*)\n[^\n]*ecpariah", log.read(), re.I)
+    fixed("the dog's script goes on after a player passes its roll of luck", not errors, str(errors[:1]))
+    shutdown()
+
+
 def sheet(slot):
     return admin("sheet %d" % slot, 0.3)
 
@@ -6096,7 +6192,7 @@ modes = {"slavesale": prove_slavesale, "floorlight": prove_floorlight, "chestclo
          "twofloors": prove_twofloors, "stealalone": prove_stealalone, "stealends": prove_stealends,
          "stealcaught": prove_stealcaught, "boxring": prove_boxring, "boxear": prove_boxear,
          "boxdeath": prove_boxdeath,
-         "timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest, "deadrest": prove_deadrest,
+         "timer": prove_timer, "templexp": prove_templexp, "rest": prove_rest, "deadrest": prove_deadrest, "pariah": prove_pariah,
          "cancel": prove_cancel, "create": prove_create, "reach": prove_reach, "retry": prove_retry,
          "lvlsfx": prove_lvlsfx, "ownline": prove_ownline, "joinfreeze": prove_joinfreeze,
          "entryring": prove_entryring, "sneakrun": prove_sneakrun, "hostplace": prove_hostplace, "placewalk": prove_placewalk, "companions": prove_companions, "dogs": prove_dogs, "rocks": prove_rocks, "armoroff": prove_armoroff,

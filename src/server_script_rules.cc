@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <map>
+#include <string>
 #include <vector>
 
 #include "animation.h"
@@ -28,6 +29,9 @@
 #include "queue.h"
 #include "scripts.h"
 #include "server_players.h"
+#include "sfall_global_scripts.h"
+#include "sfall_global_vars.h"
+#include "stat.h"
 #include "tile.h"
 
 namespace fallout {
@@ -129,6 +133,7 @@ static void serverMirrorArmorGrant(int opcode, Program* program)
 
 static std::map<int, int> gCompanionOwners; // pid -> slot
 static int gLaddieSlot = -1;
+static int gJinxedSlot = -1; // the last player seen with the pariah dog's bad luck
 
 // Is this the program compiled from `name` (lower case, no extension)?
 static bool programIsNamed(Program* program, const char* name)
@@ -777,6 +782,7 @@ void serverScriptRulesForget()
     gLennyBox = nullptr;
     gMatchFighterSlot = -1;
     gLaddieSlot = -1;
+    gJinxedSlot = -1;
     for (DialogOpener& opener : gDialogOpeners) {
         opener.speaker = nullptr;
     }
@@ -850,6 +856,119 @@ Object* serverCompanionOwner(Program* program, Object* companion)
         slot = gLaddieSlot;
     }
     return slot >= 0 && slot < playerActorCount() && playerActorOnline(slot) ? playerActorAt(slot) : nullptr;
+}
+
+Object* serverJinxedPlayer(Program* program, Object* object)
+{
+    if (playerActorCount() < 2 || !programIsNamed(program, "ecpariah") || !playerActorIs(object)) {
+        return object;
+    }
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* player = playerActorAt(slot);
+        if (player != nullptr && perkGetRank(player, PERK_JINXED) > 0) {
+            gJinxedSlot = slot;
+            return player;
+        }
+    }
+    // The dying dog takes the perk away first and gives the luck back after it.
+    Object* player = gJinxedSlot >= 0 ? playerActorAt(gJinxedSlot) : nullptr;
+    return player != nullptr ? player : object;
+}
+
+#define GVAR_ETTU_NIGHT_PERSON 4988 // 0 no trait, 1 day, 2 night: the points are given
+
+bool serverScriptIsEtTuMechanics(Program* program)
+{
+    return serverDedicatedActive() && programIsNamed(program, "gl_fo1mechanics");
+}
+
+// Saved with the world, as the script's own variable is.
+static std::string nightSwitchKey(int slot)
+{
+    return "cpnight" + std::to_string(slot);
+}
+
+static int nightSwitchSlot(Program* program, int var)
+{
+    if (var != GVAR_ETTU_NIGHT_PERSON || !serverScriptIsEtTuMechanics(program)) {
+        return -1;
+    }
+
+    // A world from before 2.0.2 has the one variable, about the player its script was tied to.
+    int moved = 0;
+    if (!sfall_gl_vars_fetch("cpnightM", moved)) {
+        sfall_gl_vars_store("cpnightM", 1);
+        int old = gameGetGlobalVar(static_cast<GameGlobalVar>(var));
+        if (old != 0) {
+            int slot = playerActorSlotOf(sfall_gl_scr_player(program));
+            sfall_gl_vars_store(nightSwitchKey(slot >= 0 ? slot : 0).c_str(), old);
+        }
+    }
+    return playerActorSlotOf(scriptContextDude(program));
+}
+
+bool serverNightSwitchGet(Program* program, int var, int* value)
+{
+    int slot = nightSwitchSlot(program, var);
+    if (slot < 0) {
+        return false;
+    }
+    *value = 0;
+    sfall_gl_vars_fetch(nightSwitchKey(slot).c_str(), *value);
+    if (*value > 0) {
+        // The two skill points a level are not saved, and after a load the script gives them
+        // to one player only.
+        pcSetSkillPointsPerLevelModifier(playerActorAt(slot), 2);
+    }
+    return true;
+}
+
+bool serverNightSwitchSet(Program* program, int var, int value)
+{
+    int slot = nightSwitchSlot(program, var);
+    if (slot < 0) {
+        return false;
+    }
+    sfall_gl_vars_store(nightSwitchKey(slot).c_str(), value);
+    if (value == 0) {
+        pcSetSkillPointsPerLevelModifier(playerActorAt(slot), 0); // the trait is gone (Mutate!)
+    }
+    return true;
+}
+
+static void lookAtEtTuTraits(Program* program, Object* player)
+{
+    ServerActorScope scope(player);
+    for (const char* name : { "night_person", "skilled" }) {
+        int procedure = programFindProcedure(program, name);
+        if (procedure != -1) {
+            programExecuteProcedure(program, procedure);
+        }
+    }
+}
+
+void serverScreenChangedForOthers(Program* program, Object* done)
+{
+    if (playerActorCount() < 2 || !serverScriptIsEtTuMechanics(program)) {
+        return;
+    }
+    for (int slot = 0; slot < playerActorCount(); slot++) {
+        Object* player = playerActorAt(slot);
+        if (player != nullptr && player != done && playerActorOnline(slot) && !critterIsDead(player)) {
+            lookAtEtTuTraits(program, player);
+        }
+    }
+}
+
+void serverBeforeLevelUp(Object* player)
+{
+    if (!serverDedicatedActive() || !playerActorIs(player)) {
+        return;
+    }
+    Program* program = sfall_gl_scr_find(serverScriptIsEtTuMechanics);
+    if (program != nullptr) {
+        lookAtEtTuTraits(program, player);
+    }
 }
 
 static int slaveBuyersCustomerSlot(Program* program)

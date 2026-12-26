@@ -51,6 +51,7 @@
 #include "sfall_lists.h"
 #include "sfall_metarules.h"
 #include "server_players.h" // scriptContextDude
+#include "server_script_rules.h"
 #include "sfall_perks.h"
 #include "sfall_script_hooks.h"
 #include "skill.h"
@@ -162,7 +163,7 @@ static void setScriptStat(Program* program, const char* opcode, bool pc, bool bo
 {
     const ProgramValue value = programStackPopValue(program);
     const ProgramValue statArg = programStackPopValue(program);
-    Object* critter = pc ? gDude : programStackPopValue(program).asObject();
+    Object* critter = pc ? serverJinxedPlayer(program, scriptContextDude(program)) : programStackPopValue(program).asObject();
     if (!validateScriptStatArguments(opcode, critter, statArg)) {
         return;
     }
@@ -184,7 +185,7 @@ static void setScriptStat(Program* program, const char* opcode, bool pc, bool bo
 static void getScriptStat(Program* program, const char* opcode, bool pc, bool bonus)
 {
     const ProgramValue statArg = programStackPopValue(program);
-    Object* critter = pc ? gDude : programStackPopValue(program).asObject();
+    Object* critter = pc ? serverJinxedPlayer(program, scriptContextDude(program)) : programStackPopValue(program).asObject();
     int value = 0;
     if (validateScriptStatArguments(opcode, critter, statArg)) {
         Stat stat = static_cast<Stat>(statArg.asInt());

@@ -16,7 +16,9 @@
 #include "queue.h"
 #include "random.h"
 #include "scripts.h"
+#include "object.h" // gDude
 #include "server_players.h"
+#include "server_script_rules.h"
 #include "sfall_global_scripts.h"
 #include "skill.h"
 #include "worldmap.h"
@@ -175,10 +177,16 @@ void ScriptHookCall::call()
         _scriptRetVals = 0;
 
         // Co-op: a change of screen is nobody's own action, so a script that has changed a
-        // player's numbers sees that same player here, whoever leads the trip or talks
-        // (Fallout Et Tu's Night Person trait gives points at dusk and takes them at dawn).
-        ServerActorScope scope(_hookType == HOOK_GAMEMODECHANGE ? sfall_gl_scr_player(hook.program) : nullptr);
-        programExecuteProcedure(hook.program, hook.procedureIndex);
+        // player's numbers sees that same player here, whoever leads the trip or talks.
+        // Fallout Et Tu's traits are looked at for every player.
+        Object* player = _hookType == HOOK_GAMEMODECHANGE ? sfall_gl_scr_player(hook.program) : nullptr;
+        {
+            ServerActorScope scope(player);
+            programExecuteProcedure(hook.program, hook.procedureIndex);
+        }
+        if (_hookType == HOOK_GAMEMODECHANGE) {
+            serverScreenChangedForOthers(hook.program, player != nullptr ? player : gDude);
+        }
     }
 
     assert(_callStack.back() == this);

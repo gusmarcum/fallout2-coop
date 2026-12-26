@@ -230,10 +230,9 @@ new zip over the old files. Saves from 1.4.2 and later load.
   gain levels together with the first player, so they don't level up while that player is away.
 - After a load, a companion follows the nearest player until somebody recruits them again.
 - Restoration Project: the party-order hotkeys, Goris's faster robe animation and the faster walk
-  of a few characters do nothing in co-op. The pariah dog's bad luck can land on the wrong player.
+  of a few characters do nothing in co-op.
 - Et Tu: typing a question under "Tell me about", the car's hotkey, the motion scanner's marks on
-  the automap and the countdown picture in the Pip-Boy do nothing yet. The Night Person trait is
-  kept once for the whole party, so with two players it is not right for both.
+  the automap and the countdown picture in the Pip-Boy do nothing yet.
 
 ## Running your own server
 
