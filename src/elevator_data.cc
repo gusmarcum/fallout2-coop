@@ -359,7 +359,7 @@ void elevatorsDataInit()
     }
     memcpy(gElevatorConfiguredLevels, gElevatorLevels, sizeof(gElevatorConfiguredLevels));
 
-    char* elevatorsFileName;
+    char* elevatorsFileName = nullptr;
     configGetString(&gSfallConfig, SFALL_CONFIG_MISC_KEY, SFALL_CONFIG_ELEVATORS_FILE_KEY, &elevatorsFileName);
     if (elevatorsFileName == nullptr || *elevatorsFileName == '\0') {
         return;

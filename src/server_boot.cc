@@ -9,6 +9,7 @@
 #include "combat_ai.h"
 #include "critter.h"
 #include "debug.h"
+#include "elevator.h"
 #include "game.h"
 #include "game_memory.h"
 #include "inventory.h"
@@ -191,8 +192,13 @@ static int serverInitSubsystems(int argc, char** argv)
     //                      three render/text calls are benign no-ops, server_stubs).
     //   * mapSetEnteringLocation(-1,-1,-1) — the map-entry sim marker.
     // Dropped isoInit chrome: the window/rect bring-up, colorCycleInit,
-    // tileScrollBlockingEnable/LimitingEnable, interfaceInit, elevatorsInit,
-    // mapMakeMapsDirectory (a save-dir concern, deferred to the save pipeline).
+    // tileScrollBlockingEnable/LimitingEnable, interfaceInit, the art half of
+    // elevatorsInit, mapMakeMapsDirectory (a save-dir concern, deferred to the
+    // save pipeline).
+    //   * elevatorsDataInit() — where each elevator button leads. A mod's own
+    //                      Elevators.ini replaces the built-in Fallout 2 table; the
+    //                      server moves the riders, so it has to know it (bugs/139).
+    elevatorsDataInit();
     square_init();
 
     if (artInit() != 0) {
