@@ -576,6 +576,14 @@ CommandListener::~CommandListener()
 // A reply sink bound to one control-client fd. The fd is captured by value and no
 // caller lets the sink outlive the poll that made it, so a client dropped later in
 // that same poll cannot be written to through a stale copy.
+// A web page open on this computer can reach the command channel too, and what it posts
+// would be run line by line. Its request always starts with "POST /path HTTP/1.1".
+static bool commandLineIsWebRequest(const std::string& line)
+{
+    const size_t at = line.rfind(" HTTP/1.");
+    return at != std::string::npos && at + 9 == line.size() && line[0] >= 'A' && line[0] <= 'Z';
+}
+
 static CommandListener::ReplyFn commandReplySink(NetSocket replyFd)
 {
     return [replyFd](const char* text) {
@@ -751,7 +759,15 @@ void CommandListener::pollCommands(const std::function<void(const char* line, co
                 end--;
             }
             if (end > startPos) {
-                pending.push_back({ client.fd, client.inbuf.substr(startPos, end - startPos) });
+                std::string text = client.inbuf.substr(startPos, end - startPos);
+                if (commandLineIsWebRequest(text)) {
+                    fprintf(stderr, "f2_server: a web request on the command channel, dropped\n");
+                    client.inbuf.clear();
+                    startPos = 0;
+                    closed = true;
+                    break;
+                }
+                pending.push_back({ client.fd, std::move(text) });
             }
             startPos = nl + 1;
         }

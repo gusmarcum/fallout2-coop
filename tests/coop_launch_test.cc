@@ -127,6 +127,11 @@ int main()
     }
     check("ends with its own number", !child.running() && child.exitCode() == 7);
     check("its text is in the file and it saw its own settings only", read(log).find("child name=Bob old=gone") == 0);
+#ifdef _WIN32
+    const HANDLE busy = CreateFileA(log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    check("a second one does not start while the first writes its text", !child.start("", { { "F2_SERVER_TESTCHILD", "1" } }, log) && child.logBusy());
+    CloseHandle(busy);
+#endif
     remove(log);
 
     // The console, against a small server.
@@ -185,7 +190,7 @@ int main()
     const NetSocket second = ::socket(AF_INET, SOCK_STREAM, 0);
     address.sin_port = 0;
     ::bind(second, reinterpret_cast<sockaddr*>(&address), sizeof(address));
-    ::listen(second, 1);
+    ::listen(second, 8);
     ::getsockname(second, reinterpret_cast<sockaddr*>(&address), &length);
     console.openAt("localhost:" + std::to_string(ntohs(address.sin_port)));
     for (int wait = 0; wait < 300 && !console.connected() && !console.closed(); wait++) {
@@ -193,6 +198,15 @@ int main()
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     check("a server at another address is found", console.connected());
+
+    // A name can stand for several addresses: nobody at the first, no answer at all from
+    // the second (a network for examples), the server at the third.
+    console.openAny({ htonl(0x7F000002), htonl(0xC0000201), htonl(INADDR_LOOPBACK) }, ntohs(address.sin_port));
+    for (int wait = 0; wait < 1200 && !console.connected() && !console.closed(); wait++) {
+        console.poll(line);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check("also when only its last address answers", console.connected());
     netCloseSocket(second);
 
     printf("%s: %d failed\n", failures == 0 ? "PASS" : "FAIL", failures);

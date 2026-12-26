@@ -18,6 +18,9 @@ client must run the same version.
 
 - **A wrong address says so right away.** Before, you made a whole character first and only then heard that
   the server could not be reached. This also goes for `join.cmd`.
+- **A web page can no longer talk to the server's admin console.** The console only listens on the host's
+  own computer, but a page open in a browser there could still send it commands such as `quit`. It is off
+  by default in `start-server.cmd`.
 
 ## v2.0.5 (2026-12-26)
 

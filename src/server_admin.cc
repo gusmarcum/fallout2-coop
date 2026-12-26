@@ -2194,9 +2194,12 @@ bool serverAdminLine(const char* line,
 
         char slotText[32];
         const char* label = splitVerb(rest != nullptr ? rest : "", slotText, sizeof(slotText));
-        int slot = parseSlot(slotText);
+        // `save auto` goes where the next autosave would go, so no save anybody made
+        // on purpose is written over.
+        const bool intoAutosaves = strcmp(slotText, "auto") == 0;
+        int slot = intoAutosaves ? kAutosaveSlot : parseSlot(slotText);
         if (slot < 0) {
-            snprintf(msg, sizeof(msg), "save: want a slot number 1-%d", kAdminSlotCount);
+            snprintf(msg, sizeof(msg), "save: want a slot number 1-%d, or auto", kAdminSlotCount);
             reply(msg);
             return true;
         }
@@ -2218,6 +2221,10 @@ bool serverAdminLine(const char* line,
         if (partyWiped()) {
             reply("save: not now (everybody is dead)");
             return true;
+        }
+        if (intoAutosaves) {
+            slot = autosavePickSlot();
+            label = "autosave";
         }
         if (!adminWriteSave(slot, label)) {
             snprintf(msg, sizeof(msg), "save: FAILED writing slot %d (error %d) - run with F2_SERVER_DEBUG_LOG=1 and read f2_server-debug.log for the step that failed",

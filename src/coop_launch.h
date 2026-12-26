@@ -11,6 +11,7 @@
 
 #include <string>
 #include <utility>
+#include <chrono>
 #include <vector>
 
 namespace fallout {
@@ -82,6 +83,9 @@ public:
     // Has it come far enough to have a window of its own?
     bool windowReady();
     void kill();
+    // start() failed because another program is writing the log: the same thing,
+    // started from this folder before.
+    bool logBusy() const { return _logBusy; }
     // Lets go of it: it goes on without this program.
     void forget();
 
@@ -93,6 +97,7 @@ private:
     long long _startedMs = 0;
 #endif
     int _exitCode = 0;
+    bool _logBusy = false;
 };
 
 // Whether f2_server is in the folder this program is in.
@@ -149,8 +154,10 @@ public:
 
     void open(int port);
     // The same towards another computer, "address:port": only to see whether a server
-    // answers there. A name is looked up first, which may take a moment.
+    // answers there. A name is looked up first, which may take a moment, and may stand
+    // for several addresses: they are tried one after the other, as the game does.
     void openAt(const std::string& address);
+    void openAny(const std::vector<uint32_t>& ips, int port); // in network order
     void close();
     bool connected() const { return _state == State::Open; }
     bool closed() const { return _state == State::Closed; }
@@ -166,12 +173,16 @@ private:
     };
 
     void begin(uint32_t ip, int port);
+    void tryNext();
     void pump();
 
     State _state = State::Closed;
     intptr_t _socket = -1;
     std::string _in;
     std::string _out;
+    std::vector<uint32_t> _untried;
+    int _port = 0;
+    std::chrono::steady_clock::time_point _since;
 };
 
 } // namespace fallout

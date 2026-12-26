@@ -538,6 +538,32 @@ bool settingsSave()
     return gameConfigSave();
 }
 
+void settingsReload()
+{
+    if (!gameConfigReload()) {
+        return;
+    }
+    for (auto& entry : settingsRegistry) {
+        if (entry.descriptor.commandLineOverride) {
+            continue;
+        }
+        const SettingValue live = entry.getValue();
+        entry.restartValue.reset();
+        entry.read();
+        // What only counts from the next start on must not change under a running
+        // program. The window's size and mode are looked at once, when it opens.
+        const std::string& id = entry.descriptor.id;
+        if (entry.descriptor.applyPolicy == SettingApplyPolicy::Restart
+            && id != "screen.resolution_x" && id != "screen.resolution_y" && id != "screen.windowed") {
+            const SettingValue saved = entry.getValue();
+            if (!(saved == live)) {
+                entry.setValue(live);
+                entry.restartValue = saved;
+            }
+        }
+    }
+}
+
 bool settingsExit(bool shouldSave)
 {
     if (shouldSave) {

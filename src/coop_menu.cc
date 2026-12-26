@@ -269,6 +269,13 @@ static void noteChanges(const CoopServerInfo& before, const CoopServerInfo& afte
             addEvent(line);
         }
     }
+    for (const CoopServerPlayer& player : before.players) {
+        // Not in the save that was loaded.
+        if (player.online && playerIn(after, player.name) == nullptr) {
+            snprintf(line, sizeof(line), text(2003, "%s left"), player.name.c_str());
+            addEvent(line);
+        }
+    }
     if (!after.place.empty() && !before.place.empty() && after.place != before.place) {
         snprintf(line, sizeof(line), text(2005, "The party is in %s"), after.place.c_str());
         addEvent(line);
@@ -534,6 +541,7 @@ static bool messageBox(const char* title, const std::string& message, bool quest
     }
     debugPrint("coop-menu: %s: %s | %s\n", question ? "asked" : "told", title, message.c_str());
     fprintf(stderr, "coop-menu: %s: %s | %s\n", question ? "asked" : "told", title, message.c_str());
+    mainMenuShowSubscreen(true); // the screen may still be faded out for the first panel
     const DialogBoxOptions options = question ? DialogBoxOptions::Large | DialogBoxOptions::YesNoButtons : DialogBoxOptions::Large;
     return showDialogBox(title, body.data(), static_cast<int>(body.size()), 169, 116, COLOR_AMBER, nullptr, COLOR_AMBER, options) == 1;
 }
@@ -548,12 +556,19 @@ static bool ask(const char* title, const std::string& message)
     return messageBox(title, message, true);
 }
 
-// Shows a line until `done` says so. False when the player pressed Back first.
-static bool waitFor(const std::string& line, unsigned int limitMs, bool canStop, const std::function<bool()>& done)
+enum class Wait {
+    Done,
+    Back,
+    TimeUp,
+};
+
+// Shows a line until `done` says so. Without a Back button nothing cuts it short but the
+// time: closing the window must not end a save half way.
+static Wait waitFor(const std::string& line, unsigned int limitMs, bool canStop, const std::function<bool()>& done)
 {
     MenuWindow window(340, canStop ? 130 : 90);
     if (!window.ok()) {
-        return false;
+        return Wait::Back;
     }
     window.plate();
     window.writeCentered(kFontLabel, 34, line, COLOR_DARK_YELLOW);
@@ -565,15 +580,15 @@ static bool waitFor(const std::string& line, unsigned int limitMs, bool canStop,
     const unsigned int start = SDL_GetTicks();
     while (!done()) {
         const int key = inputGetInput();
-        if (canStop && (key == kKeyBack || key == KEY_ESCAPE)) {
-            return false;
+        if (canStop && (key == kKeyBack || key == KEY_ESCAPE || wantsOut())) {
+            return Wait::Back;
         }
-        if (SDL_GetTicks() - start > limitMs || wantsOut()) {
-            return false;
+        if (SDL_GetTicks() - start > limitMs) {
+            return Wait::TimeUp;
         }
         scheduler.finishUpdate();
     }
-    return true;
+    return Wait::Done;
 }
 
 // ---------------------------------------------------------------------------
@@ -826,7 +841,7 @@ static int pickSave(bool withNewGame)
                 window.picture("coopmenw.png", 366, 58, kPreviewWidth, kPreviewHeight, true);
             }
 
-            blitBuffer2D(background.getBuffer(), 396, 253, 164, 60, window.buffer(), 396, 253);
+            blitBuffer2D(background.getBuffer(), 396, 251, 164, 62, window.buffer(), 396, 251);
             int y = 251;
             for (const std::string& detail : rows[selected].details) {
                 window.write(kFontText, 398, y, detail, rows[selected].readable ? COLOR_GREEN : COLOR_AMBER, 162);
@@ -993,6 +1008,9 @@ static bool askWho(const char* title, const char* button, bool withAddress, Coop
             if (char* clipboard = SDL_GetClipboardText()) {
                 std::string pasted;
                 for (const char* ch = clipboard; *ch != '\0' && *ch != '\n'; ch++) {
+                    if (isAddress && *ch == ' ' && !pasted.empty()) {
+                        break; // "10.147.17.23   (ZeroTier)", as the server screen has it
+                    }
                     if (allowedIn(isAddress, static_cast<unsigned char>(*ch)) && pasted.size() < fields[active].limit) {
                         pasted.push_back(*ch);
                     }
@@ -1056,6 +1074,7 @@ static bool playAs(const std::string& name, const std::string& address)
         { "F2_PLAYER_NAME", name },
         { "F2_PLAYER_CREATE", "ask" },
         { "F2_ALLOW_SECOND_COPY", "1" }, // this menu is the first
+        { "F2_FROM_MENU", "1" }, // what it tells the player names the menu, not join.cmd
     };
     // Test hook: recorded keys for the game, as F2_INPUT_REPLAY has them for the menu.
     if (const char* replay = getenv("F2_MENU_GAME_REPLAY")) {
@@ -1085,6 +1104,8 @@ static bool playAs(const std::string& name, const std::string& address)
         backgroundSoundResume();
     }
     gCloseRequested = false; // the close button of the other window, not of this one
+    mainMenuForgetExit();
+    settingsReload(); // the volume and so on may have been changed in the game
     gInfoTime = SDL_GetTicks() - 2000; // ask the server at once who is still in
     keyboardReset();
     inputEventQueueReset();
@@ -1142,22 +1163,47 @@ static bool startServer(int slot)
 
     fprintf(stderr, "coop-menu: starting the server, slot %d, port %s\n", slot, port.c_str());
     if (!gServer.start("f2_server", set, kServerLogPath)) {
+        if (gServer.logBusy()) {
+            // A second menu in this folder: the first one's server is there.
+            gLookingForServer = true;
+            gConsole.open(consolePort());
+            waitFor(text(2090, "LOOKING FOR THE GAME"), 5000, true, []() { return coopMenuServerRunning() || !gLookingForServer; });
+            if (coopMenuServerRunning()) {
+                tell(text(2087, "Your server is running"), text(2096, "It was started from this folder before and goes on where it is. For another save, use LOAD A SAVE."));
+                return true;
+            }
+            forgetServer();
+            tell(text(2033, "The server did not start"), text(2097, "Another program has coop-server.log in this folder open. Close it, then try again."));
+            return false;
+        }
         tell(text(2033, "The server did not start"), text(2034, "f2_server.exe could not be started. Put all the files of the release into this folder again."));
         return false;
     }
 
     gConnectTime = SDL_GetTicks();
-    const bool ready = waitFor(slot > 0 ? text(2035, "LOADING THE WORLD") : text(2036, "MAKING THE WORLD"), 90000, true, [&]() {
-        return !gServer.running() || (gHaveInfo && gInfo.worldLoaded);
+    bool consoleTaken = false; // the port after ours: then we would never hear from it
+    unsigned int lookTime = gConnectTime;
+    const Wait ready = waitFor(slot > 0 ? text(2035, "LOADING THE WORLD") : text(2036, "MAKING THE WORLD"), 180000, true, [&]() {
+        const unsigned int now = SDL_GetTicks();
+        if (!gHaveInfo && now - lookTime >= 1000) {
+            lookTime = now;
+            consoleTaken = serverLogSays("command channel disabled");
+        }
+        return consoleTaken || !gServer.running() || (gHaveInfo && gInfo.worldLoaded);
     });
-    if (ready && gServer.running()) {
+    if (ready == Wait::Done && !consoleTaken && gServer.running()) {
         addEvent(text(2037, "The server is running"));
         return true;
     }
 
     if (gServer.running()) {
-        gServer.kill(); // Back was pressed, or it hangs. Nobody was in it yet.
-    } else if (serverLogSays("bind(")) {
+        gServer.kill(); // Nobody was in it yet.
+    }
+    if (ready == Wait::Back) {
+        // The player's own wish.
+    } else if (ready == Wait::TimeUp) {
+        tell(text(2033, "The server did not start"), text(2095, "It was still not ready after three minutes. The reason may be at the end of coop-server.log in this folder."));
+    } else if (consoleTaken || serverLogSays("bind(")) {
         tell(text(2033, "The server did not start"), text(2038, "Another server is running on this computer already. Close it first, or pick another port in Options."));
     } else {
         tell(text(2033, "The server did not start"), text(2039, "The reason is at the end of coop-server.log in this folder."));
@@ -1170,14 +1216,14 @@ static bool sendAndWait(const std::string& command, const char* line)
 {
     gCommandAnswer.clear();
     gConsole.send(command);
-    return waitFor(line, 15000, false, []() { return !gCommandAnswer.empty() || !coopMenuServerRunning(); })
+    return waitFor(line, 15000, false, []() { return !gCommandAnswer.empty() || !coopMenuServerRunning(); }) == Wait::Done
         && !gCommandAnswer.empty();
 }
 
 static bool saveNow()
 {
-    const std::string command = "save " + std::to_string(kQuickSaveSlot) + " quicksave";
-    if (sendAndWait(command, text(2040, "SAVING")) && gCommandAnswer.compare(0, 12, "save: wrote ") == 0) {
+    // Into the autosaves: the quicksave may be a newer game than the one being played.
+    if (sendAndWait("save auto", text(2040, "SAVING")) && gCommandAnswer.compare(0, 12, "save: wrote ") == 0) {
         addEvent(text(2041, "Game saved"));
         return true;
     }
@@ -1204,6 +1250,18 @@ static std::string cannotSaveReason()
     return text(2044, "The server could not write the save.");
 }
 
+// "Still playing: friend, sister. ", or nothing when nobody is in.
+static std::string whoIsIn()
+{
+    std::string names;
+    for (const CoopServerPlayer& player : gInfo.players) {
+        if (player.online) {
+            names += (names.empty() ? "" : ", ") + player.name;
+        }
+    }
+    return names.empty() ? names : std::string(text(2093, "Still playing:")) + " " + names + ". ";
+}
+
 // False when the player would rather go on.
 static bool saveAndStop()
 {
@@ -1212,7 +1270,7 @@ static bool saveAndStop()
         return false;
     }
     gConsole.send("quit");
-    if (!waitFor(text(2047, "STOPPING THE SERVER"), 15000, false, []() { return !coopMenuServerRunning(); })) {
+    if (waitFor(text(2047, "STOPPING THE SERVER"), 15000, false, []() { return !coopMenuServerRunning(); }) != Wait::Done) {
         gServer.kill();
     }
     forgetServer();
@@ -1336,15 +1394,18 @@ static void serverScreen(const std::string& name)
                 tell(text(2045, "Not saved"), cannotSaveReason() + " " + text(2061, "Try again in a moment."));
             } else if (pressed == kLoad) {
                 const int slot = pickSave(false);
-                if (slot > 0 && ask(text(2017, "LOAD A SAVE"), text(2062, "Everybody who is playing goes back to that save. What happened since is lost. Load it?"))) {
+                if (slot > 0 && ask(text(2017, "LOAD A SAVE"), text(2062, "Everybody who is playing goes back to that save. What happened since is lost. Somebody who has no character in it is sent out and can join again. Load it?"))) {
                     if (sendAndWait("load " + std::to_string(slot), text(2035, "LOADING THE WORLD")) && gCommandAnswer.find("reloading") != std::string::npos) {
                         addEvent(text(2063, "Save loaded"));
                     } else {
                         tell(text(2064, "Not loaded"), nobodyPlayedYet() ? text(2089, "Nobody has played yet.") : text(2065, "The server could not load that save."));
                     }
                 }
-            } else if (pressed == kStop && saveAndStop()) {
-                return;
+            } else if (pressed == kStop) {
+                const std::string others = whoIsIn();
+                if ((others.empty() || ask(text(2051, "SAVE AND STOP"), others + text(2094, "The game ends for them too. Save and stop?"))) && saveAndStop()) {
+                    return;
+                }
             }
         }
         if (pressed == kPlay) {
@@ -1356,7 +1417,7 @@ static void serverScreen(const std::string& name)
     }
 
     forgetServer();
-    tell(text(2066, "The server has stopped"), text(2067, "It ended by itself. Host Game starts it again from the newest autosave. The reason may be at the end of coop-server.log in this folder."));
+    tell(text(2066, "The server has stopped"), text(2067, "It ended by itself. Host Game starts it again: pick the newest save. The reason may be at the end of coop-server.log in this folder."));
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,7 +1487,13 @@ static void host()
                 continue;
             }
         }
-        if (!haveName(who)) {
+        if (slot == 0) {
+            // A new game is a new character: ask, with the last name filled in.
+            if (!askWho(coopMenuHostLabel(), text(2068, "NEXT"), false, who)) {
+                continue;
+            }
+            coopJoinSettingsWrite(kJoinSettingsPath, who);
+        } else if (!haveName(who)) {
             return;
         }
         if (startServer(slot)) {
@@ -1450,17 +1517,20 @@ void coopMenuHost()
 static bool somebodyAnswers(const std::string& address)
 {
     CoopConsole server;
-    server.openAt(address);
-    const unsigned int start = SDL_GetTicks();
-    waitFor(text(2090, "LOOKING FOR THE GAME"), 10000, true, [&]() {
+    bool asked = false;
+    const Wait answer = waitFor(text(2090, "LOOKING FOR THE GAME"), 12000, true, [&]() {
         std::string line;
+        if (!asked) {
+            asked = true;
+            server.openAt(address); // with the line on the screen: looking up a name takes a while
+        }
         server.poll(line);
         return server.connected() || server.closed();
     });
     if (server.connected()) {
         return true;
     }
-    if (server.closed() || SDL_GetTicks() - start >= 10000) {
+    if (answer != Wait::Back) {
         tell(text(2091, "Nobody answers"), text(2092, "No server at that address. Is the host playing, and is the address right? The host's Windows Firewall must let f2_server.exe through."));
     }
     return false;
@@ -1583,6 +1653,7 @@ static void options()
             }
         } else if (pressed == kGame) {
             doPreferences(true);
+            settingsReload(); // it may have changed the size, too
         }
     }
     if (changed) {
@@ -1599,13 +1670,17 @@ void coopMenuOptions()
 
 bool coopMenuMayExit()
 {
+    // Left set, a wish to quit answers every question with yes.
+    _game_user_wants_to_quit = GAME_QUIT_REQUEST_NONE;
     gCloseRequested = false;
     if (!coopMenuServerRunning()) {
         return true;
     }
     mainMenuBeginSubscreen();
-    const bool stopped = ask(text(2087, "Your server is running"), text(2088, "Save the game, stop the server and exit?")) && saveAndStop();
+    const bool stopped = ask(text(2087, "Your server is running"), whoIsIn() + text(2088, "Save the game, stop the server and exit?")) && saveAndStop();
     mainMenuCancelSubscreen();
+    gCloseRequested = false; // pressed again while the question was up
+    mainMenuForgetExit();
     return stopped;
 }
 

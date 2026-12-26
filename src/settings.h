@@ -352,6 +352,8 @@ CombatDifficulty settingsCombatDifficultyInForce();
 
 bool settingsInit(bool isMapper, int argc, char** argv);
 bool settingsSave();
+// Takes over what another process (the game the co-op menu started) wrote to the file.
+void settingsReload();
 void settingsWriteToConfig(bool onlyAdd = false);
 bool settingsExit(bool shouldSave);
 void settingsMarkCommandLineOverride(const char* section, const char* key);

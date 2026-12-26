@@ -188,6 +188,12 @@ EM_ASYNC_JS(void, do_save_idbfs_gameconfig, (), {
 // clang-format on
 #endif
 
+// Reads the active config file again, over what is in memory.
+bool gameConfigReload()
+{
+    return gGameConfigInitialized && configRead(&gGameConfig, gGameConfigFilePath, false);
+}
+
 // Saves game config into the active config file.
 //
 // 0x444C14 gconfig_save

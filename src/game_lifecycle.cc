@@ -475,7 +475,9 @@ void gameExit()
     windowClose();
     messageListRepositoryExit();
     dbCloseAll();
-    settingsExit(true);
+    // The co-op menu saves when something is changed in it. Here it would put back what
+    // the games it started have changed since.
+    settingsExit(!coopMenuActive());
     contentConfigExit();
     sfallConfigExit();
 }

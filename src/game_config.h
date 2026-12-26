@@ -83,6 +83,7 @@ extern char gGameConfigFilePath[];
 
 bool gameConfigInit(bool isMapper, int argc, char** argv);
 bool gameConfigSave();
+bool gameConfigReload();
 bool gameConfigExit(bool shouldSave);
 
 } // namespace fallout

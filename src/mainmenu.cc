@@ -948,6 +948,11 @@ void mainMenuRequestExit()
     gMainMenuExitRequested = true;
 }
 
+void mainMenuForgetExit()
+{
+    gMainMenuExitRequested = false;
+}
+
 // NOTE: Inlined.
 //
 // 0x481C88 main_menu_fatal_error

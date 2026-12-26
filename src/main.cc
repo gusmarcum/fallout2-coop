@@ -1524,6 +1524,7 @@ static void viewerTellOtherFiles(ClientConnection& conn)
 
 static void viewerTellWhyItEnded(ClientConnection& conn)
 {
+    const bool fromMenu = getenv("F2_FROM_MENU") != nullptr;
     if (conn.otherData()) {
         viewerTellOtherData(conn);
     } else if (conn.loadFailed()) {
@@ -1538,17 +1539,20 @@ static void viewerTellWhyItEnded(ClientConnection& conn)
             "Everyone needs the same release.", "Update, then join again.");
     } else if (conn.worldFull()) {
         viewerTellPlayer("The server would not let you in.", "This world already has 8 characters.",
-            "Join with one of their names (delete", "join-settings.cmd) or ask the host.");
+            fromMenu ? "Join with one of their names," : "Join with one of their names (delete",
+            fromMenu ? "or ask the host." : "join-settings.cmd) or ask the host.");
     } else if (conn.blobLoaded() && !conn.everBoundToSlot()) {
         // Sent the world and never given a character: the server refused the login.
         char who[64];
         const char* name = getenv("F2_PLAYER_NAME");
         snprintf(who, sizeof(who), "Is %.31s already playing?", name != nullptr ? name : "that name");
         viewerTellPlayer("The server would not let you in.", who,
-            "Close that game, or use another name", "(delete join-settings.cmd). Then retry.");
+            "Close that game, or use another name",
+            fromMenu ? "under Join Game. Then retry." : "(delete join-settings.cmd). Then retry.");
     } else {
         viewerTellPlayer("Lost the connection to the server.", "It may have stopped, or the network",
-            "dropped. Start join.cmd again", "to get back in.");
+            fromMenu ? "dropped. Use Join Game (or Play, if" : "dropped. Start join.cmd again",
+            fromMenu ? "you are the host) to get back in." : "to get back in.");
     }
 }
 
@@ -1615,8 +1619,10 @@ static int mainClientViewer(const char* connectSpec)
                 // The connection for playing would fail the same way, only after a
                 // character was made for nothing.
                 fprintf(stderr, "client-viewer: nobody answers at %s:%d\n", host, port);
+                const bool fromMenu = getenv("F2_FROM_MENU") != nullptr;
                 viewerTellPlayer("Could not reach the server.", "Is it running, and is the address",
-                    "right? It is in join-settings.cmd.", "Then start join.cmd again.");
+                    fromMenu ? "right? Join Game asks for it." : "right? It is in join-settings.cmd.",
+                    fromMenu ? "Then try again." : "Then start join.cmd again.");
                 return 1;
             }
         }
@@ -1723,6 +1729,9 @@ static int mainClientViewer(const char* connectSpec)
                 // of the host for a brand-new name). Never silently invent a
                 // character the player backed out of.
                 debugPrint("client-viewer: character creation cancelled\n");
+                if (getenv("F2_FROM_MENU") != nullptr) {
+                    return 0; // back to the menu, as Cancel does in the game for one player
+                }
             }
         }
     }

@@ -67,12 +67,12 @@
 {2059}{}{WHAT HAPPENED}
 {2060}{}{Address copied}
 {2061}{}{Try again in a moment.}
-{2062}{}{Everybody who is playing goes back to that save. What happened since is lost. Load it?}
+{2062}{}{Everybody who is playing goes back to that save. What happened since is lost. Somebody who has no character in it is sent out and can join again. Load it?}
 {2063}{}{Save loaded}
 {2064}{}{Not loaded}
 {2065}{}{The server could not load that save.}
 {2066}{}{The server has stopped}
-{2067}{}{It ended by itself. Host Game starts it again from the newest autosave. The reason may be at the end of coop-server.log in this folder.}
+{2067}{}{It ended by itself. Host Game starts it again: pick the newest save. The reason may be at the end of coop-server.log in this folder.}
 {2068}{}{NEXT}
 {2069}{}{New game}
 {2070}{}{Its autosaves and quicksave will replace the ones in this folder as you play. To keep them, make a copy of the folder first. Start a new game?}
@@ -98,3 +98,8 @@
 {2090}{}{LOOKING FOR THE GAME}
 {2091}{}{Nobody answers}
 {2092}{}{No server at that address. Is the host playing, and is the address right? The host's Windows Firewall must let f2_server.exe through.}
+{2093}{}{Still playing:}
+{2094}{}{The game ends for them too. Save and stop?}
+{2095}{}{It was still not ready after three minutes. The reason may be at the end of coop-server.log in this folder.}
+{2096}{}{It was started from this folder before and goes on where it is. For another save, use LOAD A SAVE.}
+{2097}{}{Another program has coop-server.log in this folder open. Close it, then try again.}

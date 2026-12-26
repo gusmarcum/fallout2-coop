@@ -207,6 +207,9 @@ static const char* const kNetworks[][2] = {
     { "hamachi", "Hamachi" },
 #ifndef _WIN32
     { "zt", "ZeroTier" },
+#ifdef __APPLE__
+    { "feth", "ZeroTier" },
+#endif
     { "ham", "Hamachi" },
 #endif
 };
@@ -382,6 +385,7 @@ bool CoopProcess::start(const std::string& program, const CoopEnvironment& set, 
 {
     forget();
     _exitCode = 0;
+    _logBusy = false;
 
     // The user's folder names in the environment may have any letters in them, so
     // it goes through as UTF-8 and comes back as it was.
@@ -415,6 +419,10 @@ bool CoopProcess::start(const std::string& program, const CoopEnvironment& set, 
     if (logPath != nullptr) {
         SECURITY_ATTRIBUTES inherit = { sizeof(inherit), nullptr, TRUE };
         log = CreateFileA(logPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (log == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION) {
+            _logBusy = true;
+            return false;
+        }
         nothing = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
         startup.dwFlags = STARTF_USESTDHANDLES;
         startup.hStdInput = nothing;
@@ -652,6 +660,7 @@ CoopConsole::~CoopConsole()
 void CoopConsole::open(int port)
 {
     close();
+    _untried.clear();
     if (netPlatformInit()) {
         begin(htonl(INADDR_LOOPBACK), port);
     }
@@ -660,6 +669,7 @@ void CoopConsole::open(int port)
 void CoopConsole::openAt(const std::string& address)
 {
     close();
+    _untried.clear();
     const size_t colon = address.rfind(':');
     if (colon == std::string::npos || !netPlatformInit()) {
         return;
@@ -670,10 +680,35 @@ void CoopConsole::openAt(const std::string& address)
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* found = nullptr;
     if (::getaddrinfo(address.substr(0, colon).c_str(), nullptr, &hints, &found) == 0 && found != nullptr) {
-        sockaddr_in first;
-        memcpy(&first, found->ai_addr, sizeof(first));
+        std::vector<uint32_t> ips;
+        for (const addrinfo* one = found; one != nullptr; one = one->ai_next) {
+            sockaddr_in ip;
+            memcpy(&ip, one->ai_addr, sizeof(ip));
+            if (std::find(ips.begin(), ips.end(), ip.sin_addr.s_addr) == ips.end()) {
+                ips.push_back(ip.sin_addr.s_addr);
+            }
+        }
         ::freeaddrinfo(found);
-        begin(first.sin_addr.s_addr, atoi(address.c_str() + colon + 1));
+        openAny(ips, atoi(address.c_str() + colon + 1));
+    }
+}
+
+void CoopConsole::openAny(const std::vector<uint32_t>& ips, int port)
+{
+    close();
+    _untried = ips;
+    _port = port;
+    if (netPlatformInit()) {
+        tryNext();
+    }
+}
+
+void CoopConsole::tryNext()
+{
+    while (_state == State::Closed && !_untried.empty()) {
+        const uint32_t ip = _untried.front();
+        _untried.erase(_untried.begin());
+        begin(ip, _port);
     }
 }
 
@@ -692,6 +727,7 @@ void CoopConsole::begin(uint32_t ip, int port)
     address.sin_port = htons(static_cast<uint16_t>(port));
     _socket = static_cast<intptr_t>(fd);
     _state = State::Connecting;
+    _since = std::chrono::steady_clock::now();
     if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
         _state = State::Open;
         return;
@@ -738,6 +774,12 @@ void CoopConsole::pump()
         FD_SET(fd, &failed);
         timeval now = { 0, 0 };
         if (::select(static_cast<int>(fd) + 1, nullptr, &writable, &failed, &now) <= 0) {
+            // An address nobody has just stays silent, so do not wait long for it
+            // while there is another one.
+            if (!_untried.empty() && std::chrono::steady_clock::now() - _since > std::chrono::milliseconds(2500)) {
+                close();
+                tryNext();
+            }
             return;
         }
         int error = 0;
@@ -750,6 +792,7 @@ void CoopConsole::pump()
 #endif
         if (error != 0 || !FD_ISSET(fd, &writable)) {
             close();
+            tryNext();
             return;
         }
         _state = State::Open;

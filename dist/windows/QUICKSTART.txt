@@ -10,7 +10,7 @@ HOST
    original game from it.
 2. Extract this zip into that folder, next to master.dat.
 3. Double-click fallout2-ce.exe and pick HOST GAME. Pick NEW GAME, or a save to
-   go on from, and type a character name. The server starts by itself and puts
+   go on from, and type a name when it asks. The server starts by itself and puts
    you in the game.
 4. When you quit the game you are back on the server screen. It has the address
    to send your friends, who is playing, and buttons to save, load or stop.

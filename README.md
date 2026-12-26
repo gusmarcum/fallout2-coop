@@ -52,7 +52,7 @@ Everybody uses the same version.
    is your co-op world, and your normal game stays untouched.
 2. **Extract the zip into that copy**, next to `master.dat`.
 3. **Double-click `fallout2-ce.exe`** and pick **Host Game**. Pick New Game, or a save to go on
-   from, and type a character name. The server starts by itself and puts you in the game.
+   from, and type a character name when it asks. The server starts by itself and puts you in the game.
 4. When you quit the game you are back on the server screen. It shows the address to send your
    friends, who is playing, and buttons to save, load an older save, or stop. Your friends can
    keep playing while you are out.
@@ -284,7 +284,7 @@ The full list of variables and verbs, including the diagnostic ones, is in
 <summary><b>Admin console</b></summary>
 
 Connect to the `F2_SERVER_CMD` port with a TCP tool (telnet, nc, or a small script) and send one
-command per line. It answers once a client is connected; `help` lists everything.
+command per line. Before the first player is in, it only answers `info`, `status`, `saves`, `help` and `quit`; `help` lists everything.
 `start-server.cmd` leaves the console off; to turn it on, remove `rem` from its
 `F2_SERVER_CMD` line.
 
@@ -292,7 +292,7 @@ command per line. It answers once a client is connected; `help` lists everything
 |---|---|
 | `status` | what is running |
 | `saves` | list save slots |
-| `save <1-16> [label]` | save the world (refused during combat, dialogue, travel, map change); 16 is the quicksave |
+| `save <1-16> [label]` | save the world (refused during combat, dialogue, travel, map change); 16 is the quicksave, `save auto` writes the next autosave |
 | `load <1-16>` | restore a slot; while a world runs it is reloaded in place for everyone (the `F7` path, by number) |
 | `new <map.map>` | boot a fresh world (lobby only) |
 | `revive <slot>` | stand a dead player up |
