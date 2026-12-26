@@ -727,6 +727,9 @@ struct SceneTimer {
 };
 static std::vector<SceneTimer> gSceneTimers;
 static SceneTimer gRunningSceneTimer = { -1, 0, -1, 0 };
+// The timers around it. A scene that lets hours go by (Sonora's council) runs every timer that
+// comes due meanwhile inside its own, and goes on with its own player afterwards (bugs/145).
+static std::vector<SceneTimer> gOuterSceneTimers;
 // The extra player whose borrowed script is running (ServerPlayerScript).
 static Object* gOwnScriptPlayer = nullptr;
 
@@ -754,6 +757,8 @@ void serverSceneTimerArmed(int sid, int param, int delay)
 
 Object* serverSceneTimerBegin(int sid, int param)
 {
+    gOuterSceneTimers.push_back(gRunningSceneTimer);
+    gRunningSceneTimer = { -1, 0, -1, 0 };
     for (size_t i = 0; i < gSceneTimers.size(); i++) {
         if (gSceneTimers[i].sid == sid && gSceneTimers[i].param == param) {
             SceneTimer timer = gSceneTimers[i];
@@ -772,6 +777,10 @@ Object* serverSceneTimerBegin(int sid, int param)
 void serverSceneTimerEnd()
 {
     gRunningSceneTimer = { -1, 0, -1, 0 };
+    if (!gOuterSceneTimers.empty()) { // empty when the timer that ends loaded another world
+        gRunningSceneTimer = gOuterSceneTimers.back();
+        gOuterSceneTimers.pop_back();
+    }
 }
 
 void serverScriptRulesForget()
@@ -787,6 +796,7 @@ void serverScriptRulesForget()
         opener.speaker = nullptr;
     }
     gSceneTimers.clear();
+    gOuterSceneTimers.clear();
     serverSceneTimerEnd();
 }
 
