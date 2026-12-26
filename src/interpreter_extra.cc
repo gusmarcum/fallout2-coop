@@ -1389,6 +1389,7 @@ static void opObjectIsCarryingObjectWithPid(Program* program)
 
     int result = 0;
     if (obj != nullptr) {
+        serverPartyGatherPieces(program, obj, protoId);
         result = objectGetCarriedQuantityByProtoId(obj, protoId);
     } else {
         scriptPredefinedError(program, "obj_is_carrying_obj_pid", SCRIPT_ERROR_OBJECT_IS_NULL);

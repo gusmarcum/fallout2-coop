@@ -90,6 +90,10 @@ private:
 // pockets to look in for this question: `object`, or the player who has it.
 Object* serverPartyCarrier(Program* program, Object* object, ProtoId protoId);
 
+// THE PIECES OF ONE THING ARE THE PARTY'S (bugs/143). A script that counts them on one player
+// never sees them when they are split up. Once the party has enough, `object` gets them all.
+void serverPartyGatherPieces(Program* program, Object* object, ProtoId protoId);
+
 // WHOSE COMPANION. Some join from their own script, where nobody is acting: K-9 on its first
 // heartbeat after the repair, Laddie at a later map update, Goris when he puts himself back.
 // The player to remember for `companion`, and the one remembered (nullptr: nobody).

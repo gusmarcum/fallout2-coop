@@ -838,6 +838,51 @@ Object* serverPartyCarrier(Program* program, Object* object, ProtoId protoId)
     return object;
 }
 
+// Which script asks for the pieces of one thing, and how many it wants to see on one player.
+struct SharedPieces {
+    const char* name;
+    int pid;
+    int needed;
+};
+
+static const SharedPieces kSharedPieces[] = {
+    { "obj_dude", 447, 4 }, // Sonora: the four pieces of the treasure map
+    { "afgold", 447, 3 }, // Sonora: the man who has the last piece wants to see the others
+};
+
+void serverPartyGatherPieces(Program* program, Object* object, ProtoId protoId)
+{
+    if (object == nullptr || playerActorCount() < 2 || !playerActorIs(object)) {
+        return;
+    }
+    for (const SharedPieces& pieces : kSharedPieces) {
+        if (protoId.pid() != pieces.pid || !programIsNamed(program, pieces.name)) {
+            continue;
+        }
+        int total = 0;
+        for (int slot = 0; slot < playerActorCount(); slot++) {
+            Object* player = playerActorAt(slot);
+            total += player != nullptr ? objectGetCarriedQuantityByProtoId(player, protoId) : 0;
+        }
+        if (total < pieces.needed || objectGetCarriedQuantityByProtoId(object, protoId) >= pieces.needed) {
+            return;
+        }
+        for (int slot = 0; slot < playerActorCount(); slot++) {
+            Object* player = playerActorAt(slot);
+            if (player == nullptr || player == object) {
+                continue;
+            }
+            while (Object* item = objectGetCarriedObjectByProtoId(player, protoId)) {
+                int quantity = itemGetQuantity(player, item);
+                if (quantity <= 0 || itemMoveForce(player, object, item, quantity) != 0) {
+                    break; // in a bag: stays where it is
+                }
+            }
+        }
+        return;
+    }
+}
+
 void serverCompanionNoteOwner(Object* companion, Object* player)
 {
     int slot = playerActorSlotOf(player);
