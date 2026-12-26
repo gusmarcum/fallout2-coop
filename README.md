@@ -215,11 +215,13 @@ new zip over the old files. Saves from 1.4.2 and later load.
 
 ## Known limits
 
-- The full game was played from start to finish by people on version 1. Since the move to the new
-  engine in 2.0, the testing has been automatic: scripts and test players have been on the maps and
-  through the main story steps, but nobody has played it through yet.
-- The same goes for the three big mods. Test players have been on their maps, and nobody has
-  played one through in co-op, so expect rough edges in the quests. Other mods have not been tried.
+- People played the full game from start to finish on version 1. Since the move to the new engine
+  in 2.0, two test players run by scripts have gone from a new game to the ending in one run, both
+  of them alive at the end. They were given levels, gear and money along the way and left out most
+  side quests. No person has played it through yet.
+- For the three big mods, test players have been on the maps, and scripts have checked Et Tu's quest
+  items and endings. Nobody has played one through in co-op, so expect rough edges in the quests.
+  Other mods have not been tried.
 - The party is on one map at a time and travels together.
 - A world keeps up to eight characters. A name that has joined once keeps its place, even while that
   player is away.
