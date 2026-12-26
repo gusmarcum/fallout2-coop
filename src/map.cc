@@ -1217,7 +1217,9 @@ static int _map_age_dead_critters()
     while (obj != nullptr) {
         const ProtoId protoId = obj;
         if (protoId.objectType() == OBJ_TYPE_CRITTER) {
-            if (obj != gDude && critterIsDead(obj)) {
+            // A player who died on the way and is brought along is no old corpse of this map:
+            // the bag would be emptied onto the ground (bugs/144).
+            if (obj != gDude && !playerActorIs(obj) && critterIsDead(obj)) {
                 if (critterGetKillType(obj) != KILL_TYPE_ROBOT && !critterFlagCheck(protoId, CRITTER_NO_AGE)) {
                     objects[count++] = obj;
 
