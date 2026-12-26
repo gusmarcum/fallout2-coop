@@ -215,9 +215,8 @@ new zip over the old files. Saves from 1.4.2 and later load.
 
 ## Known limits
 
-- adain and I have beaten 2.0.2 together, straight through the main story to the ending. It was a
-  speedrun, so most side quests were left out. Two test players run by scripts have finished it
-  too, with levels, gear and money given to them along the way.
+- adain and I have beaten 2.0.2 together, start to finish. It was a speedrun, so we didn't do many
+  side quests.
 - For the three big mods, test players have been on the maps, and scripts have checked Et Tu's quest
   items and endings. Nobody has played one through in co-op, so expect rough edges in the quests.
   Other mods have not been tried.
