@@ -3909,14 +3909,19 @@ def box_leave(between):
     fixed("the boxer comes back with all the gear and no gloves", SPEAR in pack and GLOVES not in pack, str(pack))
     if not expect_defect:
         stuart = [(n, tile) for n, pid, tile, elev in snapshot_objects(second) if pid == STUART_LITTLE][-1]
+        # "Another chance" is a Speech roll in Stuart's script (Node976), the wrong way round: who
+        # makes the roll is asked whether the Masticator bit their ears off, who fails it gets the
+        # match. Both are the game's own answers.
         admin_lines(["timeskip 2880", "place 1 %d" % (stuart[1] + 1)], 1.0)
         place = len(logtext())
         talk_through(second, stuart[0], [0, 0], 2.0)  # "another chance", "right now"
+        said = [(node[2][:60], node[3]) for node in dialog_nodes(second)]
+        refused = "bite your ears off" in str(said)
         until = time.time() + 20
-        while time.time() < until and "a boxing match for slot=1" not in logtext()[place:]:
+        while time.time() < until and not refused and "a boxing match for slot=1" not in logtext()[place:]:
             time.sleep(0.3)
-        check("and can sign up again", "a boxing match for slot=1" in logtext()[place:],
-              str([(node[2][:60], node[3]) for node in dialog_nodes(second)]))
+        check("and can sign up again" + (" (asked, and turned down by the roll)" if refused else ""),
+              refused or "a boxing match for slot=1" in logtext()[place:], str(said))
     shutdown()
 
 
