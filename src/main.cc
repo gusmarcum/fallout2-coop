@@ -204,7 +204,7 @@ int falloutMain(int argc, char** argv)
 
     // SFALL: Allow to skip intro movies
     int skipOpeningMovies = settings.ui.skip_opening_movies;
-    // The co-op menu opens at once: it is what people start every time, and it has Intro.
+    // The co-op menu opens at once: it is what people start every time.
     if (skipOpeningMovies < 1 && !coopMenuActive()) {
         gameMoviePlay(MOVIE_IPLOGO, GameMovieFlags::FadeIn);
         gameMoviePlay(MOVIE_INTRO, GameMovieFlags::None);
@@ -310,11 +310,11 @@ int falloutMain(int argc, char** argv)
                 break;
             case MainMenuOption::Timeout:
                 debugPrint("Main menu timed-out\n");
-                if (coopMenuServerRunning()) {
-                    break; // friends may be playing; the intro can wait
-                }
                 // FALLTHROUGH
             case MainMenuOption::ScreenSaver:
+                if (coopMenuActive()) {
+                    break; // it has no Intro, and friends may be playing
+                }
                 mainMenuWindowHide(true);
                 gameMoviePlay(MOVIE_INTRO, GameMovieFlags::PauseMusic);
                 break;

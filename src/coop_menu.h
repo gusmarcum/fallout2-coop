@@ -36,6 +36,7 @@ bool coopMenuTakesClose();
 
 // "Fallout 2 co-op 2.1.0"
 const char* coopMenuVersion();
+const char* coopMenuAuthor();
 const char* coopMenuHostLabel();
 const char* coopMenuJoinLabel();
 

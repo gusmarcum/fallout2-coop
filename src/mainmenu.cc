@@ -122,16 +122,20 @@ static const MainMenuButtonSpec mainMenuButtonSpecs[MAIN_MENU_BUTTON_COUNT] = {
     { KEY_LOWERCASE_E, MainMenuOption::Exit, 14 },
 };
 
-// The co-op menu's buttons. The same six places; Host Game and Join Game have no
-// line in the game's misc.msg.
-static const MainMenuButtonSpec mainMenuCoopButtonSpecs[MAIN_MENU_BUTTON_COUNT] = {
+// The co-op menu's buttons, in the first places. Host Game and Join Game have no line
+// in the game's misc.msg.
+constexpr int mainMenuCoopButtonCount = 4;
+static const MainMenuButtonSpec mainMenuCoopButtonSpecs[mainMenuCoopButtonCount] = {
     { KEY_LOWERCASE_H, MainMenuOption::HostGame, -1 },
     { KEY_LOWERCASE_J, MainMenuOption::JoinGame, -2 },
     { KEY_LOWERCASE_O, MainMenuOption::Options, 12 },
-    { KEY_LOWERCASE_I, MainMenuOption::Intro, 9 },
-    { KEY_LOWERCASE_C, MainMenuOption::Credits, 13 },
     { KEY_LOWERCASE_E, MainMenuOption::Exit, 14 },
 };
+
+static int mainMenuButtonCount()
+{
+    return coopMenuActive() ? mainMenuCoopButtonCount : MAIN_MENU_BUTTON_COUNT;
+}
 
 static const MainMenuButtonSpec& mainMenuButtonSpec(int index)
 {
@@ -380,10 +384,26 @@ static void mainMenuDrawPanel(const MainMenuLayout& layout, const MainMenuOffset
     configGetInt(&gContentConfig, CONTENT_CONFIG_MAIN_MENU_SECTION, "main_menu_panel_offset_x", &panelOffsetX, MAIN_MENU_PANEL_OFFSET_X);
     configGetInt(&gContentConfig, CONTENT_CONFIG_MAIN_MENU_SECTION, "main_menu_panel_offset_y", &panelOffsetY, MAIN_MENU_PANEL_OFFSET_Y);
 
-    Size panelSize = mainMenuTransformSize(layout, mainMenuButtonPanelFrmImage.getWidth(), mainMenuButtonPanelFrmImage.getHeight());
+    const int panelWidth = mainMenuButtonPanelFrmImage.getWidth();
+    int panelHeight = mainMenuButtonPanelFrmImage.getHeight();
+    const unsigned char* panelRows = mainMenuButtonPanelFrmImage.getData();
+    std::vector<unsigned char> panel(panelRows, panelRows + static_cast<size_t>(panelWidth) * panelHeight);
+
+    // The panel has a plate for each of the game's six buttons. On the co-op picture the
+    // unused ones go: the cut is in the gap above a plate, 8 rows above its button. A mod's
+    // picture has the whole panel painted in already, so there two plates stay blank.
+    const int unusedRows = (MAIN_MENU_BUTTON_COUNT - mainMenuButtonCount()) * MAIN_MENU_BUTTON_Y_STEP;
+    const int firstUnusedRow = MAIN_MENU_BUTTON_Y + (mainMenuButtonCount() - 1) * MAIN_MENU_BUTTON_Y_STEP - 8 - panelOffsetY;
+    if (mainMenuCoopPicture && unusedRows > 0 && firstUnusedRow > 0 && firstUnusedRow + unusedRows < panelHeight) {
+        const auto from = panel.begin() + static_cast<size_t>(panelWidth) * firstUnusedRow;
+        panel.erase(from, from + static_cast<size_t>(panelWidth) * unusedRows);
+        panelHeight -= unusedRows;
+    }
+
+    Size panelSize = mainMenuTransformSize(layout, panelWidth, panelHeight);
     Point panelOrigin = mainMenuTransformPoint(layout, panelOffsetX, panelOffsetY);
 
-    blitBuffer2DScaledTrans(mainMenuButtonPanelFrmImage.getBuffer(),
+    blitBuffer2DScaledTrans(Buffer2D(panel.data(), panelWidth, panelHeight),
         Buffer2D(gMainMenuWindowBuffer, layout.screenWidth, layout.screenHeight),
         panelOrigin.x + offsets.menuX,
         panelOrigin.y + offsets.menuY,
@@ -468,7 +488,9 @@ static void mainMenuDrawBuildInfo(const MainMenuLayout& layout, const MainMenuOf
     ColorWithFlags versionFontSettings = fontSettings;
     if (coopMenuActive()) {
         const char* release = coopMenuVersion();
-        windowDrawText(gMainMenuWindow, release, 0, mainMenuGetAnchoredRightX(layout, MAIN_MENU_FOOTER_RIGHT_MARGIN, fontGetStringWidth(release)), mainMenuGetAnchoredY(layout, MAIN_MENU_BUILD_DATE_Y), versionFontSettings | (DRAW_TEXT_FLAG_NO_BG | DRAW_TEXT_FLAG_OVERFLOW));
+        windowDrawText(gMainMenuWindow, release, 0, mainMenuGetAnchoredRightX(layout, MAIN_MENU_FOOTER_RIGHT_MARGIN, fontGetStringWidth(release)), mainMenuGetAnchoredY(layout, MAIN_MENU_BUILD_HASH_Y), versionFontSettings | (DRAW_TEXT_FLAG_NO_BG | DRAW_TEXT_FLAG_OVERFLOW));
+        const char* name = coopMenuAuthor();
+        windowDrawText(gMainMenuWindow, name, 0, mainMenuGetAnchoredRightX(layout, MAIN_MENU_FOOTER_RIGHT_MARGIN, fontGetStringWidth(name)), mainMenuGetAnchoredY(layout, MAIN_MENU_BUILD_DATE_Y), versionFontSettings | (DRAW_TEXT_FLAG_NO_BG | DRAW_TEXT_FLAG_OVERFLOW));
         return;
     }
     char version[VERSION_MAX];
@@ -506,7 +528,7 @@ static bool mainMenuCreateButtons(const MainMenuLayout& layout, const MainMenuOf
         blitBuffer2DScaledTrans(mainMenuButtonPressedFrmImage.getBuffer(), Buffer2D(buttonPressedData, buttonWidth, buttonHeight), 0, 0, buttonWidth, buttonHeight);
     }
 
-    for (MainMenuButton index = MAIN_MENU_BUTTON_FIRST; index < MAIN_MENU_BUTTON_COUNT; index++) {
+    for (int index = 0; index < mainMenuButtonCount(); index++) {
         Point buttonPosition = mainMenuTransformPoint(layout, MAIN_MENU_BUTTON_X, MAIN_MENU_BUTTON_Y + index * MAIN_MENU_BUTTON_Y_STEP);
         gMainMenuButtons[index] = buttonCreate(gMainMenuWindow,
             buttonPosition.x + offsets.menuX,
@@ -541,7 +563,7 @@ static void mainMenuDrawButtonLabels(const MainMenuLayout& layout, const MainMen
         fontSettings = static_cast<Color>(fontSettingsSFall & COLOR_LAST) | DRAW_TEXT_FLAG_NONE;
     }
 
-    for (MainMenuButton index = MAIN_MENU_BUTTON_FIRST; index < MAIN_MENU_BUTTON_COUNT; index++) {
+    for (int index = 0; index < mainMenuButtonCount(); index++) {
         msg.num = mainMenuButtonSpec(index).labelMessage;
         if (msg.num < 0) {
             msg.text = const_cast<char*>(msg.num == -1 ? coopMenuHostLabel() : coopMenuJoinLabel());
@@ -859,7 +881,7 @@ MainMenuOption mainMenuWindowHandleEvents()
 
         int keyCode = inputGetInput();
 
-        for (MainMenuButton buttonIndex = MAIN_MENU_BUTTON_FIRST; buttonIndex < MAIN_MENU_BUTTON_COUNT; buttonIndex++) {
+        for (int buttonIndex = 0; buttonIndex < mainMenuButtonCount(); buttonIndex++) {
             int buttonKeyCode = mainMenuButtonSpec(buttonIndex).keyCode;
             if (keyCode == buttonKeyCode || keyCode == toupper(buttonKeyCode)) {
                 // NOTE: Uninline.

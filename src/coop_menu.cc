@@ -95,6 +95,11 @@ const char* coopMenuVersion()
     return version;
 }
 
+const char* coopMenuAuthor()
+{
+    return "GUS MARCUM";
+}
+
 const char* coopMenuHostLabel()
 {
     return text(2000, "HOST GAME");
