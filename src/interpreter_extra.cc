@@ -788,6 +788,8 @@ static void opSetMapStart(Program* program)
 
 // override_map_start
 // 0x4543F4 op_override_map_start
+static void scriptRelocateOtherPlayerActors(Program* program, Object* mover, int tile, MapElevation elevation, bool changedFloor);
+
 static void opOverrideMapStart(Program* program)
 {
     program->flags |= PROGRAM_FLAG_CHILD_CALL;
@@ -801,6 +803,7 @@ static void opOverrideMapStart(Program* program)
 
     int tile = 200 * y + x;
     int previousTile = gCenterTile;
+    MapElevation previousElevation = gDude->elevation;
     if (tile != -1) {
         if (objectSetRotation(gDude, rotation, nullptr) != 0) {
             scriptError("\nError: %s: obj_set_rotation failed in override_map_start!", program->name);
@@ -817,6 +820,13 @@ static void opOverrideMapStart(Program* program)
 
         tileSetCenter(tile, TILE_SET_CENTER_REFRESH_WINDOW);
         presenter()->worldInvalidate();
+
+        // A map being opened seats the other players itself, afterwards. Et Tu also uses
+        // this in the middle of play (a mutant takes a player who gives up to his
+        // Lieutenant), and there nobody would bring the others (bugs/141).
+        if (!presenterEmissionsSuppressed()) {
+            scriptRelocateOtherPlayerActors(program, gDude, gDude->tile, gDude->elevation, previousElevation != gDude->elevation);
+        }
     }
 
     program->flags &= ~PROGRAM_FLAG_CHILD_CALL;
