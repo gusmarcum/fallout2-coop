@@ -4363,7 +4363,10 @@ def prove_gruthar():
         return False
 
     reach()  # they meet
-    second.send("dend", 2.0)
+    # Spoken to from a few steps away he still comes over and starts a talk of his own
+    # (bugs/140), so close that one too. An open talk stops the clock this waits for.
+    for _ in range(3):
+        second.send("dend", 2.5)
     admin("gvar %d 3" % GVAR_DEATHCLAWS, 0.3)
     reach()  # the computer is fixed
     for _ in range(2):
