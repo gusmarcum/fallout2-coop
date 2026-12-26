@@ -2,6 +2,7 @@
 
 #include "combat.h"
 #include "content_config.h"
+#include "coop_data.h"
 #include "display_monitor.h"
 #include "game.h"
 #include "game_dialog.h"
@@ -65,7 +66,8 @@ void sfallOnAfterGameStarted()
     bool isDisableHorrigan = false;
     configGetBool(&gContentConfig, CONTENT_CONFIG_WORLDMAP_SECTION, "disable_horrigan", &isDisableHorrigan);
 
-    if (isDisableHorrigan) {
+    // Sonora has nobody on that map and would stand there for two minutes (bugs/146).
+    if (isDisableHorrigan || coopDataSameGame("Fallout Sonora")) {
         gDidMeetFrankHorrigan = true;
     }
 
