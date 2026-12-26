@@ -344,7 +344,7 @@ enum {
     kInteractUse,   // scenery use (door/lever/ladder/stairs) — approach <= 1
     kInteractGet,   // pick up a ground item                   — approach <= 1
     kInteractSkill, // use a skilldex skill on the target      — approach <= 1
-    kInteractTalk,  // start dialog with a critter             — approach < 9
+    kInteractTalk,  // start dialog with a critter             — adjacent, or see interactionTalkAcross
     kInteractLoot,  // walk adjacent to a container/corpse     — approach <= 1
                     // (approach-ONLY: no server outcome; the client opens its
                     //  loot modal once the dude arrives — take/put verbs do the
@@ -465,6 +465,18 @@ static bool interactionRuleSatisfied(int verb, Object* actor, Object* target)
 {
     (void)verb;
     return objectGetDistanceBetween(actor, target) <= 1;
+}
+
+// Talk when the walk cannot end next to them: somebody behind a counter, in a cell, on a
+// walled-in chair (Et Tu's Overseer). The original talks from there: _can_talk_to asks
+// only for fewer than 9 hexes and a clear line. Asked once no walk is left to wait for,
+// never while one is under way, or the talk opens in mid-run again (bugs/001, bugs/140).
+static bool interactionTalkAcross(int verb, Object* actor, Object* target)
+{
+    return verb == kInteractTalk
+        && !playerActorIs(target) // a trade between players stays hand to hand
+        && objectGetDistanceBetween(actor, target) < 9
+        && !_combat_is_shot_blocked(actor, actor->tile, target->tile, target, nullptr);
 }
 
 // Allow-list the untrusted wire skill id to the eight skilldex skills the vanilla
@@ -1439,6 +1451,12 @@ void serverControlAdvancePending()
             if (!serverAnimWalkInFlightFor(actor)) {
                 partyYieldForPath(actor, target->tile);
             }
+            continue;
+        }
+        if (!serverAnimWalkInFlightFor(actor) && interactionTalkAcross(pending.verb, actor, target)) {
+            gPendingBySession.erase(sessionId);
+            interactionEmitGesture(pending.verb, actor, target);
+            interactionFire(pending.verb, actor, target, pending.arg);
             continue;
         }
         if (!serverAnimWalkInFlightFor(actor)) {
