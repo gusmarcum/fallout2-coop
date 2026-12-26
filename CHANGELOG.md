@@ -21,6 +21,11 @@ later load.
   behind on another floor ([bugs/141](bugs/141-one-player-gives-up-and-the-others-stay-behind.md)).
 - **Fallout Et Tu: the countdown and the ending no longer stop if player 1 ever died.** Before, only loading
   a save brought them back ([bugs/142](bugs/142-the-ending-stops-if-player-1-ever-died.md)).
+- **A player who arrives dead in a town keeps the bag.** In a town nobody had visited for six days, the body
+  of player 2 and up was cleared away like an old corpse and everything they carried lay on the ground,
+  story items too ([bugs/144](bugs/144-a-dead-player-is-cleared-away-as-an-old-corpse.md)).
+- **Fallout Sonora: the four pieces of the treasure map can be split between the players.** They only counted
+  when player 1 carried all of them ([bugs/143](bugs/143-the-treasure-map-pieces-only-count-on-player-1.md)).
 
 ## v2.0.2 (2026-12-25)
 
