@@ -1769,6 +1769,22 @@ int objectUse(Object* user, Object* targetObj)
     return 0;
 }
 
+// Where a ladder or a stair within the map puts its user. The player who climbed first may still
+// stand there, and the next one steps off beside them (bugs/147).
+static int climbArrivalTile(Object* user, int tile, MapElevation elevation)
+{
+    if (serverDedicatedActive() && playerActorIs(user)) {
+        Object* other = _obj_blocking_at(user, tile, elevation);
+        if (other != nullptr && ProtoId(other).objectType() == OBJ_TYPE_CRITTER) {
+            int free = playerActorFindFreeTileNear(tile, elevation);
+            if (free != -1) {
+                return free;
+            }
+        }
+    }
+    return tile;
+}
+
 // 0x49C900
 static int useLadderDown(Object* user, Object* ladder)
 {
@@ -1796,7 +1812,7 @@ static int useLadderDown(Object* user, Object* ladder)
         }
     } else {
         Rect updatedRect;
-        if (objectSetLocation(user, tile, elevation, &updatedRect) == -1) {
+        if (objectSetLocation(user, climbArrivalTile(user, tile, elevation), elevation, &updatedRect) == -1) {
             return -1;
         }
 
@@ -1833,7 +1849,7 @@ static int useLadderUp(Object* user, Object* ladder)
         }
     } else {
         Rect updatedRect;
-        if (objectSetLocation(user, tile, elevation, &updatedRect) == -1) {
+        if (objectSetLocation(user, climbArrivalTile(user, tile, elevation), elevation, &updatedRect) == -1) {
             return -1;
         }
 
@@ -1870,7 +1886,7 @@ static int useStairs(Object* user, Object* stairs)
         }
     } else {
         Rect updatedRect;
-        if (objectSetLocation(user, tile, elevation, &updatedRect) == -1) {
+        if (objectSetLocation(user, climbArrivalTile(user, tile, elevation), elevation, &updatedRect) == -1) {
             return -1;
         }
 
