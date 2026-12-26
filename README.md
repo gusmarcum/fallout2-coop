@@ -217,10 +217,11 @@ new zip over the old files. Saves from 1.4.2 and later load.
 
 - adain and I have beaten 2.0.2 together, start to finish. It was a speedrun, so we didn't do many
   side quests.
-- Fallout Et Tu: two test players run by scripts have gone from a new game to the ending, main story
-  only and with high-level characters. No people have played it through in co-op yet.
-- Restoration Project and Sonora: test players have been on the maps, but nobody has played one
-  through in co-op, so expect rough edges in the quests. Other mods have not been tried.
+- Fallout Et Tu and Sonora: two test players run by scripts have gone from a new game to the ending in
+  both, main story only and with high-level characters. No people have played either one through in
+  co-op yet.
+- Restoration Project: test players have been on the maps, but nobody has played it through in co-op,
+  so expect rough edges in the quests. Other mods have not been tried.
 - The party is on one map at a time and travels together.
 - A world keeps up to eight characters. A name that has joined once keeps its place, even while that
   player is away.

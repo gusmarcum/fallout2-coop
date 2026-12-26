@@ -4,6 +4,22 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
+## v2.0.4 (2026-12-26)
+
+Fallout Sonora from the start to the ending. Everybody has to update. Saves from 1.4.2 and later load.
+
+### Fixed
+
+- **Fallout Sonora: the council belongs to the player who called it.** When player 2 asked Old Man Hidalgo
+  for the council, the talk went to player 1
+  ([bugs/145](bugs/145-the-council-goes-on-with-player-1.md)).
+- **Fallout Sonora: no more two-minute stop on an empty map.** On the first trip after 35 days the engine
+  played a Fallout 2 scene that Sonora does not have
+  ([bugs/146](bugs/146-sonora-stops-for-frank-horrigan.md)).
+- **Two players who take the same ladder no longer stand on the same spot.** The second one steps off
+  beside the first, in every game
+  ([bugs/147](bugs/147-two-players-on-one-spot-after-a-ladder.md)).
+
 ## v2.0.3 (2026-12-26)
 
 Fallout Et Tu could not be finished in co-op before this. Everybody has to update. Saves from 1.4.2 and
