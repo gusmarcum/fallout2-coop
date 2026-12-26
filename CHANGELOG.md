@@ -16,6 +16,8 @@ client must run the same version.
   ([bugs/140](bugs/140-talk-to-somebody-you-cannot-stand-next-to.md)).
 - **Fallout Et Tu: if one player gives up to a mutant, everybody is taken along.** The others were left
   behind on another floor ([bugs/141](bugs/141-one-player-gives-up-and-the-others-stay-behind.md)).
+- **Fallout Et Tu: the countdown and the ending no longer stop if player 1 ever died.** Before, only loading
+  a save brought them back ([bugs/142](bugs/142-the-ending-stops-if-player-1-ever-died.md)).
 
 ## v2.0.2 (2026-12-25)
 

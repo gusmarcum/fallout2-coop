@@ -6809,7 +6809,7 @@ static void _damage_object(Object* target, int damage, bool animated, int hitUni
             }
         }
 
-        if (target->sid != -1) {
+        if (target->sid != -1 && !(serverDedicatedActive() && playerActorIs(target))) { // see critterKill
             scriptRemove(target->sid);
             target->sid = -1;
         }

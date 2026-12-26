@@ -1054,7 +1054,9 @@ void critterKill(Object* critter, AnimationType anim, bool refreshRect)
     _obj_turn_off_light(critter, &tempRect);
     rectUnion(&updatedRect, &tempRect, &updatedRect);
 
-    if (critter->sid != -1) {
+    // A player on a server can be revived, and the world goes on meanwhile, so the script
+    // of player 1 stays: Et Tu runs its countdowns and its ending on it (bugs/142).
+    if (critter->sid != -1 && !(serverDedicatedActive() && playerActorIs(critter))) {
         scriptRemove(critter->sid);
         critter->sid = -1;
     }
