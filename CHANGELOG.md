@@ -4,7 +4,10 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
-## Unreleased
+## v2.0.3 (2026-12-26)
+
+Fallout Et Tu could not be finished in co-op before this. Everybody has to update. Saves from 1.4.2 and
+later load.
 
 ### Fixed
 
