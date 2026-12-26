@@ -44,7 +44,7 @@ constexpr unsigned short kWireVersion = 5;
 
 // The co-op release, raised with every one. The server says it to a joining client
 // (EVENT_SERVER_INFO), which refuses to play against another and tells the player why.
-constexpr char kCoopRelease[] = "2.0.4";
+constexpr char kCoopRelease[] = "2.0.5";
 
 // "F2NS", as bytes, in stream order.
 constexpr char kWireMagic[4] = { 'F', '2', 'N', 'S' };

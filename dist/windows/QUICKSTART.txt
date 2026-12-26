@@ -1,4 +1,4 @@
-Fallout 2 Co-op v2.0.4 (https://github.com/gusmarcum/fallout2-coop)
+Fallout 2 Co-op v2.0.5 (https://github.com/gusmarcum/fallout2-coop)
 
 You need your own Fallout 2 (Steam or GOG, US 1.02d) and Windows 10 or 11,
 64-bit. Everybody uses the same release of this project and the same game
