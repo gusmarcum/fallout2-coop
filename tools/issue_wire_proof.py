@@ -3832,28 +3832,34 @@ def prove_boxear():
     # with it. Actual result: ear is added to the inventory, but no Charisma loss." Whose ear it
     # was hung on who stood nearest. The original rolls his Unarmed skill, less the victim's hit
     # points, for it: so somebody small, with a doctor's bag of stimpaks.
-    host, second, mark, boxer = sign_up(3, ("en 10", "st 1", "ag 10", "ch 6"), 0)
-    charisma = lambda slot: int(re.search(r"ch +base (\d+)", admin("stat %d" % slot, 0.0)).group(1))
-    admin_lines(["giveto 1 40"] * 40, 0.0)
-    before = [charisma(0), charisma(1)]
-    ended, until, nodes = 0, time.time() + 40, len(dialog_nodes(host)) + len(dialog_nodes(second))
-    ears = lambda client: (pack_pids(client, client.net) or []).count(EAR)
-    while (time.time() < until and not ears(second) and not ears(host)
-           and len(dialog_nodes(host)) + len(dialog_nodes(second)) == nodes):
-        order = turn_starts(second)
-        if len(order) > ended:
-            ended = len(order)
-            if order[-1] == second.net:
-                for _ in range(3):
-                    second.send("useitem 40", 0.03)
-            for client in (host, second):
-                if order[-1] == client.net:
-                    client.send("cendturn", 0.02)
-        time.sleep(0.05)
+    # A match is over after seven or eight of his turns, and in half of them he bites nobody.
+    for match in range(1, 7):
+        host, second, mark, boxer = sign_up(3, ("en 10", "st 1", "ag 10", "ch 6"), 0)
+        charisma = lambda slot: int(re.search(r"ch +base (\d+)", admin("stat %d" % slot, 0.0)).group(1))
+        admin_lines(["giveto 1 40"] * 40, 0.0)
+        before = [charisma(0), charisma(1)]
+        ended, until, nodes = 0, time.time() + 60, len(dialog_nodes(host)) + len(dialog_nodes(second))
+        ears = lambda client: (pack_pids(client, client.net) or []).count(EAR)
+        while (time.time() < until and not ears(second) and not ears(host)
+               and len(dialog_nodes(host)) + len(dialog_nodes(second)) == nodes):
+            order = turn_starts(second)
+            if len(order) > ended:
+                ended = len(order)
+                if order[-1] == second.net:
+                    for _ in range(3):
+                        second.send("useitem 40", 0.03)
+                for client in (host, second):
+                    if order[-1] == client.net:
+                        client.send("cendturn", 0.02)
+            time.sleep(0.05)
+        time.sleep(0.5)
+        if ears(second) or ears(host) or match == 6:
+            break
+        shutdown()
     time.sleep(1.0)
     after = [charisma(0), charisma(1)]
     check("the Masticator bites an ear off", ears(second) + ears(host) == 1,
-          "after %d of his turns" % turn_starts(second).count(boxer))
+          "match %d, after %d of his turns" % (match, turn_starts(second).count(boxer)))
     fixed("the ear of the one in the ring, who loses a point of Charisma with it",
           ears(second) == 1 and after == [before[0], before[1] - 1],
           "ears: outside %d, in the ring %d; Charisma before %s, after %s" % (ears(host), ears(second), before, after))
