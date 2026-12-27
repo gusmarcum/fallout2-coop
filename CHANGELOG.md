@@ -11,7 +11,8 @@ client must run the same version.
 - **A menu instead of the command windows.** Start `fallout2-ce.exe` and pick Host Game or Join Game. Host Game
   lists your saves, starts the server without a window and puts you in the game. When you quit you are on
   the server screen, with the address for your friends, who is playing, and buttons to save, load an older
-  save, or stop. Et Tu and Sonora keep their own menu picture. `start-server.cmd` and `join.cmd` still work,
+  save, or stop. The menu plays San Francisco's music from your own copy of the game. Et Tu and Sonora
+  keep their own menu picture and music. `start-server.cmd` and `join.cmd` still work,
   and `fallout2-ce.exe --single` opens the old menu for one player.
 
 ### Fixed

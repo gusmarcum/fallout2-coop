@@ -221,7 +221,13 @@ int falloutMain(int argc, char** argv)
         while (!done) {
             keyboardReset();
             if (!backgoundSoundIsPlaying()) {
-                _gsound_background_play_level_music(gameSoundGetMusicOverride("main_menu_music", "07desert"), GameSoundReadLimitMode::LimitBefore);
+                const char* track = gameSoundGetMusicOverride("main_menu_music", "07desert");
+                // The co-op menu has music to go with its own picture. A mod that keeps its
+                // picture or picks its own menu music keeps that music too.
+                bool coopTrack = coopMenuPictureName() != nullptr && compat_stricmp(track, "07desert") == 0;
+                if (!coopTrack || _gsound_background_play_level_music("21sf", GameSoundReadLimitMode::LimitBefore) != 0) {
+                    _gsound_background_play_level_music(track, GameSoundReadLimitMode::LimitBefore);
+                }
             }
             mainMenuWindowUnhide(true);
 
