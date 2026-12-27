@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "animation_defs.h"
@@ -2943,7 +2944,8 @@ void _dude_fidget()
         }
 
         const FrmId frmId = FrmId(object);
-        if ((object->flags & OBJECT_HIDDEN) == OBJECT_NONE && frmId.objectType() == OBJ_TYPE_CRITTER && frmId.animationType() == ANIM_STAND && !critterIsDead(object)) {
+        if ((object->flags & OBJECT_HIDDEN) == OBJECT_NONE && frmId.objectType() == OBJ_TYPE_CRITTER && frmId.animationType() == ANIM_STAND && !critterIsDead(object)
+            && !clientAnimActiveFor(object)) {
             Rect rect;
             objectGetRect(object, &rect);
 
@@ -2960,6 +2962,9 @@ void _dude_fidget()
     if (candidatesLength != 0) {
         int index = randomBetween(0, candidatesLength - 1);
         Object* object = candidates[index];
+        if (getenv("F2_TRACE_EVENTS") != nullptr) {
+            fprintf(stderr, "[fidget] net=%d of %d standing\n", object->netId, candidatesLength);
+        }
 
         reg_anim_begin(ANIMATION_REQUEST_UNRESERVED | ANIMATION_REQUEST_INSIGNIFICANT);
 

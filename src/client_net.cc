@@ -45,6 +45,7 @@
 #include "kb.h" // KEY_ESCAPE — force-close a viewer modal on combat/rebaseline
 #include "light.h" // lightSetAmbientIntensity — streamed global ambient-light delta
 #include "map.h"
+#include "random.h"
 #include "actions.h" // actionExplodeReplay + actionPresReplayShowDeath — viewer explosion replay
 #include "automap.h" // automapSaveCurrent — a viewer records its OWN pipboy map
 #include "animation.h" // reg_anim_* / animationRegister* — the real engine the recorded stream drives
@@ -5770,6 +5771,7 @@ private:
     std::string _musicTrack; // currently-playing background track, for MUSIC_PLAY dedupe
     unsigned int _musicRetryAtMs = 0; // musicWatchdog backoff deadline (getTicks)
     bool _musicFailNoticed = false; // one HUD line per track when a restart keeps failing
+    unsigned int _noiseAtMs = 0; // when the map's next background noise is due (getTicks)
     bool _audioNoticeShown = false; // one-time why-is-there-no-sound line on the HUD
 
 public:
@@ -5806,6 +5808,23 @@ public:
             debugPrint("client-viewer: music '%s' could not be restarted (rc=%d); will keep trying\n",
                 track.c_str(), rc);
         }
+    }
+
+    // The map's background noises. The original repeats them from the event queue; a
+    // viewer never runs its queue and the server has no sound, so each map played one
+    // noise when it loaded and then none for the rest of the visit (bugs/149).
+    void mapNoises()
+    {
+        unsigned int now = getTicks();
+        if (_noiseAtMs == 0) _noiseAtMs = now + 15000;
+        // Quiet in the same places as the original. What came due meanwhile plays right after.
+        if ((int)(now - _noiseAtMs) < 0 || !clientViewerActive() || _inCombat || clientDialogActive()
+            || gameMovieIsPlaying() || gMapHeader.name[0] == '\0'
+            || (GameMode::getCurrentGameMode() & GameMode::kWorldmap) != 0) {
+            return;
+        }
+        _noiseAtMs = now + 1000 * randomBetween(15, 20);
+        ambientSoundEffectEventProcess(nullptr, nullptr);
     }
 
     // One-time HUD line explaining silence. Shown after the first snapshot so
@@ -5928,6 +5947,7 @@ public:
     }
 
     void musicWatchdog() { _decoder.musicWatchdog(); }
+    void mapNoises() { _decoder.mapNoises(); }
 
     void feed(const unsigned char* data, size_t n)
     {
@@ -6245,6 +6265,7 @@ bool ClientConnection::pump()
         return false; // a deferred baseline that did not load
     }
     _impl->stream->musicWatchdog();
+    _impl->stream->mapNoises();
     unsigned char buf[8192];
     // Bound the bytes ingested per pump so a peer that streams as fast as the socket
     // delivers cannot spin this loop indefinitely, starving render/ESC and letting

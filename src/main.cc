@@ -1842,7 +1842,9 @@ static int mainClientViewer(const char* connectSpec)
     // and a sim mutation.
     scriptsDisable();
     tickersRemove(_object_animate);
-    tickersRemove(_dude_fidget);
+    // The idle fidget stays: it is the viewer's own (the server has none) and touches only
+    // critters that stand still. It used to be stripped here too, so everybody stood frozen
+    // on each new map until the player opened and closed a screen (bugs/149).
     // STEP 6 (controllable client): ENABLE the mouse in a pinned MOVE mode rather
     // than disabling it. The gameMouseRefresh ticker (registered by mapInit) then
     // renders the hex + bouncing cursor, which mutate ONLY the OBJECT_NO_SAVE cursor
@@ -3006,7 +3008,6 @@ static int mainClientViewer(const char* connectSpec)
             puppetLoadCount = conn.loadCount();
             scriptsDisable();
             tickersRemove(_object_animate);
-            tickersRemove(_dude_fidget);
             // Re-apply the STEP 6 input enablement: the rebaseline's mapLoad
             // re-enabled gmouse and re-added the tickers, exactly like the first
             // load. The server still holds our claim (same connection) — do NOT

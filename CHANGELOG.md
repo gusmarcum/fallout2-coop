@@ -17,6 +17,10 @@ client must run the same version.
 
 ### Fixed
 
+- **Maps have their background noises again.** Wind, dogs, birds, gunshots in New Reno: each map played one
+  when you walked in and then stayed quiet. Now they keep coming, as in the original.
+- **People no longer stand frozen on a new map.** Idle animations were off after every map change until you
+  opened and closed a screen such as the inventory.
 - **A wrong address says so right away.** Before, you made a whole character first and only then heard that
   the server could not be reached. This also goes for `join.cmd`.
 - **A web page can no longer talk to the server's admin console.** The console only listens on the host's
