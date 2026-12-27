@@ -4,7 +4,9 @@ Binaries for every version are on the
 [releases page](https://github.com/gusmarcum/fallout2-coop/releases). The server and every
 client must run the same version.
 
-## Unreleased
+## v2.1.0 (2026-12-27)
+
+The game has a menu for hosting and joining now. Everybody has to update. Saves from 1.4.2 and later load.
 
 ### New
 

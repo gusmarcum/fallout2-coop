@@ -228,6 +228,8 @@ new zip over the old files. Saves from 1.4.2 and later load.
   new game to the ending in all three, main story only and with high-level characters. No people have
   played any of them through in co-op yet, and the side quests the Restoration Project adds have not
   been played, so expect rough edges there. Other mods have not been tried.
+- The menu is new in 2.1.0. Hosting and joining through it were tried on one PC only, so if a friend
+  can't join that way, use `join.cmd` and open an issue.
 - The party is on one map at a time and travels together.
 - A world keeps up to eight characters. A name that has joined once keeps its place, even while that
   player is away.
