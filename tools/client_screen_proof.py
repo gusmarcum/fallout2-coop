@@ -785,14 +785,18 @@ def prove_sheet():
     follower = LogFollower()
     started = time.time()
     game = join({"F2_INPUT_REPLAY": tracepath})
-    time.sleep(28.5)  # both peace cycles are over by frame 1623, about 27 s in; the spawn below
-    # refreshes every client's world, which closes whatever screen is open, so it waits for that
+    # Both peace cycles are over by frame 1623, about 27 s in and later on a busy PC; the spawn below
+    # refreshes every client's world, which closes whatever screen is open, so it waits for that.
+    time.sleep(20)  # the log is this run's own by now
+    while time.time() < started + 60 and client_debug_log().count("skilldex: closed after") < 2:
+        time.sleep(0.25)
+    time.sleep(1.0)
     peace_end = time.time()
     aggro_at = time.time()
     out = admin("spawn %s 1 %d" % (RAIDER, host_tile(logtext()) + 3), 1.0)
     admin("aggro 1", 1.0)
     mark = len(logtext())
-    while time.time() < started + 66:
+    while time.time() < peace_end + 50:
         time.sleep(2.5)
         host.send("cendturn", 0.2)
     fight_end = time.time()
@@ -3602,12 +3606,15 @@ def prove_bonusdots():
     # has seven action points, which leaves room on the ten lights for both bonus ones. A
     # raider is set on it from twelve hexes away, so the raider spends its turns walking
     # up. The player ends two turns (Space). The lights are read off screenshots taken
-    # every 8 frames, at the end of each of the player's first three turns: the picture
+    # every 20 frames, at the end of each of the player's first three turns: the picture
     # just before each Space, and one a few seconds after the second. Each must show two
-    # yellow lights behind the green ones.
-    write_keys([(1900, KEY_SPACE), (2900, KEY_SPACE)])
+    # yellow lights behind the green ones. The presses are counted in drawn
+    # frames and every picture holds the game up, so on a busy PC they come late: the proof
+    # waits for the two turns, and there are two presses more for one that lands in the
+    # raider's turn and does nothing.
+    write_keys([(1900 + n * 1000, KEY_SPACE) for n in range(4)])
     drop_screenshots()
-    game = join({"F2_INPUT_REPLAY": tracepath, "F2_VIEWER_SHOT_EVERY": "8"})
+    game = join({"F2_INPUT_REPLAY": tracepath, "F2_VIEWER_SHOT_EVERY": "20"})
     bar = bar_width()
     watcher = ShotWatcher(lambda w, h: [((w - bar) // 2 + bar - 640 + 316, h - 100 + 14,
                                          (w - bar) // 2 + bar - 640 + 406, h - 100 + 19)])
@@ -3619,7 +3626,12 @@ def prove_bonusdots():
     out = admin("spawn %s 1 %d" % (RAIDER, host_tile(logtext()) + 12), 1.0)
     follower = LogFollower()
     admin("aggro 1", 1.0)
-    time.sleep(62)
+    until = time.time() + 150
+    while time.time() < until:
+        time.sleep(0.5)
+        ends = [when for when, line in follower.lines if "control cendturn slot=0" in line]
+        if len(ends) >= 2 and time.time() > ends[1] + 8:
+            break
     alive = leave(game)
     game = None
     follower.stop = True
