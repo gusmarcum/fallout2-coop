@@ -1355,11 +1355,16 @@ static void serverScreen(const std::string& name)
                         line(text(2058, "Nobody"), COLOR_GREEN);
                     }
                     if (!gInfo.place.empty()) {
-                        line(gInfo.place, COLOR_LIGHT_GREEN_3);
+                        y += 14;
+                        char where[128];
+                        snprintf(where, sizeof(where), text(2098, "Where you are: %s"), gInfo.place.c_str());
+                        line(where, COLOR_LIGHT_GREEN_3);
                     }
                     y += 14;
 
-                    line(text(2059, "WHAT HAPPENED"), COLOR_LIGHT_GREEN_3);
+                    if (!gEvents.empty()) {
+                        line(text(2059, "RECENT ACTIVITY"), COLOR_LIGHT_GREEN_3);
+                    }
                     const int room = std::max(1, (420 - y) / 17);
                     const int skip = std::max(0, static_cast<int>(gEvents.size()) - room);
                     for (size_t index = skip; index < gEvents.size(); index++) {

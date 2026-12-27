@@ -64,7 +64,7 @@
 {2056}{}{PLAYING NOW}
 {2057}{}{level %d}
 {2058}{}{Nobody}
-{2059}{}{WHAT HAPPENED}
+{2059}{}{RECENT ACTIVITY}
 {2060}{}{Address copied}
 {2061}{}{Try again in a moment.}
 {2062}{}{Everybody who is playing goes back to that save. What happened since is lost. Somebody who has no character in it is sent out and can join again. Load it?}
@@ -103,3 +103,4 @@
 {2095}{}{It was still not ready after three minutes. The reason may be at the end of coop-server.log in this folder.}
 {2096}{}{It was started from this folder before and goes on where it is. For another save, use LOAD A SAVE.}
 {2097}{}{Another program has coop-server.log in this folder open. Close it, then try again.}
+{2098}{}{Where you are: %s}
