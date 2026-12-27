@@ -1193,9 +1193,13 @@ void clientAnimOnMove(Object* obj, int fromTile, int toTile, MapElevation fromEl
     // An idle fidget ends when its critter walks. The original does this when the walk is
     // registered (_check_registry); a glide is not a registered animation, so without this
     // the fidget kept drawing the standing critter and it slid along with still legs.
-    if (animationIsBusyIgnoringFidgets(obj) == 0 && reg_anim_clear(obj) == 0
-        && getenv("F2_TRACE_EVENTS") != nullptr) {
-        fprintf(stderr, "[fidget] net=%d ended by a walk\n", obj->netId);
+    if (animationIsBusyIgnoringFidgets(obj) == 0 && reg_anim_clear(obj) == 0) {
+        // Ending it stands the critter up, and an armed one stands a few pixels off its
+        // hex. The glide starts from the bare hex, as objectSetLocation left it.
+        _obj_offset(obj, -obj->x, -obj->y, nullptr);
+        if (getenv("F2_TRACE_EVENTS") != nullptr) {
+            fprintf(stderr, "[fidget] net=%d ended by a walk\n", obj->netId);
+        }
     }
 
     // Fresh glide. run/walk is AUTHORITATIVE — it rides EVENT_MOVE from the server,

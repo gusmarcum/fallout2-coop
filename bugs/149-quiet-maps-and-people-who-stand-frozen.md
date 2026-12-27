@@ -28,4 +28,6 @@ Both are things the original does on its own in the background, and that neither
 The real client, standing still, camera still, 15 seconds in the oil rig: before, 0 of 37 pictures differ from
 the one before and no idle animation starts; after, 19 of 37 differ and 4 idle animations start.
 Vault City, about 40 seconds standing still: no noise before, two after.
+A second player who takes two steps, stands about two seconds and steps again, for seven minutes in view of
+the client: 10 walks started during an idle animation, and each one ended it. The legs move for the whole walk.
 `F2_TRACE_EVENTS=1` prints `[fidget]` lines.
